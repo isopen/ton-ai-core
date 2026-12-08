@@ -7,6 +7,8 @@
     --text: var(--tg-theme-text-color, #e6e9ee);
     --muted: var(--tg-theme-hint-color, #8b93a1);
     --accent: var(--tg-theme-button-color, #4d9fff);
+    --success: #3ddc84;
+    --danger: #ff6b6b;
     --cell: 96px;
 }
 
@@ -48,6 +50,24 @@ html, body {
     font-size: 16px;
     font-weight: 600;
     letter-spacing: 0.2px;
+}
+
+.title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.ver {
+    font-size: 11px;
+    line-height: 1;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px 7px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    user-select: text;
 }
 
 .stats {
@@ -364,9 +384,592 @@ button:disabled {
     color: var(--muted);
 }
 
+.nav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+}
+
+.nav-link {
+    padding: 5px 10px;
+    border-radius: 6px;
+    color: var(--muted);
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nav-link:hover {
+    background: var(--panel2);
+    color: var(--text);
+}
+
+.nav-link.active {
+    background: var(--panel2);
+    color: var(--accent);
+}
+
+.pbtn.primary {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.bench-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.bench-controls label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+}
+
+.bench-picker {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.bench-picker-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.pack-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 2px 12px;
+    max-height: 180px;
+    overflow-y: auto;
+    margin-top: 8px;
+}
+
+.pack-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 4px;
+    border-radius: 5px;
+    color: var(--text);
+}
+
+.pack-row:hover {
+    background: var(--panel2);
+}
+
+.pack-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bench-progress {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.bench-progress-label {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 6px;
+}
+
+.bench-bar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--panel2);
+    overflow: hidden;
+}
+
+.bench-bar-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.15s linear;
+}
+
+@keyframes bench-bar-starting {
+    from { transform: translateX(-110%); }
+    to { transform: translateX(320%); }
+}
+
+.bench-bar-fill.starting {
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    animation: bench-bar-starting 1.1s ease-in-out infinite;
+}
+
+.bench-error {
+    padding: 8px 14px;
+    color: #d98a8a;
+}
+
+.bench-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    padding: 12px 14px;
+}
+
+.bench-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+    padding: 10px 12px;
+}
+
+.bench-card.idle {
+    color: var(--muted);
+}
+
+.bench-card-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+.bench-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 2px 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.bench-compare {
+    padding: 0 14px 12px;
+    color: var(--accent);
+}
+
+.bench-table-wrap {
+    max-height: 420px;
+    overflow: auto;
+    margin: 0 14px 14px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.bench-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.bench-table th,
+.bench-table td {
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.bench-table th:first-child,
+.bench-table td:first-child {
+    text-align: left;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.bench-table th {
+    position: sticky;
+    top: 0;
+    background: var(--panel2);
+    color: var(--muted);
+}
+
+.bench-table .good {
+    color: #3ddc84;
+}
+
+.bench-table .bad {
+    color: #d98a8a;
+}
+
+.monitor-table {
+    margin: 0 14px 14px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-x: auto;
+}
+
+.monitor-head,
+.monitor-row {
+    display: grid;
+    grid-template-columns: minmax(110px, 1.1fr) 94px minmax(150px, 1.5fr) minmax(120px, 1.3fr) 54px 78px 78px 58px 84px;
+    gap: 10px;
+    align-items: center;
+    min-width: 860px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.monitor-head {
+    position: sticky;
+    top: 0;
+    background: var(--panel2);
+    color: var(--muted);
+}
+
+.monitor-row:last-child {
+    border-bottom: 0;
+}
+
+.monitor-row.active {
+    background: rgba(77, 159, 255, 0.07);
+}
+
+.monitor-row.done {
+    background: color-mix(in srgb, var(--success) 8%, transparent);
+    box-shadow: inset 3px 0 0 var(--success);
+}
+
+.monitor-row.done .monitor-progress,
+.monitor-row.done .monitor-run-id {
+    color: var(--success);
+}
+
+.monitor-row.done .bench-bar-fill {
+    background: var(--success);
+}
+
+.monitor-row.failed {
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+    box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.monitor-row.failed .monitor-progress {
+    color: var(--danger);
+}
+
+.monitor-row.failed .bench-bar-fill {
+    background: var(--danger);
+}
+
+.monitor-id {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.monitor-run-id {
+    font-weight: 600;
+}
+
+.monitor-source {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--panel2);
+    color: var(--muted);
+}
+
+.monitor-metrics {
+    display: contents;
+}
+
+.monitor-config,
+.monitor-time,
+.monitor-created,
+.monitor-metric {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.monitor-progress .bench-progress-label {
+    margin-bottom: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .monitor-row .bench-bar-fill {
+        transition-duration: 0ms !important;
+    }
+
+    .monitor-row .bench-bar-fill.starting {
+        animation: none;
+        transform: none;
+        background: var(--accent);
+        opacity: 0.45;
+    }
+}
+
+.monitor-row .pbtn {
+    padding: 4px 8px;
+    font-size: 12px;
+}
+
+.monitor-error {
+    grid-column: 1 / -1;
+    color: var(--danger);
+    overflow-wrap: anywhere;
+}
+
+.monitor-entry {
+    border-bottom: 1px solid var(--border);
+}
+
+.monitor-entry:last-child {
+    border-bottom: 0;
+}
+
+.monitor-row.selected {
+    background: rgba(77, 159, 255, 0.12);
+}
+
+.monitor-row.done.selected {
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+}
+
+.monitor-row.failed.selected {
+    background: color-mix(in srgb, var(--danger) 16%, transparent);
+}
+
+.monitor-run-id.link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.monitor-run-id.link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.monitor-detail {
+    padding: 12px 14px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--panel2);
+    font-size: 12px;
+}
+
+.detail-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.detail-head > div:first-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.detail-empty {
+    padding: 10px 0;
+    color: var(--muted);
+}
+
+.detail-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    gap: 8px 12px;
+    margin-bottom: 14px;
+}
+
+.detail-summary-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.detail-summary-cell strong {
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.monitor-detail h4 {
+    margin: 14px 0 6px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.detail-backends {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+}
+
+.detail-backend {
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+}
+
+.detail-backend h4 {
+    margin: 0 0 6px;
+}
+
+.detail-stage-row {
+    display: grid;
+    grid-template-columns: minmax(60px, 1fr) repeat(3, minmax(58px, 0.7fr));
+    gap: 6px;
+    padding: 2px 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.detail-stage-row.head {
+    color: var(--muted);
+}
+
+.detail-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 6px;
+    color: var(--muted);
+}
+
+.detail-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.detail-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+}
+
+.detail-table th,
+.detail-table td {
+    padding: 4px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+}
+
+.detail-table th {
+    color: var(--muted);
+    font-weight: 500;
+}
+
+.detail-table td:first-child {
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.detail-warning {
+    padding: 3px 0;
+    color: #d98a8a;
+    overflow-wrap: anywhere;
+}
+
+.detail-env {
+    margin-top: 12px;
+    overflow-wrap: anywhere;
+}
+
+.monitor .good {
+    color: #3ddc84;
+}
+
+.monitor .bad {
+    color: #d98a8a;
+}
+
 .foot {
     padding: 6px 14px 26px;
     text-align: center;
     color: var(--muted);
     font-size: 12px;
+}
+
+@media (max-width: 800px) {
+    .monitor-table {
+        margin: 0 10px 12px;
+        border: 0;
+        border-radius: 0;
+        overflow: visible;
+    }
+
+    .monitor-head {
+        display: none;
+    }
+
+    .monitor-row {
+        min-width: 0;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        grid-template-areas:
+            "id time action"
+            "created created created"
+            "config config config"
+            "progress progress progress"
+            "metrics metrics metrics"
+            "error error error";
+        gap: 8px 10px;
+        margin-bottom: 8px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--panel);
+    }
+
+    .monitor-row:last-child {
+        margin-bottom: 0;
+    }
+
+    .monitor-id { grid-area: id; }
+    .monitor-created { grid-area: created; color: var(--muted); }
+    .monitor-time { grid-area: time; justify-self: end; color: var(--muted); }
+    .monitor-action { grid-area: action; justify-self: end; }
+    .monitor-config { grid-area: config; white-space: normal; }
+    .monitor-progress { grid-area: progress; }
+    .monitor-metrics {
+        grid-area: metrics;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px 16px;
+    }
+    .monitor-error { grid-area: error; }
+
+    .monitor-row .monitor-metric::before {
+        content: attr(data-label) ' ';
+        color: var(--muted);
+        font-size: 11px;
+    }
+
+    .monitor-row .pbtn {
+        min-height: 36px;
+        padding: 6px 10px;
+        font-size: 13px;
+    }
+
+    .monitor .nav {
+        flex-wrap: wrap;
+        justify-content: center;
+        max-width: 100%;
+    }
+
+    .monitor .bench-controls > .muted {
+        flex-basis: 100%;
+    }
 }

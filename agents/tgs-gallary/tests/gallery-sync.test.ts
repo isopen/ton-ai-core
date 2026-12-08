@@ -12,6 +12,7 @@ const LIB_CORE = join(AGENT_DIR, 'tgcloud', 'lib', 'ton-ai-core');
 const APP_CORE = join(AGENT_DIR, 'app', 'vendor', 'ton-ai-core');
 const APP_ATOM = join(AGENT_DIR, 'app', 'vendor', 'atom');
 const APP_TGS = join(AGENT_DIR, 'app', 'vendor', 'tgs');
+const APP_TLOTTIE = join(AGENT_DIR, 'app', 'vendor', 'tlottie');
 const APP_FIXTURES = join(AGENT_DIR, 'app', 'fixtures');
 const EMOJI_SRC = process.env.TGS_FIXTURES_DIR
     ? process.env.TGS_FIXTURES_DIR
@@ -91,8 +92,15 @@ describe('tgs-gallary generated tree', () => {
         assert.equal(sha(wasm), sha(join(PLUGIN_WASM, 'tgs_wasm_bg.wasm')), 'stale wasm copy: run npm run sync');
         const text = readFileSync(glue, 'utf8');
         assert.ok(text.includes('export class TgsRender'), 'glue must export TgsRender');
+        assert.ok(text.includes('renderStraight'), 'glue must expose straight rendering');
         assert.ok(text.includes('export async function init'), 'glue must export init');
         assert.ok(text.includes('tgs_wasm_bg.wasm'), 'glue must resolve the wasm asset');
+    });
+
+    test('tlottie wasm is vendored from the pinned upstream build', () => {
+        const wasm = join(APP_TLOTTIE, 'tlottie.wasm');
+        assert.ok(existsSync(wasm), 'missing vendored tlottie.wasm: run npm run sync');
+        assert.equal(sha(wasm), '06b84879a0db5a6e629fe5b7367d8285166b54ca5cbf5ec9a9b8fa4a117bb602');
     });
 
     test('emoji files are packed into static shards under the 1000-file limit', () => {

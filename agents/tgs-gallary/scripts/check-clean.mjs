@@ -4,7 +4,10 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const agent = join(root, '..');
-const TGS_GLUE = join(agent, 'app', 'vendor', 'tgs', 'tgs_wasm.js');
+const VENDORED = new Set([
+  join(agent, 'app', 'vendor', 'tgs', 'tgs_wasm.js'),
+  join(agent, 'app', 'vendor', 'fflate', 'fflate.js'),
+]);
 
 const FORBIDDEN = [
   [/['"]node:/, 'node: import (no Node builtins in the isolate)'],
@@ -30,7 +33,7 @@ function walk(dir, out = []) {
 let failed = false;
 for (const target of [join(agent, 'tgcloud'), join(agent, 'app')]) {
   for (const file of walk(target)) {
-    if (file === TGS_GLUE) continue;
+    if (VENDORED.has(file)) continue;
     const text = readFileSync(file, 'utf8');
     for (const [pattern, why] of FORBIDDEN) {
       if (pattern.test(text)) {

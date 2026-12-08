@@ -64,6 +64,28 @@ describe('Bot API 10.4 widgets', () => {
         });
     });
 
+    test('sendWidget carries the initial chat state for an interactive widget', async () => {
+        const message = { message_id: 3, date: 0, chat: { id: 1, type: 'private' } };
+        const { calls, fakeFetch } = captureFetch(message);
+        globalThis.fetch = fakeFetch;
+
+        await createSkills().sendWidget({
+            chat_id: 1,
+            html: '<button>x</button>',
+            caption: 'Bench monitor',
+            allow_queries: true,
+            chat_data: '{"v":1,"s":"run-1"}',
+        });
+
+        assert.deepEqual(calls[0].body, {
+            chat_id: 1,
+            html: '<button>x</button>',
+            caption: 'Bench monitor',
+            allow_queries: true,
+            chat_data: '{"v":1,"s":"run-1"}',
+        });
+    });
+
     test('sendSharedWidget posts the shared widget id', async () => {
         const { calls, fakeFetch } = captureFetch({ message_id: 2, date: 0, chat: { id: 1, type: 'private' } });
         globalThis.fetch = fakeFetch;

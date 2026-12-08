@@ -27,7 +27,11 @@ describe('tgs-gallary mini app', () => {
         assert.ok(text.includes("from './vendor/ton-ai-core/agent/index.js'"), 'must import the vendored agent');
         assert.ok(text.includes('extends BaseAgent'), 'must subclass BaseAgent');
         assert.ok(text.includes("from './vendor/atom/jsx-runtime.js'"), 'must use Atom for the UI');
-        assert.ok(text.includes("from './vendor/tgs/tgs_wasm.js'"), 'must use the vendored tgs renderer');
+        assert.ok(text.includes("from './render-backends.js'"), 'must use the renderer backend adapter');
+        assert.ok(
+            readFileSync(join(APP, 'render-backends.js'), 'utf8').includes("from './vendor/tgs/tgs_wasm.js'"),
+            'the adapter must use the vendored tgs renderer',
+        );
         assert.ok(text.includes("from './gallery-core.js'"), 'must use the shared pagination helpers');
         assert.ok(text.includes("from './fixtures/manifest.js'"), 'must load the generated emoji packs');
         assert.ok(text.includes('filterFiles'), 'must filter emoji from the search box');
@@ -37,11 +41,14 @@ describe('tgs-gallary mini app', () => {
         assert.ok(text.includes('createCellObserver'), 'must gate animation on viewport visibility');
         assert.ok(text.includes('!visible || !animReady'), 'must not animate offscreen cells');
         assert.ok(text.includes('renderSize(size, window.devicePixelRatio)'), 'must scale the backing store for high-DPI screens');
-        assert.ok(text.includes('renderer.render(inFrame + (frame % frames), px, px)'), 'must render at the scaled backing size');
+        assert.ok(text.includes('renderer.render(frame % frames, image.data)'), 'must render at the scaled backing size');
         assert.ok(text.includes('FpsMeter'), 'must show the current page frame rate');
         assert.ok(!text.includes('FPS_OPTIONS'), 'the frame rate must not be a user setting');
         assert.ok(!text.includes('setFps'), 'the frame rate must not be a user setting');
-        assert.ok(text.includes('loadShard'), 'must load emoji from static shards');
+        assert.ok(readFileSync(join(APP, 'fixture-loader.js'), 'utf8').includes('loadShard'), 'must load emoji from static shards');
+        assert.ok(text.includes("from './bench.js'"), 'must expose benchmark pages');
+        assert.ok(text.includes("path.indexOf('/bench-packs')"), 'must route to the packs benchmark');
+        assert.ok(text.includes("path.indexOf('/bench-all')"), 'must route to the all-files benchmark');
         assert.ok(text.includes('Search emoji'), 'must expose a search input');
         assert.ok(text.includes('fixtureStats'), 'must call the cloud skill');
         for (const bad of [/node:/, /require\s*\(/, /\bprocess\./, /\bBuffer\b/, /from\s+['"]@/, /from\s+['"]node/]) {

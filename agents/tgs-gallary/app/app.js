@@ -2,8 +2,16 @@ import { BaseAgent } from './vendor/ton-ai-core/agent/index.js';
 import { h } from './vendor/atom/jsx-runtime.js';
 import { render } from './vendor/atom/render.js';
 import { useEffect, useRef, useState } from './vendor/atom/hooks.js';
-import initTgs, { TgsRender, getMemory } from './vendor/tgs/tgs_wasm.js';
-import { PACKS, COUNT, BYTES, EMPTY, BUILD } from './fixtures/manifest.js';
+import { loadBackend } from './render-backends.js';
+import { loadShard, loadFixture } from './fixture-loader.js';
+import { Nav, PacksBench, AllBench } from './bench.js';
+import { installBenchApi } from './bench-api.js';
+import { resumeCandidate } from './bench-checkpoint.js';
+import { createBrowserRegistry } from './bench-registry.js';
+import { BenchMonitor } from './bench-monitor.js';
+import { PACKS, COUNT, BYTES, EMPTY } from './fixtures/manifest.js';
+import { APP_VERSION, BUILD_AT } from './version.js';
+import { WASM_CACHE_KEY } from './wasm-identity.js';
 import {
     FPS_MAX,
     PER_PAGE_MAX,
@@ -94,75 +102,6 @@ class GalleryAgent extends BaseAgent {
 }
 
 const agent = new GalleryAgent();
-let wasmReady = null;
-
-function ensureWasm() {
-    if (wasmReady === null) wasmReady = initTgs();
-    return wasmReady;
-}
-
-const INV = new Uint32Array(256);
-for (let a = 1; a < 256; a++) INV[a] = Math.round((255 * 65536) / a);
-
-function unpremulInto(src, dst) {
-    for (let i = 0; i < src.length; i += 4) {
-        const a = src[i + 3];
-        if (a === 255) {
-            dst[i] = src[i];
-            dst[i + 1] = src[i + 1];
-            dst[i + 2] = src[i + 2];
-            dst[i + 3] = 255;
-        } else if (a === 0) {
-            dst[i] = 0;
-            dst[i + 1] = 0;
-            dst[i + 2] = 0;
-            dst[i + 3] = 0;
-        } else {
-            const f = INV[a];
-            const r = (src[i] * f) >> 16;
-            const g = (src[i + 1] * f) >> 16;
-            const b = (src[i + 2] * f) >> 16;
-            dst[i] = r > 255 ? 255 : r;
-            dst[i + 1] = g > 255 ? 255 : g;
-            dst[i + 2] = b > 255 ? 255 : b;
-            dst[i + 3] = a;
-        }
-    }
-}
-
-const SHARD_CACHE_MAX = 16;
-const shardCache = new Map();
-
-function loadShard(name) {
-    let pending = shardCache.get(name);
-    if (!pending) {
-        pending = fetch('./fixtures/data/' + name + '?v=' + BUILD, { cache: 'force-cache' })
-            .then(async (res) => {
-                if (!res.ok) throw new Error('HTTP ' + res.status);
-                return new Uint8Array(await res.arrayBuffer());
-            });
-        pending.catch(() => shardCache.delete(name));
-        shardCache.set(name, pending);
-        if (shardCache.size > SHARD_CACHE_MAX) {
-            const oldest = shardCache.keys().next().value;
-            shardCache.delete(oldest);
-        }
-    }
-    return pending;
-}
-
-async function loadFixture(item) {
-    const shard = await loadShard(item.shard);
-    const buf = shard.subarray(item.offset, item.offset + item.size);
-    if (buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-        if (typeof DecompressionStream === 'undefined') {
-            throw new Error('DecompressionStream is unavailable');
-        }
-        const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-        return await new Response(stream).text();
-    }
-    return new TextDecoder().decode(buf);
-}
 
 const cellObserver = createCellObserver((target, visible) => {
     const notify = target.__tgsCellVisible;
@@ -170,7 +109,7 @@ const cellObserver = createCellObserver((target, visible) => {
 });
 
 function EmojiCell(props) {
-    const { item, size, pausedAll } = props;
+    const { item, size, pausedAll, backend } = props;
     const px = typeof window !== 'undefined'
         ? renderSize(size, window.devicePixelRatio)
         : size;
@@ -200,7 +139,6 @@ function EmojiCell(props) {
         let renderMs = 0;
         let lastMetrics = 0;
         let frames = 1;
-        let inFrame = 0;
         let srcFps = 60;
         let loadMs = 0;
 
@@ -223,9 +161,7 @@ function EmojiCell(props) {
             frame = want;
 
             const t0 = performance.now();
-            renderer.render(inFrame + (frame % frames), px, px);
-            const src = new Uint8Array(getMemory().buffer, renderer.data_ptr(), renderer.data_len());
-            unpremulInto(src, image.data);
+            renderer.render(frame % frames, image.data);
             ctx.putImageData(image, 0, 0);
             const cost = performance.now() - t0;
             renderMs = renderMs === 0 ? cost : renderMs * 0.85 + cost * 0.15;
@@ -240,27 +176,25 @@ function EmojiCell(props) {
             started = true;
             try {
                 const startedAt = performance.now();
-                const json = await loadFixture(item);
+                const [driver, json] = await Promise.all([loadBackend(backend), loadFixture(item)]);
                 if (disposed) return;
-                renderer = new TgsRender(json, px, px);
+                renderer = driver.create(json, px);
                 loadMs = performance.now() - startedAt;
                 if (disposed) {
                     renderer.free();
                     renderer = null;
                     return;
                 }
-                frames = Math.max(1, renderer.frame_count());
-                inFrame = renderer.in_frame();
+                frames = renderer.frames;
                 srcFps = item.fr > 0 ? item.fr : 60;
                 ctx = canvas.getContext('2d');
                 image = ctx.createImageData(px, px);
 
                 let hasPixels = false;
                 for (let f = 0; f < Math.min(frames, 8) && !hasPixels; f++) {
-                    renderer.render(inFrame + f, px, px);
-                    const probe = new Uint8Array(getMemory().buffer, renderer.data_ptr(), renderer.data_len());
-                    for (let i = 3; i < probe.length; i += 4) {
-                        if (probe[i] !== 0) { hasPixels = true; break; }
+                    renderer.render(f, image.data);
+                    for (let i = 3; i < image.data.length; i += 4) {
+                        if (image.data[i] !== 0) { hasPixels = true; break; }
                     }
                 }
                 if (!hasPixels) {
@@ -314,7 +248,7 @@ function EmojiCell(props) {
                 try { renderer.free(); } catch {}
             }
         };
-    }, [item.file, size, px]);
+    }, [item.file, size, px, backend]);
 
     const classes = ['cell'];
     if (status === 'loading') classes.push('loading');
@@ -448,6 +382,7 @@ function App() {
     const [query, setQuery] = useState('');
     const [grouped, setGrouped] = useState(false);
     const [pausedAll, setPausedAll] = useState(false);
+    const [backend, setBackend] = useState('tgs');
     const [serverStats, setServerStats] = useState('');
 
     useEffect(() => {
@@ -458,7 +393,7 @@ function App() {
         agent.on('manifest', onManifest);
         (async () => {
             try {
-                await ensureWasm();
+                await loadBackend('tgs');
                 await agent.initialize();
                 await agent.start();
                 if (alive && agent.manifest) onManifest(agent.manifest);
@@ -490,6 +425,7 @@ function App() {
         item,
         size: cellSize,
         pausedAll,
+        backend,
     });
 
     let content;
@@ -534,9 +470,16 @@ function App() {
     return h('div', { class: 'app' }, [
         h('header', { class: 'top' }, [
             h('div', { class: 'titles' }, [
-                h('h1', null, 'TGS Gallary'),
+                h('div', { class: 'title-row' }, [
+                    h('h1', null, 'TGS Gallary'),
+                    h('span', {
+                        class: 'ver',
+                        title: 'Build ' + APP_VERSION + ' · ' + BUILD_AT + ' · wasm ' + WASM_CACHE_KEY,
+                    }, 'v' + APP_VERSION),
+                ]),
                 h('div', { class: 'stats' }, failure ? 'error: ' + failure : statsLine),
             ]),
+            h(Nav, { active: 'gallery' }),
             h('div', { class: 'controls' }, [
                 h('input', {
                     class: 'search',
@@ -570,6 +513,16 @@ function App() {
                         onChange: commitSize,
                     }),
                 ]),
+                h('button', {
+                    type: 'button',
+                    class: backend === 'tgs' ? 'pbtn active' : 'pbtn',
+                    onClick: () => setBackend('tgs'),
+                }, 'tgs wasm'),
+                h('button', {
+                    type: 'button',
+                    class: backend === 'tlottie' ? 'pbtn active' : 'pbtn',
+                    onClick: () => setBackend('tlottie'),
+                }, 'tlottie wasm'),
                 h(FpsMeter),
                 h('button', {
                     type: 'button',
@@ -589,9 +542,118 @@ function App() {
         h('main', { class: 'grid', style: { '--cell': cellSize + 'px' } }, content),
         h(Pager, { page: safePage, total, perPage, onPage: setPage }),
         h('footer', { class: 'foot' },
-            'Click an emoji to pause/resume. Rust/WASM from @ton-ai/tgs, UI on @ton-ai/atom.'),
+            'Click an emoji to pause/resume. Renderer: ' + (backend === 'tgs' ? 'tgs wasm' : 'tlottie wasm')
+            + '. UI on @ton-ai/atom · v' + APP_VERSION + '.'),
     ]);
 }
 
+const cliCall = typeof globalThis.__TGS_BENCH_CLI_CALL__ === 'function'
+    ? globalThis.__TGS_BENCH_CLI_CALL__
+    : null;
+const benchRegistry = globalThis.__TGS_BENCH_NO_REGISTRY__
+    ? null
+    : (cliCall ? createBrowserRegistry({ source: 'cli', call: cliCall }) : createBrowserRegistry());
+const benchApi = installBenchApi(globalThis, benchRegistry);
+
+let resumePending = false;
+
+function showResumeNotice(candidate) {
+    const done = Math.max(0, ...Object.values(candidate.checkpoint.backends || {})
+        .map((backend) => Number(backend && backend.done) || 0));
+    const text = 'Bench resumed from checkpoint (' + done + ' files already done).';
+    const tg = typeof window !== 'undefined' && window.Telegram && window.Telegram.WebApp;
+    if (tg && typeof tg.showToast === 'function') {
+        tg.showToast(text);
+        return;
+    }
+    if (typeof document === 'undefined' || !document.body) return;
+    const notice = document.createElement('div');
+    notice.textContent = text;
+    notice.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;'
+        + 'padding:12px 16px;border-radius:10px;background:var(--color-surface,#1e1e1e);'
+        + 'color:var(--color-text-primary,#fff);box-shadow:0 2px 12px rgba(0,0,0,.25);';
+    document.body.appendChild(notice);
+    setTimeout(() => notice.remove(), 5000);
+}
+
+function onMonitorRoute() {
+    return typeof location !== 'undefined' && location.pathname.indexOf('/bench-monitor') === 0;
+}
+
+async function resumeInterruptedBench() {
+    if (onMonitorRoute()) return;
+    if (!benchApi || !benchRegistry || resumePending || benchApi.status.running) return;
+    resumePending = true;
+    try {
+        const candidate = resumeCandidate(await benchRegistry.list());
+        if (!candidate || benchApi.status.running) return;
+        showResumeNotice(candidate);
+        benchApi.run({
+            ...candidate.config,
+            runId: candidate.row.id,
+            source: 'ui',
+            resume: candidate.checkpoint,
+        }).catch((e) => console.warn('benchmark resume failed:', e && e.message ? e.message : e));
+    } catch (e) {
+        console.warn('benchmark resume lookup failed:', e && e.message ? e.message : e);
+    } finally {
+        resumePending = false;
+    }
+}
+resumeInterruptedBench();
+setInterval(() => { resumeInterruptedBench(); }, 5000);
+
+if (typeof window !== 'undefined' && benchApi) {
+    window.addEventListener('pagehide', () => { benchApi.suspend(); });
+    window.addEventListener('pageshow', () => {
+        benchApi.touch();
+        resumeInterruptedBench();
+    });
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                benchApi.suspend();
+                return;
+            }
+            benchApi.touch();
+            resumeInterruptedBench();
+        });
+    }
+}
+
+function routeFor(path) {
+    if (path.indexOf('/bench-packs') === 0) return PacksBench;
+    if (path.indexOf('/bench-all') === 0) return AllBench;
+    if (path.indexOf('/bench-monitor') === 0) return BenchMonitor;
+    return App;
+}
+
 const container = document.getElementById('root');
-if (container) render(App, container);
+function renderRoute() {
+    if (!container || typeof location === 'undefined') return;
+    render(routeFor(location.pathname), container);
+}
+if (container) {
+    renderRoute();
+    if (typeof window !== 'undefined') {
+        window.addEventListener('popstate', () => {
+            renderRoute();
+            if (benchApi) benchApi.touch();
+        });
+        document.addEventListener('click', (event) => {
+            if (event.defaultPrevented || event.button !== 0) return;
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            const target = event.target;
+            const link = target && target.closest ? target.closest('a[href]') : null;
+            if (!link || link.target || link.hasAttribute('download')) return;
+            const url = new URL(link.href, location.href);
+            if (url.origin !== location.origin) return;
+            if (url.pathname !== '/' && url.pathname.indexOf('/bench') !== 0) return;
+            if (url.pathname === location.pathname) return;
+            event.preventDefault();
+            history.pushState({}, '', url.pathname + url.search);
+            renderRoute();
+            if (benchApi) benchApi.touch();
+        });
+    }
+}

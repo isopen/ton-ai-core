@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { writeVersionFile } from './version.mjs';
 
 const scripts = fileURLToPath(new URL('.', import.meta.url));
 const agent = resolve(scripts, '..');
@@ -19,6 +20,8 @@ const coreSrc = join(coreDir, 'src');
 const atomDir = join(root, 'plugins', 'atom');
 const atomSrc = join(atomDir, 'src');
 const tgsWasmDir = join(root, 'plugins', 'tgs', 'src', 'rust', 'wasm');
+const tlottieUrl = 'https://raw.githubusercontent.com/dkaraush/tlottie/a9164a08318bec7451cb78b79ef1d8660e2f737e/examples/web/tlottie.wasm';
+const tlottieSha256 = '06b84879a0db5a6e629fe5b7367d8285166b54ca5cbf5ec9a9b8fa4a117bb602';
 const fixturesSrc = process.env.TGS_FIXTURES_DIR
     ? resolve(process.env.TGS_FIXTURES_DIR)
     : join(homedir(), 'Documents', 'tgs_data');
@@ -207,7 +210,32 @@ try {
         glue,
     ].join('\n'));
     writeFileSync(join(tgsDest, 'tgs_wasm_bg.wasm'), readFileSync(join(tgsWasmDir, 'tgs_wasm_bg.wasm')));
-    console.log(`tgs wasm vendored (${statSync(join(tgsDest, 'tgs_wasm_bg.wasm')).size} bytes)`);
+    const wasmSha = shaFile(join(tgsWasmDir, 'tgs_wasm_bg.wasm'));
+    writeFileSync(join(appDir, 'wasm-identity.js'), [
+        '// GENERATED from plugins/tgs/src/rust/wasm/tgs_wasm_bg.wasm — do not edit by hand.',
+        '// Regenerate: npm run sync -w @ton-ai/tgs-gallary',
+        `export const WASM_SHA256 = '${wasmSha}';`,
+        `export const WASM_CACHE_KEY = '${wasmSha.slice(0, 12)}';`,
+        '',
+    ].join('\n'));
+    console.log(`tgs wasm vendored (${statSync(join(tgsDest, 'tgs_wasm_bg.wasm')).size} bytes, sha256 ${wasmSha.slice(0, 12)})`);
+
+    const tlResponse = await fetch(tlottieUrl);
+    if (!tlResponse.ok) {
+        console.error(`sync failed: tlottie wasm download HTTP ${tlResponse.status}`);
+        process.exit(1);
+    }
+    const tlBytes = Buffer.from(await tlResponse.arrayBuffer());
+    const tlSha = createHash('sha256').update(tlBytes).digest('hex');
+    if (tlSha !== tlottieSha256) {
+        console.error(`sync failed: tlottie wasm sha256 ${tlSha}, expected ${tlottieSha256}`);
+        process.exit(1);
+    }
+    const tlottieDest = join(appDir, 'vendor', 'tlottie');
+    rmSync(tlottieDest, { recursive: true, force: true });
+    mkdirSync(tlottieDest, { recursive: true });
+    writeFileSync(join(tlottieDest, 'tlottie.wasm'), tlBytes);
+    console.log(`tlottie wasm vendored (${tlBytes.length} bytes, sha256 ${tlSha.slice(0, 12)})`);
 
     if (!existsSync(fixturesSrc)) {
         console.error(`sync failed: missing emoji folder ${fixturesSrc} — set TGS_FIXTURES_DIR`);
@@ -390,6 +418,9 @@ try {
     if (empty.length > 0) {
         console.log(`skipped ${empty.length} empty emoji: ${empty.join(', ')}`);
     }
+    const pkg = JSON.parse(readFileSync(join(agent, 'package.json'), 'utf8'));
+    const stamped = writeVersionFile(agent, pkg.version || '0.0.0');
+    console.log(`app version stamped (${stamped.version})`);
 } finally {
     rmSync(tmp, { recursive: true, force: true });
 }
