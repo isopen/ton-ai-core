@@ -338,7 +338,7 @@ export class MainThreadRenderer implements IAnimatedRenderer {
       this.framesCount = this.isStatic ? 1 : Math.max(1, this.anim.outFrame - this.anim.inFrame);
       await ensureTgsWasmActive();
       const wasWasm = this.wasm;
-      this.wasm = createNativeRender(nativeBackendPref(), json, this.anim, this.imgSize);
+      this.wasm = createNativeRender(nativeBackendPref(), json, this.anim, this.imgSize, this.tgsUrl);
       if (this.wasm && !wasWasm) log.info('[AnimatedRenderer] native render backend', this.renderId, this.imgSize + 'px', this.isStatic ? 'static' : String(this.framesCount) + 'fr');
       else if (!this.wasm && wasWasm) log.info('[AnimatedRenderer] native render backend disabled, canvas fallback', this.renderId);
       if (wasWasm && wasWasm !== this.wasm) { try { wasWasm.free?.(); } catch {} }

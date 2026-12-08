@@ -5662,8 +5662,8 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border: none;
   border-radius: 50%;
@@ -5686,8 +5686,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   border: none;
   border-radius: 50%;
   background: #EEF2F6;
@@ -6150,8 +6150,8 @@ body {
 
 .login-qr-wrap {
   position: relative;
-  width: 280px;
-  height: 280px;
+  width: min(280px, 100%);
+  aspect-ratio: 1;
   margin: 0 auto 16px;
   display: flex;
   align-items: center;
@@ -6159,15 +6159,15 @@ body {
 }
 
 .login-qr-img {
-  width: 280px;
-  height: 280px;
+  width: 100%;
+  height: 100%;
   border-radius: 16px;
 }
 
 .login-qr-content {
   position: relative;
-  width: 280px;
-  height: 280px;
+  width: 100%;
+  height: 100%;
   opacity: 0;
 }
 

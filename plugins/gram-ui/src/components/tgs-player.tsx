@@ -187,7 +187,7 @@ export function TgsPlayer(props: TgsPlayerProps) {
                     const sizeHint = Math.max(4, Math.min(parsed.width, parsed.height));
                     const backend = nativeBackendPref();
                     if (backend !== 'canvas' && isTgsNativeRenderActive() && tgsWasmRenderSupports(parsed)) {
-                        wasmRef.current = wasmCreateTgsRender(json, sizeHint, sizeHint) || null;
+                        wasmRef.current = wasmCreateTgsRender(json, sizeHint, sizeHint, cacheKey) || null;
                         if (wasmRef.current) tgsLog.info('[TGS_LOG] wasm render backend', backend);
                     }
                 } catch (backendErr) {

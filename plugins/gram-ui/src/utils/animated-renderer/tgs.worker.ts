@@ -190,7 +190,7 @@ async function load(renderId: string, tgsUrl: string, tgsJson: string | Uint8Arr
     const reduceFactor = anim.fps % maxFps === 0 ? anim.fps / maxFps : 1;
     const isStatic = !hasAnimatedProperties(anim);
     await ensureTgsWasmActive();
-    const wasm = createNativeRender(nativeBackendPref(), json, anim, imgSize);
+    const wasm = createNativeRender(nativeBackendPref(), json, anim, imgSize, tgsUrl);
     log.info('[tgs-worker] backend', renderId, wasm ? 'wasm' : 'canvas', imgSize + 'px', isStatic ? 'static' : String(Math.max(1, Math.ceil((anim.outFrame - anim.inFrame) / reduceFactor))) + 'fr');
     const entry: WorkerAnim = {
       anim,

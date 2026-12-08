@@ -492,9 +492,7 @@ function PhoneView({ state, dispatch }: { state: AppState; dispatch: Dispatch })
       </button>
 
       <div class="login-divider">
-        <span class="login-divider-line"></span>
-        <span class="login-divider-text">{t(S.AUTH_QR_BUTTON) ? '' : 'or'}</span>
-        <span class="login-divider-line"></span>
+        <span class="login-divider-line" aria-hidden="true"></span>
       </div>
 
       <button class="login-btn login-btn-secondary" type="button" onClick={() => handleRequestQr(dispatch)}>

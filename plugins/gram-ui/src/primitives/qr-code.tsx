@@ -60,6 +60,9 @@ export function QrCode({
   const normalizedDark = darkColor ?? QR_DEFAULTS.darkColor;
   const normalizedLight = lightColor ?? QR_DEFAULTS.lightColor;
   const shouldShowLogo = showLogo ?? (variant !== 'small' && normalizedSize >= 128);
+  const boxStyle = variant === 'small' || variant === 'inline'
+    ? { width: `${normalizedSize}px`, height: `${normalizedSize}px` }
+    : { width: '100%', maxWidth: `${normalizedSize}px`, aspectRatio: '1' };
 
   const validation = (() => {
     if (dataUrlProp) return { valid: true } as const;
@@ -175,7 +178,7 @@ export function QrCode({
   if (!value && !dataUrlProp) {
     if (loadingFallback) return loadingFallback;
     return (
-      <div class={`qr-code qr-code--empty ${className || ''}`} style={{ width: `${normalizedSize}px`, height: `${normalizedSize}px`, ...style }} role="status" aria-label={t(S.QR_EMPTY)}>
+      <div class={`qr-code qr-code--empty ${className || ''}`} style={{ ...boxStyle, display: 'flex', alignItems: 'center', justifyContent: 'center', ...style }} role="status" aria-label={t(S.QR_EMPTY)}>
         <div class="login-spinner" role="status" aria-label={t(S.QR_LOADING)}></div>
       </div>
     );
@@ -184,7 +187,7 @@ export function QrCode({
   if (!validation.valid) {
     if (errorFallback) return errorFallback;
     return (
-      <div class={`qr-code qr-code--error ${className || ''}`} style={style} role="alert" aria-label={t(S.QR_ERROR)}>
+      <div class={`qr-code qr-code--error ${className || ''}`} style={{ ...boxStyle, display: 'flex', alignItems: 'center', justifyContent: 'center', ...style }} role="alert" aria-label={t(S.QR_ERROR)}>
         <span style={{ fontSize: '12px', color: 'var(--danger, #ff303c)', textAlign: 'center', padding: '8px' }}>{error || validation.error}</span>
       </div>
     );
@@ -193,7 +196,7 @@ export function QrCode({
   if (error) {
     if (errorFallback) return errorFallback;
     return (
-      <div class={`qr-code qr-code--error ${className || ''}`} style={{ width: `${normalizedSize}px`, height: `${normalizedSize}px`, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg-surface)', borderRadius: '12px', ...style }} role="alert">
+      <div class={`qr-code qr-code--error ${className || ''}`} style={{ ...boxStyle, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg-surface)', borderRadius: '12px', ...style }} role="alert">
         <span style={{ fontSize: '12px', color: 'var(--danger)', padding: '8px', textAlign: 'center' }}>{error.slice(0, 80)}</span>
       </div>
     );
@@ -202,7 +205,7 @@ export function QrCode({
   if (!dataUrl) {
     if (loadingFallback) return loadingFallback;
     return (
-      <div class={`qr-code qr-code--loading ${className || ''}`} style={{ width: `${normalizedSize}px`, height: `${normalizedSize}px`, display: 'flex', alignItems: 'center', justifyContent: 'center', ...style }} role="status" aria-label={t(S.QR_LOADING)}>
+      <div class={`qr-code qr-code--loading ${className || ''}`} style={{ ...boxStyle, display: 'flex', alignItems: 'center', justifyContent: 'center', ...style }} role="status" aria-label={t(S.QR_LOADING)}>
         <div class="login-spinner"></div>
       </div>
     );
@@ -226,7 +229,7 @@ export function QrCode({
   const logoSz = logoSize ?? (normalizedSize >= 256 ? 28 : Math.round(normalizedSize * 0.12));
 
   return (
-    <div class={`qr-code login-qr-wrap ${className || ''}`} style={{ width: `${normalizedSize}px`, height: `${normalizedSize}px`, maxWidth: '100%', position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', ...style }} role="img" aria-label={alt}>
+    <div class={`qr-code login-qr-wrap ${className || ''}`} style={{ ...boxStyle, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', ...style }} role="img" aria-label={alt}>
       <div class={`login-qr-content${imgLoaded ? ' loaded' : ''}`} style={{ width: '100%', height: '100%', position: 'relative' }}>
         <img src={dataUrl} alt={alt} class="login-qr-img" style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', borderRadius: '12px', imageRendering: 'pixelated' as const }} onLoad={() => setImgLoaded(true)} />
         {shouldShowLogo ? (
