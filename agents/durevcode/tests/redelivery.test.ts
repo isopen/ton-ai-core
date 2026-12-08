@@ -365,4 +365,43 @@ describe('durevcode settled topic redelivery', () => {
         assert.ok(sends[0].includes('PARTTWOMARKER'), 'the tail carries the second paragraph');
         assert.ok(!sends[0].includes('PARTONEMARKER'), 'the delivered first bubble is not repeated');
     });
+
+    test('a lost event cursor cannot replay an old finalized answer', async () => {
+        stateCounter += 1;
+        const agent = makeAgent(`/tmp/opencode/redelivery-${process.pid}-${stateCounter}.json`);
+        const { telegram, calls } = stubTelegram();
+        const answerTime = now;
+        const fake = liveFake([makeRow('ses_topic01', answerTime)], turnPairs(now, answerTime));
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) =>
+            name === 'telegram' ? telegram : fake.opencode;
+        const state = (await (agent as unknown as {
+            attachSession: (t: unknown, s: unknown) => Promise<unknown>;
+        }).attachSession(telegram, makeRow('ses_topic01', answerTime - 600000))) as unknown as Record<string, unknown>;
+        (agent as unknown as { watched: Map<string, unknown> }).watched.set('ses_topic01', state);
+        const tick = (agent as unknown as { runSessionTick: (t: unknown, o: unknown, s: unknown) => Promise<void> }).runSessionTick.bind(agent);
+
+        await tick(telegram, fake.opencode, state);
+        assert.equal(answerSends(calls), 1);
+        assert.equal(finishNotices(calls), 1);
+        assert.equal(state.finalized, true);
+
+        (state.knownParts as Map<string, number>).clear();
+        (state.knownEventSig as Map<string, string>).clear();
+        now += 120000;
+
+        await tick(telegram, fake.opencode, state);
+        assert.equal(answerSends(calls), 1, 'the old final answer is not reposted');
+        assert.equal(finishNotices(calls), 1, 'no second stop notice rides on the replayed turn');
+        assert.equal(state.finalized, true, 'the settled session stays finalized');
+
+        fake.opencode.readEvents = async () => [
+            { key: 'nmsg:msg_u2:0', event: { kind: 'user', text: 'Новый запрос', time: now } },
+            { key: 'nmsg:msg_a2:0', event: { kind: 'text', text: 'Новый ответ', time: now + 1000 } },
+            { key: 'nmsg:msg_i2:idle', event: { kind: 'step', tokens: 0, cost: 0, finish: 'stop', time: now + 1000 } },
+        ];
+        await tick(telegram, fake.opencode, state);
+        const newAnswerSends = calls.filter((c) => c.op === 'send'
+            && String((c.params as Record<string, unknown>).text ?? '').includes('Новый ответ')).length;
+        assert.equal(newAnswerSends, 1, 'a new turn after the floor is still posted');
+    });
 });

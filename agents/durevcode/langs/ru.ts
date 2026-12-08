@@ -13,7 +13,10 @@ import {
     truncate,
 } from '../formatter';
 import {
+    EngineKind,
     StatusCardInput,
+    ENGINE_LABELS,
+    engineErrorName,
     formatTokenShort,
     langSectionLine,
     opencodeSourceDisplay,
@@ -40,6 +43,42 @@ export const ADMIN_ONLY_MODES = 'Только админы форума могу
 export const ADMIN_ONLY_SESSION_CARDS = 'Только админы форума могут получать карточки сессий.';
 export const ADMIN_ONLY_SETTINGS = 'Только админы форума могут менять настройки.';
 export const ADMIN_ONLY_MODELS = 'Только админы форума могут менять модели.';
+export const ADMIN_ONLY_ENGINE = 'Только админы форума могут менять движок.';
+export const ENGINE_CARD_TITLE = `${icon('bot')} <b>Движок агента</b>`;
+export const ENGINE_CURRENT = 'Активный движок';
+export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
+export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
+export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
+export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
+export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
+export const ENGINE_PROVIDER_MODELSDEV_LABEL = 'Models Dev';
+export const ENGINE_CARD_HINT = 'При переключении сессии и настройки сохраняются. Модели выбираются командой /models.';
+export const ENGINE_MENU_HINT = 'Выберите движок, затем провайдера и модель ниже. Сессии и настройки сохраняются.';
+export const ALL_MODELS_LABEL = 'Все модели';
+export const modelCount = (count: number): string => `моделей: ${count}`;
+export const ENGINE_ALREADY_ACTIVE = 'Этот вариант уже активен.';
+export const ENGINE_NOT_READY = `${icon('warn')} Провайдер не настроен — укажите CLOUDRU_API_KEY или GIGACHAT_API_KEY, или используйте локальный Hugging Face.`;
+export const ENGINE_SWITCH_FAILED = `${icon('fail')} Не удалось сменить движок, попробуйте ещё раз.`;
+export const PROVIDER_CARD_TITLE = 'Провайдер DurevEngine';
+export const PROVIDER_CARD_HINT = 'Выбери, какой провайдер моделей использует DurevEngine. Смена провайдера сохраняет сессии и настройки.';
+export const MODEL_PROVIDER_HINT = 'Верхние кнопки фильтруют список моделей; кнопки с шестерёнкой переключают бэкенд DurevEngine.';
+export const MODEL_ACCESS_LABEL = 'Доступ';
+export const modelAccessLine = (label: string, count: number): string =>
+    `${MODEL_ACCESS_LABEL}: <b>${escapeHtml(label)}</b> · моделей: ${count}`;
+export const OPENCODE_ACCESS_TITLE = 'Доступ OpenCode';
+export const OPENCODE_ACCESS_HINT = 'Go — подписка. Free — бесплатные модели. API — ваш API-ключ. Выберите категорию, чтобы отфильтровать /models.';
+export const CLAUDE_ACCESS_TITLE = 'Доступ ClaudeCode';
+export const CLAUDE_ACCESS_HINT = 'Go — Claude-модели по подписке. API — Claude-модели по вашему API-ключу. Выберите категорию, чтобы отфильтровать /models.';
+export const PROVIDER_ALREADY_ACTIVE = 'Этот провайдер уже активен.';
+export const PROVIDER_SWITCH_FAILED = `${icon('fail')} Не удалось сменить провайдера, попробуй ещё раз.`;
+export const PROVIDER_OPENCODE_HINT = 'Выберите категорию доступа OpenCode: Go (подписка), Free (бесплатные модели) или API (ваш API-ключ). /models покажет модели этой категории.';
+export const providerListMore = (hidden: number): string => `… ещё ${hidden} — фильтр через /models`;
+export const providerSwitched = (label: string): string => `${icon('rocket')} Провайдер переключён на ${label}.`;
+export const engineSwitched = (kind: EngineKind): string =>
+    `${icon('rocket')} Движок переключён: ${ENGINE_LABELS[kind]}.`;
+export const engineSwitching = (kind: EngineKind): string =>
+    `${icon('hourglass')} Переключаю на ${ENGINE_LABELS[kind]}…`;
 export const ACK_RATE_LIMITED = 'Лимит запросов, попробуйте чуть позже.';
 export const ACK_ON_ITS_WAY = 'Принято, выполняю.';
 export const ANSWER_ALL_QUESTIONS = 'Сначала ответьте на все вопросы.';
@@ -110,6 +149,8 @@ export const CHARS_LABEL = 'симв.';
 export const PLAN_LABEL = 'План';
 export const CMD_DESC_STOP = 'Прервать текущий ход';
 export const CMD_DESC_STATUS = 'Показать карточку статуса';
+export const CMD_DESC_ENGINE = 'Список или смена движка агента';
+export const CMD_DESC_PROVIDERS = 'Список или смена провайдера DurevEngine';
 export const CMD_DESC_MODE = 'Режим работы и watch only';
 export const CMD_DESC_MODELS = 'Список или смена модели';
 export const CMD_DESC_SETTINGS = 'Карточка живых настроек';
@@ -125,6 +166,8 @@ export function helpCardText(): string {
         '',
         `/stop — ${CMD_DESC_STOP}`,
         `/status — ${CMD_DESC_STATUS}`,
+        `/engine — ${CMD_DESC_ENGINE}`,
+        `/providers — ${CMD_DESC_PROVIDERS}`,
         `/mode — ${CMD_DESC_MODE}`,
         `/models — ${CMD_DESC_MODELS}`,
         `/settings — ${CMD_DESC_SETTINGS}`,
@@ -185,32 +228,35 @@ export function promptFailed(errText: string): string {
     return `${icon('fail')} Запрос не удался: ${errText}`;
 }
 
-export function opencodeRetry(errText: string): string {
-    return `${icon('warn')} Ошибка opencode: ${escapeHtml(errText)} — повторяю, ваш запрос остаётся в очереди.`;
+export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} Ошибка ${engineErrorName(engine)}: ${escapeHtml(errText)} — повторяю, ваш запрос остаётся в очереди.`;
 }
 
-export function opencodeRetryNotice(attempt: number, waitSec: number | null, text: string): string {
+export function opencodeRetryNotice(attempt: number, waitSec: number | null, text: string, engine: EngineKind = 'opencode'): string {
     const label = attempt > 0 ? `повтор ${attempt}` : 'повтор';
     const wait = waitSec !== null && waitSec > 0 ? ` через ~${waitSec} с` : '';
     const reason = text.trim() ? `: ${escapeHtml(truncate(text.trim(), 400))}` : '';
-    return `${hourglassIcon()} opencode, ${label}${wait}${reason}`;
+    return `${hourglassIcon()} ${engineErrorName(engine)}, ${label}${wait}${reason}`;
 }
 
-export function turnStoppedByServer(reason: string): string {
-    return `${icon('warn')} opencode остановил ход: ${escapeHtml(reason)}\n\nНапишите снова, чтобы продолжить.`;
+export function turnStoppedByServer(reason: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} остановил ход: ${escapeHtml(reason)}\n\nНапишите снова, чтобы продолжить.`;
 }
 
-export function opencodeModelError(text: string): string {
-    return `${icon('warn')} Ошибка opencode: ${escapeHtml(text)}`;
+export function opencodeModelError(text: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} Ошибка ${engineErrorName(engine)}: ${escapeHtml(text)}`;
 }
 
-export function explainModelError(text: string): string {
+export function explainModelError(text: string, engine: EngineKind = 'opencode'): string {
     const raw = text.trim();
+    const name = engineErrorName(engine);
     const has = (pattern: RegExp): boolean => pattern.test(raw);
     if (has(/FreeTierError|free tier can only be used/i)) {
-        return 'провайдер не принимает модели бесплатного тарифа для запросов вне клиента OpenCode. '
-            + 'Агент управляет локальным сервером opencode, поэтому такие модели отвечают здесь ошибкой HTTP 403. '
-            + 'Выберите модель со своим API-ключом или запустите задачу из приложения OpenCode, где free tier разрешён.';
+        return engine === 'durevengine'
+            ? 'провайдер не принимает модели бесплатного тарифа для внешних клиентов. Выберите модель со своим API-ключом.'
+            : 'провайдер не принимает модели бесплатного тарифа для запросов вне клиента OpenCode. '
+                + 'Агент управляет локальным сервером opencode, поэтому такие модели отвечают здесь ошибкой HTTP 403. '
+                + 'Выберите модель со своим API-ключом или запустите задачу из приложения OpenCode, где free tier разрешён.';
     }
     if (has(/VariantUnavailableError|Variant unavailable/i)) {
         return 'сессия закреплена за вариантом модели, которого у модели нет, поэтому ход не может начаться. '
@@ -225,10 +271,15 @@ export function explainModelError(text: string): string {
     if (has(/context length|context_length|maximum context|too many tokens/i)) {
         return 'запрос больше не помещается в контекстное окно модели. Начните для этого топика новую сессию.';
     }
-    if (has(/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|network/i)) {
-        return 'не удалось связаться с эндпоинтом провайдера. Проверьте сеть и сервер opencode.';
+    if (has(/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|fetch failed|failed to fetch|network/i)) {
+        return engine === 'durevengine'
+            ? 'не удалось связаться с эндпоинтом провайдера. Проверьте сеть и настройки провайдера DurevEngine.'
+            : 'не удалось связаться с эндпоинтом провайдера. Проверьте сеть и сервер opencode.';
     }
-    if (!raw) return 'opencode не сообщил причину остановки хода.';
+    if (has(/empty provider response/i)) {
+        return 'модель вернула пустой ответ и не дала ответа. Повторите запрос или переключите модель в этом топике.';
+    }
+    if (!raw) return `${name} не сообщил причину остановки хода.`;
     return 'вызов модели не удался по неясной причине.';
 }
 
@@ -237,11 +288,11 @@ export function isFreeLimitError(text: string): boolean {
         || /FreeTierError|free tier can only be used/i.test(text);
 }
 
-export function modelErrorNotice(text: string): string {
+export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'): string {
     const raw = text.trim();
-    const explanation = explainModelError(raw);
+    const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\nopencode сказал: ${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} сказал: ${truncate(raw, 400)}`;
 }
 
 export function mediaUnparsed(label: string): string {
@@ -317,8 +368,9 @@ export function modeCardText(input: { build: boolean; current: string; plain: bo
     );
 }
 
-export function modelCardText(currentId: string, currentVariant: string, models?: ModelApiInfo[]): string {
-    const current = (models ?? []).find((m) => m.id === currentId);
+export function modelCardText(currentId: string, currentVariant: string, models?: ModelApiInfo[], currentProviderID = ''): string {
+    const current = (models ?? []).find((m) => m.id === currentId && (!currentProviderID || m.providerID === currentProviderID))
+        ?? (models ?? []).find((m) => m.id === currentId);
     const context = formatModelContext(current?.limit);
     const caps = current ? describeModelCapabilities(current) : [];
     const lines = [`Модель: <b>${escapeHtml(currentId || 'по умолчанию')}</b> — нажмите, чтобы переключить.`];

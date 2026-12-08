@@ -130,7 +130,7 @@ describe('round-8 guardrails', () => {
         const fail = (finish: string) => (agent as unknown as {
             reportStepFailure: (t: unknown, s: State, f: string) => Promise<void>;
         }).reportStepFailure.bind(agent)(stub, state, finish);
-        const warns = () => sends.filter((t) => t.includes('opencode stopped the turn')).length;
+        const warns = () => sends.filter((t) => t.includes('OpenCode stopped the turn')).length;
         const base = 1_700_000_000_123;
         const clock = jest.spyOn(Date, 'now').mockReturnValue(base);
         try {

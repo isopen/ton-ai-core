@@ -384,6 +384,110 @@ test('a still-running task is never closed by auto-finish', async () => {
         assert.equal(state.turnComplete, false);
     });
 
+test('DurevEngine stale preamble does not close the session after tool rounds', async () => {
+        const agent = makeAgent({ autoContinueSec: 60 });
+        (agent as unknown as { activeEngine: string }).activeEngine = 'durevengine';
+        const sent: string[] = [];
+        const telegram = telegramStub();
+        telegram.sendMessage = async (params: { text: string }) => {
+            sent.push(params.text);
+            return { message_id: 1 };
+        };
+        const state = await attach(agent, telegram);
+        const now = Date.now();
+        (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => ({
+            getSession: async () => SESSION,
+            readEvents: async () => [
+                { key: 'srv:t1', event: { kind: 'text', text: 'Читаю файл', time: now } },
+                { key: 'srv:o1', event: { kind: 'tool', tool: 'read', status: 'completed', summary: 'read', output: 'ok', time: now } },
+                { key: 'srv:s1', event: { kind: 'step', tokens: 1, cost: 0, finish: 'tool-calls', time: now } },
+                { key: 'srv:s2', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: now } },
+            ],
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+            sendPrompt: async () => ({ admitted: true, busy: false, messageId: 'm1' }),
+        });
+        await (agent as unknown as { updateSession: (t: unknown, s: unknown) => Promise<void> }).updateSession(
+            telegram,
+            state,
+        );
+        assert.equal(state.turnComplete, true);
+        assert.equal(state.answerSinceTool, false);
+        assert.equal(state.finalized, false, 'a stale preamble must not end a task that only started');
+        assert.equal(sent.some((text) => text.includes('Stopped, send the task again.')), false);
+    });
+
+test('DurevEngine closes only on a fresh answer after tool rounds', async () => {
+        const agent = makeAgent({ autoContinueSec: 60 });
+        (agent as unknown as { activeEngine: string }).activeEngine = 'durevengine';
+        const telegram = telegramStub();
+        const state = await attach(agent, telegram);
+        const now = Date.now();
+        (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => ({
+            getSession: async () => SESSION,
+            readEvents: async () => [
+                { key: 'srv:t1', event: { kind: 'text', text: 'Читаю файл', time: now } },
+                { key: 'srv:o1', event: { kind: 'tool', tool: 'read', status: 'completed', summary: 'read', output: 'ok', time: now } },
+                { key: 'srv:s1', event: { kind: 'step', tokens: 1, cost: 0, finish: 'tool-calls', time: now } },
+                { key: 'srv:t2', event: { kind: 'text', text: 'Готово', time: now } },
+                { key: 'srv:s2', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: now } },
+            ],
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+            sendPrompt: async () => ({ admitted: true, busy: false, messageId: 'm1' }),
+        });
+        await (agent as unknown as { updateSession: (t: unknown, s: unknown) => Promise<void> }).updateSession(
+            telegram,
+            state,
+        );
+        assert.equal(state.turnComplete, true);
+        assert.equal(state.answerSinceTool, true);
+        assert.equal(state.finalized, true);
+    });
+
+test('a new DurevEngine task does not inherit the previous turn completion', async () => {
+        const agent = makeAgent({ autoContinueSec: 60 });
+        (agent as unknown as { activeEngine: string }).activeEngine = 'durevengine';
+        const sent: string[] = [];
+        const telegram = telegramStub();
+        telegram.sendMessage = async (params: { text: string }) => {
+            sent.push(params.text);
+            return { message_id: 1 };
+        };
+        const state = await attach(agent, telegram);
+        state.lastText = 'previous answer';
+        state.turnComplete = true;
+        state.answerSinceTool = true;
+        state.lastEventAt = Date.now() - 95_000;
+        const live = {
+            getSession: async () => SESSION,
+            readEvents: async () => [] as Array<{ key: string; event: Record<string, unknown> }>,
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+            sendPrompt: async () => ({ admitted: true, busy: false, messageId: 'm1' }),
+        };
+        (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => live;
+        (agent as any).enqueuePrompt(state, 'new task');
+        await (agent as any).pumpPrompts(telegram, live, state);
+        const update = (agent as unknown as { updateSession: (t: unknown, s: unknown) => Promise<void> }).updateSession.bind(agent);
+        await update(telegram, state);
+        assert.equal(state.finalized, false, 'no stale turn marker may close a freshly sent task');
+        assert.equal(state.turnPending, true);
+        assert.equal(sent.some((text) => text.includes('Stopped, send the task again.')), false);
+
+        live.readEvents = async () => [
+            { key: 'srv:stop', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: Date.now() } },
+        ];
+        await update(telegram, state);
+        assert.equal(state.turnComplete, true);
+        assert.equal(state.lastText, '', 'a stop without new answer text cannot reuse the previous answer');
+        assert.equal(state.finalized, false, 'an empty stop still produces no result and no finish notice');
+        assert.equal(sent.some((text) => text.includes('Stopped, send the task again.')), false);
+});
+
 test('auto-finish can be switched off', async () => {
         const agent = makeAgent({ autoContinueSec: 60, autoFinish: false });
         const telegram = telegramStub();

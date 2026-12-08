@@ -13,7 +13,10 @@ import {
     truncate,
 } from '../formatter';
 import {
+    EngineKind,
     StatusCardInput,
+    ENGINE_LABELS,
+    engineErrorName,
     formatTokenShort,
     langSectionLine,
     opencodeSourceDisplay,
@@ -40,6 +43,42 @@ export const ADMIN_ONLY_MODES = 'केवल फोरम एडमिन ह�
 export const ADMIN_ONLY_SESSION_CARDS = 'केवल फोरम एडमिन ही सेशन कार्ड खोल सकते हैं।';
 export const ADMIN_ONLY_SETTINGS = 'केवल फोरम एडमिन ही सेटिंग्स बदल सकते हैं।';
 export const ADMIN_ONLY_MODELS = 'केवल फोरम एडमिन ही मॉडल बदल सकते हैं।';
+export const ADMIN_ONLY_ENGINE = 'केवल फोरम एडमिन ही इंजन बदल सकते हैं।';
+export const ENGINE_CARD_TITLE = `${icon('bot')} <b>एजेंट इंजन</b>`;
+export const ENGINE_CURRENT = 'सक्रिय इंजन';
+export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
+export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
+export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
+export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
+export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
+export const ENGINE_PROVIDER_MODELSDEV_LABEL = 'Models Dev';
+export const ENGINE_CARD_HINT = 'बदलने पर सभी सत्र और सेटिंग्स बनी रहती हैं। मॉडल /models से चुनें।';
+export const ENGINE_MENU_HINT = 'नीचे इंजन, फिर प्रदाता और मॉडल चुनें। बदलने पर सत्र और सेटिंग्स बनी रहती हैं।';
+export const ALL_MODELS_LABEL = 'सभी मॉडल';
+export const modelCount = (count: number): string => `मॉडल: ${count}`;
+export const ENGINE_ALREADY_ACTIVE = 'यह विकल्प पहले से सक्रिय है।';
+export const ENGINE_NOT_READY = `${icon('warn')} प्रदाता कॉन्फ़िगर नहीं है — CLOUDRU_API_KEY/GIGACHAT_API_KEY सेट करें, या लोकल Hugging Face उपयोग करें।`;
+export const ENGINE_SWITCH_FAILED = `${icon('fail')} इंजन नहीं बदला जा सका, फिर कोशिश करें।`;
+export const PROVIDER_CARD_TITLE = 'DurevEngine प्रदाता';
+export const PROVIDER_CARD_HINT = 'चुनें कि DurevEngine किस मॉडल प्रदाता का उपयोग करे। प्रदाता बदलने से सत्र और सेटिंग्स बने रहते हैं।';
+export const MODEL_PROVIDER_HINT = 'ऊपर के बटन मॉडल सूची फ़िल्टर करते हैं; गियर बटन DurevEngine बैकएंड बदलते हैं।';
+export const MODEL_ACCESS_LABEL = 'एक्सेस';
+export const modelAccessLine = (label: string, count: number): string =>
+    `${MODEL_ACCESS_LABEL}: <b>${escapeHtml(label)}</b> · ${count} मॉडल`;
+export const OPENCODE_ACCESS_TITLE = 'OpenCode एक्सेस';
+export const OPENCODE_ACCESS_HINT = 'Go — सब्सक्रिप्शन। Free — मुफ़्त मॉडल। API — आपकी API कुंजी। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
+export const CLAUDE_ACCESS_TITLE = 'ClaudeCode एक्सेस';
+export const CLAUDE_ACCESS_HINT = 'Go — सब्सक्रिप्शन के Claude मॉडल। API — आपकी API कुंजी के Claude मॉडल। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
+export const PROVIDER_ALREADY_ACTIVE = 'यह प्रदाता पहले से सक्रिय है।';
+export const PROVIDER_SWITCH_FAILED = `${icon('fail')} प्रदाता बदल नहीं सका, फिर से कोशिश करें।`;
+export const PROVIDER_OPENCODE_HINT = 'OpenCode एक्सेस श्रेणी चुनें: Go (सब्सक्रिप्शन), Free (मुफ़्त मॉडल) या API (आपकी API कुंजी)। /models वह श्रेणी दिखाएगा।';
+export const providerListMore = (hidden: number): string => `… और ${hidden} — /models से फ़िल्टर करें`;
+export const providerSwitched = (label: string): string => `${icon('rocket')} प्रदाता ${label} पर स्विच किया गया।`;
+export const engineSwitched = (kind: EngineKind): string =>
+    `${icon('rocket')} इंजन बदला गया: ${ENGINE_LABELS[kind]}।`;
+export const engineSwitching = (kind: EngineKind): string =>
+    `${icon('hourglass')} ${ENGINE_LABELS[kind]} पर स्विच कर रहे हैं…`;
 export const ACK_RATE_LIMITED = 'रेट लिमिट लगी है, थोड़ी देर में फिर कोशिश करें।';
 export const ACK_ON_ITS_WAY = 'आ रहा है।';
 export const ANSWER_ALL_QUESTIONS = 'पहले सभी प्रश्नों के उत्तर दें।';
@@ -110,6 +149,8 @@ export const CHARS_LABEL = 'वर्ण';
 export const PLAN_LABEL = 'योजना';
 export const CMD_DESC_STOP = 'चल रहे टर्न को रोकें';
 export const CMD_DESC_STATUS = 'स्टेटस कार्ड दिखाएँ';
+export const CMD_DESC_ENGINE = 'एजेंट इंजन देखें या बदलें';
+export const CMD_DESC_PROVIDERS = 'DurevEngine प्रदाता देखें या बदलें';
 export const CMD_DESC_MODE = 'रनिंग मोड और केवल देखें';
 export const CMD_DESC_MODELS = 'मॉडल सूची या स्विच';
 export const CMD_DESC_SETTINGS = 'लाइव सेटिंग्स कार्ड';
@@ -125,6 +166,8 @@ export function helpCardText(): string {
         '',
         `/stop — ${CMD_DESC_STOP}`,
         `/status — ${CMD_DESC_STATUS}`,
+        `/engine — ${CMD_DESC_ENGINE}`,
+        `/providers — ${CMD_DESC_PROVIDERS}`,
         `/mode — ${CMD_DESC_MODE}`,
         `/models — ${CMD_DESC_MODELS}`,
         `/settings — ${CMD_DESC_SETTINGS}`,
@@ -184,32 +227,35 @@ export function promptFailed(errText: string): string {
     return `${icon('fail')} प्रॉम्प्ट असफल: ${errText}`;
 }
 
-export function opencodeRetry(errText: string): string {
-    return `${icon('warn')} opencode त्रुटि: ${escapeHtml(errText)} — फिर कोशिश कर रहा हूँ, आपका प्रॉम्प्ट कतार में बना रहता है।`;
+export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} त्रुटि: ${escapeHtml(errText)} — फिर कोशिश कर रहा हूँ, आपका प्रॉम्प्ट कतार में बना रहता है।`;
 }
 
-export function opencodeRetryNotice(attempt: number, waitSec: number | null, text: string): string {
+export function opencodeRetryNotice(attempt: number, waitSec: number | null, text: string, engine: EngineKind = 'opencode'): string {
     const label = attempt > 0 ? `पुनः प्रयास ${attempt}` : 'पुनः प्रयास';
     const wait = waitSec !== null && waitSec > 0 ? `, ~${waitSec}s में` : '';
     const reason = text.trim() ? `: ${escapeHtml(truncate(text.trim(), 400))}` : '';
-    return `${hourglassIcon()} opencode ${label}${wait}${reason}`;
+    return `${hourglassIcon()} ${engineErrorName(engine)} ${label}${wait}${reason}`;
 }
 
-export function turnStoppedByServer(reason: string): string {
-    return `${icon('warn')} opencode ने यह चरण रोक दिया: ${escapeHtml(reason)}\n\nजारी रखने के लिए दोबारा लिखें।`;
+export function turnStoppedByServer(reason: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} ने यह चरण रोक दिया: ${escapeHtml(reason)}\n\nजारी रखने के लिए दोबारा लिखें।`;
 }
 
-export function opencodeModelError(text: string): string {
-    return `${icon('warn')} opencode त्रुटि: ${escapeHtml(text)}`;
+export function opencodeModelError(text: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} त्रुटि: ${escapeHtml(text)}`;
 }
 
-export function explainModelError(text: string): string {
+export function explainModelError(text: string, engine: EngineKind = 'opencode'): string {
     const raw = text.trim();
+    const name = engineErrorName(engine);
     const has = (pattern: RegExp): boolean => pattern.test(raw);
     if (has(/FreeTierError|free tier can only be used/i)) {
-        return 'प्रदाता OpenCode क्लाइंट के बाहर से आए अनुरोधों पर फ्री-टियर मॉडल स्वीकार नहीं करता। '
-            + 'एजेंट स्थानीय opencode सर्वर चलाता है, इसलिए ये मॉडल यहाँ HTTP 403 देते हैं। '
-            + 'अपनी API कुंजी वाला मॉडल चुनें, या कार्य को OpenCode ऐप से चलाएँ जहाँ फ्री टियर की अनुमति है।';
+        return engine === 'durevengine'
+            ? 'प्रदाता बाहरी क्लाइंटों के लिए फ्री-टियर मॉडल स्वीकार नहीं करता। अपनी API कुंजी वाला मॉडल चुनें।'
+            : 'प्रदाता OpenCode क्लाइंट के बाहर से आए अनुरोधों पर फ्री-टियर मॉडल स्वीकार नहीं करता। '
+                + 'एजेंट स्थानीय opencode सर्वर चलाता है, इसलिए ये मॉडल यहाँ HTTP 403 देते हैं। '
+                + 'अपनी API कुंजी वाला मॉडल चुनें, या कार्य को OpenCode ऐप से चलाएँ जहाँ फ्री टियर की अनुमति है।';
     }
     if (has(/VariantUnavailableError|Variant unavailable/i)) {
         return 'सेशन उस मॉडल वेरिएंट से बंधा है जो इस मॉडल पर उपलब्ध नहीं है, इसलिए यह चरण शुरू नहीं हो सकता। '
@@ -224,10 +270,15 @@ export function explainModelError(text: string): string {
     if (has(/context length|context_length|maximum context|too many tokens/i)) {
         return 'अनुरोध अब मॉडल की कॉन्टेक्स्ट विंडो में समाता नहीं। इस टॉपिक के लिए नया सेशन शुरू करें।';
     }
-    if (has(/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|network/i)) {
-        return 'प्रदाता के एंडपॉइंट तक पहुँच नहीं बन सकी। नेटवर्क और opencode सर्वर जाँचें।';
+    if (has(/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|fetch failed|failed to fetch|network/i)) {
+        return engine === 'durevengine'
+            ? 'प्रदाता के एंडपॉइंट तक पहुँच नहीं बन सकी। नेटवर्क और DurevEngine प्रदाता सेटिंग्स जाँचें।'
+            : 'प्रदाता के एंडपॉइंट तक पहुँच नहीं बन सकी। नेटवर्क और opencode सर्वर जाँचें।';
     }
-    if (!raw) return 'opencode ने यह नहीं बताया कि चरण क्यों रुका।';
+    if (has(/empty provider response/i)) {
+        return 'मॉडल ने खाली प्रतिक्रिया दी और कोई उत्तर नहीं दिया। दोबारा प्रयास करें या इस टॉपिक में मॉडल बदलें।';
+    }
+    if (!raw) return `${name} ने यह नहीं बताया कि चरण क्यों रुका।`;
     return 'अज्ञात कारण से मॉडल कॉल विफल हुई।';
 }
 
@@ -236,11 +287,11 @@ export function isFreeLimitError(text: string): boolean {
         || /FreeTierError|free tier can only be used/i.test(text);
 }
 
-export function modelErrorNotice(text: string): string {
+export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'): string {
     const raw = text.trim();
-    const explanation = explainModelError(raw);
+    const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\nopencode ने कहा: ${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} ने कहा: ${truncate(raw, 400)}`;
 }
 
 export function mediaUnparsed(label: string): string {
@@ -316,8 +367,9 @@ export function modeCardText(input: { build: boolean; current: string; plain: bo
     );
 }
 
-export function modelCardText(currentId: string, currentVariant: string, models?: ModelApiInfo[]): string {
-    const current = (models ?? []).find((m) => m.id === currentId);
+export function modelCardText(currentId: string, currentVariant: string, models?: ModelApiInfo[], currentProviderID = ''): string {
+    const current = (models ?? []).find((m) => m.id === currentId && (!currentProviderID || m.providerID === currentProviderID))
+        ?? (models ?? []).find((m) => m.id === currentId);
     const context = formatModelContext(current?.limit);
     const caps = current ? describeModelCapabilities(current) : [];
     const lines = [`मॉडल: <b>${escapeHtml(currentId || 'डिफ़ॉल्ट')}</b> — बदलने के लिए टैप करें।`];

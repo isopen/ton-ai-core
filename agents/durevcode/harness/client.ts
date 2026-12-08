@@ -62,7 +62,11 @@ export class OpencodeProbeClient {
         if (!response.ok) throw new Error(`opencode ${init?.method ?? 'GET'} ${path} → ${response.status}`);
         const text = await response.text();
         if (text.length === 0) return undefined as T;
-        return JSON.parse(text) as T;
+        try {
+            return JSON.parse(text) as T;
+        } catch {
+            throw new Error(`opencode ${init?.method ?? 'GET'} ${path} returned invalid JSON`);
+        }
     }
 
     async health(): Promise<boolean> {

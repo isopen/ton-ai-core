@@ -48,7 +48,7 @@ describe('durevcode audit fixes', () => {
         assert.equal(sentTexts.length, 1, 'exactly one part landed before the failure');
         const part0 = sentTexts[0];
 
-        (agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil = 0;
+        (agent as unknown as { chatPacer: { reset(): void } }).chatPacer.reset();
         const firstId = await (agent as unknown as {
             deliverMessage(tg: unknown, st: unknown, text: string): Promise<number>;
         }).deliverMessage(telegram, state, text);

@@ -1,11 +1,16 @@
 import { strict as assert } from 'assert';
+import type { ModelApiInfo } from '@ton-ai/opencode';
+import { modelCardMarkup } from '../langs';
 import {
     escapeHtml,
+    plainToastText,
     markdownToTelegramHtml,
     truncate,
     repoRelative,
     formatTopicName,
+    markTopicName,
     parseTopicTitle,
+    topicIconCustomEmojiId,
     formatContextPin,
     formatConsoleBatch,
     formatLiveTool,
@@ -17,6 +22,14 @@ import {
     splitTelegramHtml,
     takeStopCommand,
     displayModel,
+    modelAccessCategory,
+    modelAccessCategoryFor,
+    modelAccessCategories,
+    modelIsFree,
+    filterModelsByAccess,
+    countModelsByAccess,
+    modelRef,
+    modelVariant,
     toTodoState,
     toToolState,
     todoLines,
@@ -40,6 +53,33 @@ describe('formatter', () => {
         assert.ok(capped.endsWith('…'));
     });
 
+    test('plainToastText drops markup and keeps the fallback emoji', () => {
+        assert.equal(
+            plainToastText('<tg-emoji emoji-id="5348324105701574477">🚀</tg-emoji> Engine switched to OpenCode.'),
+            '🚀 Engine switched to OpenCode.',
+        );
+        assert.equal(plainToastText('Effort: <b>high</b> for <code>gpt</code>.'), 'Effort: high for gpt.');
+        assert.equal(plainToastText('<blockquote expandable>done</blockquote>'), 'done');
+        assert.equal(plainToastText('<b></b>'), '');
+    });
+
+    test('plainToastText unescapes entities exactly once', () => {
+        assert.equal(plainToastText('Model switched to <b>a &lt;b&gt; c</b>.'), 'Model switched to a <b> c.');
+        assert.equal(plainToastText('&amp;lt;'), '&lt;');
+        assert.equal(plainToastText('&quot;x&#39;y &amp; z'), '"x\'y & z');
+    });
+
+    test('plainToastText flattens whitespace and never splits an emoji at the cap', () => {
+        assert.equal(plainToastText('  a\n\n b  '), 'a b');
+        const long = plainToastText('x'.repeat(400));
+        assert.equal(long.length, 200);
+        assert.ok(long.endsWith('…'));
+        assert.equal(plainToastText(`${'a'.repeat(199)}🚀`), `${'a'.repeat(199)}…`);
+        const emojiWall = plainToastText('🚀'.repeat(150));
+        assert.ok(emojiWall.length <= 200);
+        assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emojiWall), 'no lone surrogate survives the cut');
+    });
+
     test('repoRelative strips directory prefix', () => {
         assert.equal(repoRelative('/repo/src/a.ts', '/repo'), 'src/a.ts');
         assert.equal(repoRelative('/other/a.ts', '/repo'), '/other/a.ts');
@@ -48,19 +88,20 @@ describe('formatter', () => {
     test('formatContextPin shows window occupancy and a lifetime line', () => {
         const pin = formatContextPin({ occupancy: 51364, cumulative: 10147944, cumulativeOnly: false, input: 654, output: 70, reasoning: 0, cacheRead: 47872, cacheWrite: 0, limit: 200000, cost: 0 });
         assert.ok(pin.includes('Context (25%):'));
-        assert.ok(pin.includes('51,364/200,000</code>'));
-        assert.ok(pin.includes('<code>654 in</code>'));
-        assert.ok(pin.includes('<code>70 out</code>'));
-        assert.ok(pin.includes('<code>47,872 cache</code>'));
-        assert.ok(pin.includes('<code>$0.0000</code>'));
-        assert.ok(pin.includes('<code>10,147,944 lifetime</code>'));
+        assert.ok(pin.includes('51,364/200,000'));
+        assert.ok(pin.includes('654 in'));
+        assert.ok(pin.includes('70 out'));
+        assert.ok(pin.includes('47,872 cache'));
+        assert.ok(pin.includes('$0.0000'));
+        assert.ok(pin.includes('10,147,944 lifetime'));
+        assert.ok(!pin.includes('<code>'), 'the pin keeps values readable without inline code');
     });
 
     test('formatContextPin hides window math when the last call is unknown', () => {
         const pin = formatContextPin({ occupancy: 0, cumulative: 10016250, cumulativeOnly: true, input: 8736497, output: 446876, reasoning: 832877, cacheRead: 0, cacheWrite: 0, limit: 200000, cost: 0 });
         assert.ok(pin.includes('Context:\n'));
         assert.ok(!pin.includes('%'));
-        const lifetimeRows = pin.split(' lifetime</code>').length - 1;
+        const lifetimeRows = pin.split(' lifetime').length - 1;
         assert.ok(lifetimeRows === 1, `the fallback shows the lifetime exactly once (rows=${lifetimeRows})`);
     });
 
@@ -148,14 +189,32 @@ describe('formatter', () => {
         const name = formatTopicName('My session', 'ses_f4cc46126ffeS3cq');
         assert.ok(!name.includes('<tg-emoji'));
         assert.ok(!name.includes('5384090987024892581'));
-        assert.ok(name.startsWith('💎 '));
+        assert.ok(name.startsWith('My session · '));
         assert.ok(name.includes('My session · '));
         assert.ok(name.endsWith('feS3cq'));
         const long = formatTopicName('word '.repeat(60), 'ses_abc123');
         assert.ok(long.length <= FORUM_TOPIC_NAME_LIMIT);
         assert.ok(long.endsWith('abc123'));
         assert.ok(long.includes('…'));
-        assert.equal(formatTopicName('   ', '!!!'), '💎 Untitled session · session');
+        assert.equal(formatTopicName('   ', '!!!'), 'Untitled session · session');
+    });
+
+    test('formatTopicName keeps engine titles plain and picks the engine icon', () => {
+        const name = formatTopicName('Claude task', 'ses_abc123', 'claudecode');
+        assert.ok(!name.includes('😒'));
+        assert.ok(!name.includes('💎'));
+        assert.ok(name.startsWith('Claude task · '));
+        assert.equal(parseTopicTitle(name, 'ses_abc123', 'claudecode'), 'Claude task');
+        assert.equal(topicIconCustomEmojiId('claudecode'), '5235579393115438657');
+        assert.equal(topicIconCustomEmojiId('opencode'), '5309832892262654231');
+        assert.equal(topicIconCustomEmojiId('durevengine'), '5309958691854754293');
+        assert.equal(formatTopicName('Engine task', 'ses_abc123', 'durevengine'), 'Engine task · abc123');
+        assert.equal(markTopicName('💎 Old task · abc123', 'claudecode'), 'Old task · abc123');
+        assert.equal(markTopicName('😒 Old task · abc123', 'claudecode'), 'Old task · abc123');
+        assert.equal(markTopicName('😒 Old task · abc123', 'opencode'), 'Old task · abc123');
+        assert.equal(markTopicName('💎 Old task · abc123', 'opencode'), 'Old task · abc123');
+        assert.equal(formatTopicName('Open task', 'ses_abc123', 'opencode'), 'Open task · abc123');
+        assert.ok(markTopicName('word '.repeat(60), 'claudecode').length <= FORUM_TOPIC_NAME_LIMIT);
     });
 
     test('parseTopicTitle roundtrips formatted names', () => {
@@ -193,11 +252,32 @@ describe('formatter', () => {
         assert.ok(parts[1].includes('bold tail'));
     });
 
+    test('splitTelegramHtml keeps tags balanced past two hundred parts', () => {
+        const body = 'x'.repeat(25000);
+        const parts = splitTelegramHtml(`<b>${body}</b>`, 100);
+        assert.ok(parts.length > 200);
+        let length = 0;
+        for (const part of parts) {
+            assert.ok(part.length <= 100);
+            assert.equal((part.match(/<b>/g) || []).length, (part.match(/<\/b>/g) || []).length);
+            length += (part.match(/x/g) || []).length;
+        }
+        assert.equal(length, body.length);
+    });
+
     test('displayModel parses provider JSON and passes plain names through', () => {
         assert.equal(displayModel('{"id":"muse-spark","providerID":"x"}'), 'muse-spark');
         assert.equal(displayModel('plain-model'), 'plain-model');
         assert.equal(displayModel('   '), '');
         assert.equal(displayModel('not json {'), 'not json {');
+    });
+
+    test('model refs keep the variant suffix out of the model id', () => {
+        assert.deepEqual(modelRef('opencode-go/kimi-k3#high'), { id: 'opencode-go/kimi-k3', variant: 'high' });
+        assert.deepEqual(modelRef('{"id":"kimi-k3","providerID":"opencode-go","variant":"low"}'), { id: 'kimi-k3', variant: 'low' });
+        assert.deepEqual(modelRef('plain-model'), { id: 'plain-model', variant: '' });
+        assert.equal(displayModel('opencode-go/kimi-k3#high'), 'opencode-go/kimi-k3');
+        assert.equal(modelVariant('opencode-go/kimi-k3#high'), 'high');
     });
 
     test('toTodoState and toToolState map statuses', () => {
@@ -236,6 +316,39 @@ describe('formatter', () => {
         assert.ok(batch.includes('<b>done</b>'));
         assert.ok(batch.includes('<i>fast</i>'));
         assert.ok(!batch.includes('**done**'));
+    });
+
+    test('formatConsoleBatch joins streamed text deltas before rendering markdown', () => {
+        const batch = formatConsoleBatch([
+            { kind: 'text', text: 'скорость обучения 0.', time: 1 },
+            { kind: 'text', text: '05 слишком велика для сигмоиды', time: 2 },
+            { kind: 'text', text: ' на последнем слое', time: 3 },
+        ], null);
+        assert.ok(batch.includes('0.05 слишком велика'));
+        assert.ok(!batch.includes('0.\n05'));
+        const bold = formatConsoleBatch([
+            { kind: 'text', text: '**жирный', time: 1 },
+            { kind: 'text', text: ' текст**', time: 2 },
+        ], null);
+        assert.equal(bold, '<b>жирный текст</b>');
+    });
+
+    test('markdownToTelegramHtml renders markdown lists without asterisks', () => {
+        assert.equal(markdownToTelegramHtml('* пункт один\n* пункт два'), '• пункт один\n• пункт два');
+        assert.equal(markdownToTelegramHtml('- пункт'), '• пункт');
+        assert.equal(markdownToTelegramHtml('  * вложенный'), '  • вложенный');
+        assert.equal(markdownToTelegramHtml('1) шаг'), '1. шаг');
+        assert.equal(markdownToTelegramHtml('> цитата'), '▎ цитата');
+    });
+
+    test('splitTelegramHtml keeps numbers and words intact when spaces are available', () => {
+        const text = `${'word '.repeat(40)}0.05 ${'tail '.repeat(40)}`;
+        const parts = splitTelegramHtml(text, 96);
+        assert.ok(parts.length > 1);
+        for (const part of parts) {
+            assert.ok(!part.endsWith('0.'), `split must not cut 0.05 in half: ${JSON.stringify(part.slice(-20))}`);
+        }
+        assert.ok(parts.join('').includes('0.05'));
     });
 
     test('formatConsoleBatch caps long tool output', () => {
@@ -420,6 +533,103 @@ describe('formatter stop command split', () => {
         assert.deepEqual(takeStopCommand('/stop'), { text: '', command: '/stop' });
         assert.deepEqual(takeStopCommand(''), { text: '', command: null });
         assert.deepEqual(takeStopCommand('   \n  '), { text: '', command: null });
+    });
+});
+
+describe('formatter model access categories', () => {
+    const models = [
+        { id: 'go-paid', providerID: 'opencode-go', cost: [{ input: 1, output: 2 }] },
+        { id: 'go-free', providerID: 'opencode-go', cost: [{ input: 0, output: 0 }] },
+        { id: 'free', providerID: 'opencode', cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }] },
+        { id: 'personal', providerID: 'opencode', cost: [{ input: 2, output: 3 }] },
+        { id: 'api', providerID: 'anthropic', cost: [{ input: 1, output: 1 }] },
+        { id: 'unknown-go', providerID: 'opencode-go' },
+        { id: 'community-free', providerID: 'community', cost: [{ input: 0, output: 0 }] },
+    ];
+
+    test('splits models into subscription, free and API access', () => {
+        assert.deepEqual(models.map(modelAccessCategory), ['go', 'free', 'free', 'personal', 'personal', 'go', 'free']);
+        assert.equal(modelIsFree({ cost: [{ input: 0, output: 0 }] }), true);
+        assert.equal(modelIsFree({ cost: { input: 0, output: 0 } }), true, 'older servers return a single cost object');
+        assert.equal(modelIsFree({ cost: [{ input: 0, output: 0.1 }] }), false);
+        assert.equal(modelIsFree({ cost: [{ input: 0, output: 0, cache: { read: 0.1 } }] }), false);
+        assert.equal(modelIsFree({}), false, 'a missing price is not proof of a free model');
+    });
+
+    test('API keeps every non-Go cabinet model, including free ones', () => {
+        const cabinet = [
+            { id: 'console-free', providerID: 'opencode', cost: [{ input: 0, output: 0 }] },
+            { id: 'console-paid', providerID: 'opencode', cost: [{ input: 1, output: 1 }] },
+            { id: 'go-free', providerID: 'opencode-go', cost: [{ input: 0, output: 0 }] },
+            { id: 'go-paid', providerID: 'opencode-go', cost: [{ input: 1, output: 1 }] },
+        ];
+        assert.deepEqual(
+            filterModelsByAccess(cabinet, 'free').map((model) => model.id),
+            ['console-free', 'go-free'],
+        );
+        assert.deepEqual(
+            filterModelsByAccess(cabinet, 'personal').map((model) => model.id),
+            ['console-free', 'console-paid'],
+        );
+        assert.deepEqual(countModelsByAccess(cabinet), { go: 1, free: 2, personal: 2 });
+    });
+
+    test('filters and counts by access category', () => {
+        assert.deepEqual(filterModelsByAccess(models, 'go').map((model) => model.id), ['go-paid', 'unknown-go']);
+        assert.deepEqual(
+            filterModelsByAccess(models, 'free').map((model) => model.id),
+            ['go-free', 'free', 'community-free'],
+        );
+        assert.deepEqual(
+            filterModelsByAccess(models, 'personal').map((model) => model.id),
+            ['free', 'personal', 'api', 'community-free'],
+        );
+        assert.deepEqual(countModelsByAccess(models), { go: 2, free: 3, personal: 4 });
+    });
+
+    test('ClaudeCode keeps only Go and Personal access categories', () => {
+        const engine = 'claudecode' as const;
+        assert.deepEqual(modelAccessCategories(engine), ['go', 'personal']);
+        assert.deepEqual(
+            models.map((model) => modelAccessCategoryFor(model, engine)),
+            ['go', 'go', 'personal', 'personal', 'personal', 'go', 'personal'],
+        );
+        assert.deepEqual(
+            filterModelsByAccess(models, 'personal', engine).map((model) => model.id),
+            ['free', 'personal', 'api', 'community-free'],
+        );
+        assert.deepEqual(countModelsByAccess(models, engine), { go: 3, free: 0, personal: 4 });
+    });
+});
+
+describe('model card effort buttons', () => {
+    const variantRows = (markup: ReturnType<typeof modelCardMarkup>) =>
+        markup.inline_keyboard.filter((row) => row.some((button) => button.callback_data.startsWith('modelvariant:')));
+
+    test('wraps effort buttons into two rows when they do not fit', () => {
+        const model = {
+            id: 'claude',
+            name: 'Claude',
+            providerID: 'anthropic',
+            limit: { context: 200000 },
+            variants: ['none', 'minimal', 'low', 'medium', 'high', 'max'].map((id) => ({ id })),
+        } as unknown as ModelApiInfo;
+        const rows = variantRows(modelCardMarkup([model], 'claude', 'medium'));
+        assert.equal(rows.length, 2);
+        assert.deepEqual(rows.map((row) => row.length), [3, 3]);
+    });
+
+    test('keeps short effort buttons on one row', () => {
+        const model = {
+            id: 'claude',
+            name: 'Claude',
+            providerID: 'anthropic',
+            limit: { context: 200000 },
+            variants: ['low', 'medium', 'high'].map((id) => ({ id })),
+        } as unknown as ModelApiInfo;
+        const rows = variantRows(modelCardMarkup([model], 'claude', 'medium'));
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].length, 3);
     });
 });
 

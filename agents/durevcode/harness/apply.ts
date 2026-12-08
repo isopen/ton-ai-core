@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 
 export type CandidateEdit =
@@ -49,6 +49,11 @@ export function applyEdits(root: string, edits: CandidateEdit[]): string[] {
     for (const edit of edits) {
         const target = resolve(root, edit.path);
         if (!target.startsWith(repoRoot + sep)) throw new Error(`edit escapes root: ${edit.path}`);
+        try {
+            if (lstatSync(target).isSymbolicLink()) throw new Error(`edit target is a symlink: ${edit.path}`);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
         let text: string;
         if (typeof (edit as { content?: string }).content === 'string') {
             text = (edit as { content: string }).content;

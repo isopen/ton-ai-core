@@ -1,14 +1,17 @@
 import { strict as assert } from 'assert';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Message, CallbackQuery } from '@ton-ai/telegram-bot-api';
 import { PermissionDecision } from '@ton-ai/opencode';
-import { DurevcodeAgent, PLUGIN_NAMES, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho } from '../agent';
+import { DurevcodeAgent, PLUGIN_NAMES, normalizeEventSignature, eventSignature, signatureHash, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, isFileModifyingTool, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho } from '../agent';
+import { DUREVENGINE_PROVIDERS } from '@ton-ai/durevengine';
 import * as enPack from '../langs/en';
 import * as ruPack from '../langs/ru';
 import * as zhPack from '../langs/zh';
 import * as hiPack from '../langs/hi';
-import { EMOJI, formatThinking, formatThinkingFolded, formatThoughtArchive, splitTelegramHtml, truncate, wellFormed } from '../formatter';
-import { TelegramRateGovernor } from '../governor';
+import { EMOJI, formatThinking, formatThinkingFolded, formatThoughtArchive, modelCallbackKey, splitTelegramHtml, truncate, wellFormed } from '../formatter';
+import { TelegramChatPacer, TelegramRateGovernor } from '../governor';
 
 const NOT_MODIFIED =
     'Telegram API error: Bad Request: message is not modified: ' +
@@ -141,7 +144,7 @@ function stubTelegram() {
 
 let stateCounter = 0;
 
-function makeAgent(over: Record<string, unknown> = {}): DurevcodeAgent {
+function makeAgent(over: Record<string, unknown> = {}, agentOver: Record<string, unknown> = {}): DurevcodeAgent {
     stateCounter += 1;
     return new DurevcodeAgent({
         name: 'durevcode-test',
@@ -161,6 +164,7 @@ function makeAgent(over: Record<string, unknown> = {}): DurevcodeAgent {
             idleSec: 90,
             ...over,
         },
+        ...agentOver,
     });
 }
 
@@ -569,6 +573,26 @@ describe('durevcode console feed', () => {
             agent.savePersistedCoalesced();
             assert.equal(existsSync(path), false, 'the hot save must not hit the disk immediately');
             agent.flushCoalescedSave();
+            assert.equal(existsSync(path), true);
+        } finally {
+            rmSync(path, { force: true });
+        }
+    });
+
+    test('a matured coalesced save writes asynchronously and can be awaited', async () => {
+        const agent = makeAgent() as unknown as {
+            savePersistedCoalesced: () => void;
+            flushPersisted: () => Promise<void>;
+            lastPersistedSave: number;
+            config: { durevcode: { statePath: string } };
+        };
+        agent.lastPersistedSave = 0;
+        const path = agent.config.durevcode.statePath;
+        rmSync(path, { force: true });
+        try {
+            agent.savePersistedCoalesced();
+            assert.equal(existsSync(path), false, 'the coalesced write must not block the caller');
+            await agent.flushPersisted();
             assert.equal(existsSync(path), true);
         } finally {
             rmSync(path, { force: true });
@@ -1010,6 +1034,65 @@ describe('durevcode forum control', () => {
         assert.deepEqual(state.promptQueue, []);
     });
 
+    test('a non-admin forum member can drive a watched topic', async () => {
+        const chatId = -1003939221337;
+        const agent = makeAgent({ chatId }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls, setMemberImpl } = stubTelegram();
+        setMemberImpl(async () => ({ status: 'member', user: 77 }));
+        const fake = stubOpencode();
+        await attachWatched(agent, telegram);
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({
+            chat: { id: chatId, type: 'supergroup' },
+            from: { id: 77, is_bot: false, first_name: 'Member' },
+        }, now));
+        assert.deepEqual(fake.prompts, [{ sessionId: 'ses_test01', text: 'do it' }]);
+        const checks = calls.filter((c) => c.op === 'member');
+        assert.ok(checks.length >= 1, 'membership is checked for a forum member');
+        assert.equal((checks[0].params as Record<string, unknown>).user_id, 77);
+    });
+
+    test('a user who left the forum cannot drive a watched topic', async () => {
+        const chatId = -1003939221337;
+        const agent = makeAgent({ chatId }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, setMemberImpl } = stubTelegram();
+        setMemberImpl(async () => ({ status: 'left', user: 78 }));
+        const fake = stubOpencode();
+        await attachWatched(agent, telegram);
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({
+            chat: { id: chatId, type: 'supergroup' },
+            from: { id: 78, is_bot: false, first_name: 'Gone' },
+        }, now));
+        assert.deepEqual(fake.prompts, []);
+    });
+
+    test('a restricted user who is no longer a member cannot drive a watched topic', async () => {
+        const chatId = -1003939221337;
+        const agent = makeAgent({ chatId }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, setMemberImpl } = stubTelegram();
+        setMemberImpl(async () => ({ status: 'restricted', is_member: false, user: 79 }));
+        const fake = stubOpencode();
+        await attachWatched(agent, telegram);
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({
+            chat: { id: chatId, type: 'supergroup' },
+            from: { id: 79, is_bot: false, first_name: 'Restricted' },
+        }, now));
+        assert.deepEqual(fake.prompts, []);
+    });
+
+    test('a restricted user who is still a member can drive a watched topic', async () => {
+        const chatId = -1003939221337;
+        const agent = makeAgent({ chatId }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, setMemberImpl } = stubTelegram();
+        setMemberImpl(async () => ({ status: 'restricted', is_member: true, user: 80 }));
+        const fake = stubOpencode();
+        await attachWatched(agent, telegram);
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({
+            chat: { id: chatId, type: 'supergroup' },
+            from: { id: 80, is_bot: false, first_name: 'Quiet' },
+        }, now));
+        assert.deepEqual(fake.prompts, [{ sessionId: 'ses_test01', text: 'do it' }]);
+    });
+
     test('redelivered update is processed once', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
@@ -1152,7 +1235,7 @@ describe('durevcode forum control', () => {
         const { telegram } = stubTelegram();
         const edits: Array<Record<string, unknown>> = [];
         (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
-            edits.push(params);
+            if (params.name !== undefined) edits.push(params);
             return true;
         };
         const fake = stubOpencode();
@@ -1184,7 +1267,7 @@ describe('durevcode forum control', () => {
         const { telegram } = stubTelegram();
         const edits: Array<Record<string, unknown>> = [];
         (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
-            edits.push(params);
+            if (params.name !== undefined) edits.push(params);
             return true;
         };
         const fake = stubOpencode();
@@ -1215,7 +1298,7 @@ describe('durevcode forum control', () => {
         const { telegram } = stubTelegram();
         const edits: Array<Record<string, unknown>> = [];
         (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
-            edits.push(params);
+            if (params.name !== undefined) edits.push(params);
             return true;
         };
         const fake = stubOpencode();
@@ -1296,7 +1379,7 @@ describe('durevcode forum control', () => {
         assert.equal(fake.prompts.length, attempts);
         const notice = calls[calls.length - 1] as { params: Record<string, unknown> };
         assert.ok(!String(notice.params.text).includes('Prompt failed'));
-        const errors = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('opencode error'));
+        const errors = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('OpenCode error'));
         assert.equal(errors.length, 1);
         assert.ok(String((errors[0].params as Record<string, unknown>).text).includes('server_error'));
         fake.setPromptImpl(null);
@@ -1337,7 +1420,7 @@ describe('durevcode forum control', () => {
         now += 6000;
         await agent.pumpPrompts(telegram, fake.opencode, state);
         const notices = () =>
-            calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('opencode error'));
+            calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('OpenCode error'));
         assert.equal(notices().length, 1);
         assert.ok(String((notices()[0].params as Record<string, unknown>).text).includes('server_error'));
         assert.deepEqual(state.promptQueue, ['do it']);
@@ -1520,6 +1603,28 @@ describe('durevcode forum control', () => {
         assert.ok(!calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Permission needed')));
     });
 
+    test('file-modifying permission recognition covers both engine spellings', () => {
+        assert.equal(isFileModifyingTool('edit'), true, 'OpenCode file edits stay auto-denied in plan mode');
+        assert.equal(isFileModifyingTool('write'), true, 'DurevEngine write/edit tools must not bypass plan mode');
+        assert.equal(isFileModifyingTool(' Write '), true);
+        assert.equal(isFileModifyingTool('read'), false);
+        assert.equal(isFileModifyingTool('bash'), false);
+    });
+
+    test('plain mode auto-denies DurevEngine write permissions silently', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = stubOpencode();
+        fake.setPerms([{ id: 'per_10', sessionID: 'ses_test01', action: 'write', resources: ['/repo/a.ts'] }]);
+        const state = await attachWatched(agent, telegram);
+        (state as unknown as { buildMode: boolean }).buildMode = false;
+        await agent.pollPermissions(telegram, fake.opencode, state);
+        await agent.pollPermissions(telegram, fake.opencode, state);
+        await agent.pollPermissions(telegram, fake.opencode, state);
+        assert.deepEqual(fake.replies, [{ sessionId: 'ses_test01', permId: 'per_10', decision: 'reject' }]);
+        assert.ok(!calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Permission needed')));
+    });
+
     test('attaching a session gates edit and external_directory as ask', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
@@ -1537,7 +1642,72 @@ describe('durevcode forum control', () => {
         assert.deepEqual(applied[0].rules, [
             { permission: 'edit', pattern: '*', action: 'ask' },
             { permission: 'external_directory', pattern: '*', action: 'ask' },
+            { permission: 'bash', pattern: '*', action: 'ask' },
+            { permission: 'webfetch', pattern: '*', action: 'ask' },
         ]);
+    });
+
+    test('gated permissions are not patched twice when the server already reports them', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const applied: unknown[] = [];
+        const existing = [
+            { permission: 'edit', pattern: '*', action: 'ask' },
+            { permission: 'external_directory', pattern: '*', action: 'ask' },
+            { permission: 'bash', pattern: '*', action: 'ask' },
+            { permission: 'webfetch', pattern: '*', action: 'ask' },
+        ];
+        (agent as unknown as { isPluginActive: () => boolean }).isPluginActive = () => true;
+        (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => ({
+            getSessionPermissions: async () => existing,
+            setSessionPermissions: async (_sessionId: string, rules: unknown) => {
+                applied.push(rules);
+                return true;
+            },
+        });
+        await attachWatched(agent, telegram);
+        assert.deepEqual(applied, []);
+    });
+
+    test('only missing gated permissions are appended', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const applied: unknown[] = [];
+        const existing = [
+            { permission: 'edit', pattern: '*', action: 'ask' },
+            { permission: 'bash', pattern: '*', action: 'ask' },
+        ];
+        (agent as unknown as { isPluginActive: () => boolean }).isPluginActive = () => true;
+        (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => ({
+            getSessionPermissions: async () => existing,
+            setSessionPermissions: async (_sessionId: string, rules: unknown) => {
+                applied.push(rules);
+                return true;
+            },
+        });
+        await attachWatched(agent, telegram);
+        assert.deepEqual(applied, [[
+            { permission: 'external_directory', pattern: '*', action: 'ask' },
+            { permission: 'webfetch', pattern: '*', action: 'ask' },
+        ]]);
+    });
+
+    test('a rejected webfetch rule still leaves the core permissions gated', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const applied: Array<Array<{ permission: string }>> = [];
+        (agent as unknown as { isPluginActive: () => boolean }).isPluginActive = () => true;
+        (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => ({
+            setSessionPermissions: async (_sessionId: string, rules: unknown) => {
+                const list = rules as Array<{ permission: string }>;
+                if (list.some((rule) => rule.permission === 'webfetch')) throw new Error('unknown permission');
+                applied.push(list);
+                return true;
+            },
+        });
+        await attachWatched(agent, telegram);
+        assert.equal(applied.length, 1);
+        assert.deepEqual(applied[0].map((rule) => rule.permission), ['edit', 'external_directory', 'bash']);
     });
 
     test('failing to gate permissions does not break the attach', async () => {
@@ -1615,7 +1785,7 @@ describe('durevcode forum control', () => {
         assert.equal(noticesLanded, 0, 'notice did not land while rate limited');
         assert.deepEqual((state as unknown as { knownPerms: string[] }).knownPerms, [], 'perm must not be marked known on failed delivery');
 
-        (agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil = 0;
+        (agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.reset();
         failing = false;
         await agent.pollPermissions(telegram, fake.opencode, state);
         await agent.pollPermissions(telegram, fake.opencode, state);
@@ -2016,7 +2186,7 @@ describe('durevcode forum control', () => {
         assert.equal(fake.prompts.length, 0);
         const card = calls.some((c) => {
             const markup = (c as { params: { reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } } }).params.reply_markup;
-            return markup?.inline_keyboard?.flat().some((button) => String(button.callback_data).startsWith('model:')) === true;
+            return markup?.inline_keyboard?.flat().some((button) => String(button.callback_data).startsWith('modelp:')) === true;
         });
         assert.ok(card, 'the spoken model phrase renders the model card');
         const transcript = calls.some((c) => String((c as { params: Record<string, unknown> }).params.text).includes('Список моделей.'));
@@ -2183,6 +2353,8 @@ describe('durevcode forum control', () => {
         assert.equal((cardEdit.params as Record<string, unknown>).message_id, 555);
         const confirm = calls.some((c) => String((c as { params: Record<string, unknown> }).params.text).includes('Model switched to'));
         assert.ok(confirm, 'the voice pick is confirmed in chat');
+        const stamp = (agent as unknown as { runtimeStamp: (html: boolean) => string }).runtimeStamp(false);
+        assert.match(stamp, /m-b/, 'the runtime stamp follows the selected model immediately');
     });
 
     test('voice picks the model by bare number or by name anchor', async () => {
@@ -2685,6 +2857,12 @@ describe('durevcode forum control', () => {
         assert.ok(String(think?.params.text).includes('boil water'), 'the live card streams the reasoning text');
         const answer = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('<b>Tea is ready.</b>'));
         assert.ok(answer, 'the answer text streams to the lane');
+        assert.equal((answer.params as Record<string, unknown>).chat_id, 1, 'the subagent answer enters the parent chat');
+        assert.equal(
+            (answer.params as Record<string, unknown>).message_thread_id,
+            (state as { threadId?: number }).threadId,
+            'the subagent answer stays in the parent topic',
+        );
         assert.ok(String(answer?.params.text).includes('<code>kettle</code>'), 'the answer renders inline code from markdown');
         assert.ok(!String(answer?.params.text).includes('**'), 'the answer carries no literal markdown asterisks');
         assert.ok(String(answer?.params.text).trimEnd().endsWith(enPack.SUBAGENT_TAG), 'the tag sits at the bottom of the answer message');
@@ -2987,6 +3165,32 @@ describe('durevcode forum control', () => {
         assert.equal(calls.filter((c) => c.op === 'delete').length, 0, 'spoken card phrases keep their bubbles');
     });
 
+    test('DUREVCODE_TEXT_COMMANDS=0 sends natural card phrases to the model but keeps slash commands', async () => {
+        const agent = makeAgent({ textCommands: false }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        await attachWatched(agent, telegram);
+        const fake = stubOpencode();
+        calls.length = 0;
+
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4444, text: 'настройки' }, now));
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4445, text: 'модель' }, now));
+
+        assert.ok(fake.prompts.some((entry) => entry.text.includes('настройки')), 'the settings phrase reaches the model');
+        assert.ok(fake.prompts.some((entry) => entry.text.includes('модель')), 'the model phrase reaches the model');
+        assert.equal(
+            calls.filter((call) => call.op === 'send' && /Settings|Model:/.test(String(call.params.text))).length,
+            0,
+            'no card is opened for natural phrases while the flag is off',
+        );
+
+        calls.length = 0;
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4446, text: '/settings' }, now));
+        assert.ok(
+            calls.some((call) => call.op === 'send' && String(call.params.text).includes('Settings')),
+            'explicit slash commands keep working',
+        );
+    });
+
     test('a scoped chat language directs the model answers regardless of the prompt language', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
@@ -3129,7 +3333,7 @@ describe('durevcode forum control', () => {
         assert.equal(setBotLang('ru'), true, 'ru is a known language');
         assert.equal(botLangOf(), 'ru');
         assert.ok(explainModelError('HTTP 429 too many requests').includes('ограничивает частоту'), 'the model errors explain themselves in Russian');
-        assert.ok(modelErrorNotice('HTTP 429 too many requests').includes('opencode сказал'), 'the notice wrapper is Russian too');
+        assert.ok(modelErrorNotice('HTTP 429 too many requests').includes('OpenCode сказал'), 'the notice wrapper is Russian too');
         assert.equal(setBotLang('zh'), true, 'zh is a known language');
         assert.ok(explainModelError('HTTP 429 too many requests').includes('限制'), 'the model errors explain themselves in Chinese');
         assert.equal(setBotLang('hi'), true, 'hi is a known language');
@@ -3220,7 +3424,7 @@ describe('durevcode forum control', () => {
         const cards = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model'));
         assert.equal(cards.length, 1, 'the model card renders through the alias');
         const markup = (cards[0].params as { reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } }).reply_markup;
-        assert.ok(markup?.inline_keyboard?.flat().some((button) => String(button.callback_data).startsWith('model:')), 'model buttons are present');
+        assert.ok(markup?.inline_keyboard?.flat().some((button) => String(button.callback_data).startsWith('modelp:')), 'model buttons are present');
     });
 
     test('non-admin tapping a settings row gets declined', async () => {
@@ -3461,6 +3665,51 @@ describe('durevcode forum control', () => {
             return markup?.inline_keyboard?.flat().some((button) => String(button.callback_data).startsWith('set:')) === true;
         });
         assert.ok(card, 'the voice settings phrase renders the settings card');
+    });
+
+    test('DUREVCODE_TEXT_COMMANDS=0 keeps voice card phrases as model prompts', async () => {
+        const agent = makeAgent({ textCommands: false }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        (agent as unknown as { config: Record<string, unknown> }).config.whisper = { enabled: true };
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) => {
+            if (name === 'whisper') {
+                return {
+                    transcribeBuffer: async () => ({
+                        text: 'Настройки.',
+                        language: 'ru',
+                        audioSec: 2,
+                        processingMs: 5,
+                        model: 'ggml-test',
+                    }),
+                };
+            }
+            if (name === 'opencode') {
+                return {
+                    listModels: async () => [{ id: 'm-a', providerID: 'p', name: 'Model A' }],
+                };
+            }
+            return undefined;
+        };
+        const { telegram, calls } = stubTelegram();
+        const fake = stubOpencode();
+        await attachWatched(agent, telegram);
+        calls.length = 0;
+
+        await agent.handleInbound(
+            telegram,
+            fake.opencode,
+            inboundMsg({ text: '', voice: { file_id: 'v11', file_unique_id: 'u11', duration: 2, mime_type: 'audio/ogg', file_size: 1000 }, message_id: 744 }, now),
+        );
+
+        assert.equal(fake.prompts.length, 1, 'the transcript is sent as a prompt');
+        assert.ok(fake.prompts[0].text.includes('Настройки.'), 'the spoken phrase reaches the model intact');
+        assert.equal(
+            calls.filter((call) => {
+                const markup = (call as { params: { reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } } }).params.reply_markup;
+                return markup?.inline_keyboard?.flat().some((button) => String(button.callback_data).startsWith('set:')) === true;
+            }).length,
+            0,
+            'no settings card is opened for the voice phrase while the flag is off',
+        );
     });
 
     test('voice toggle flips transcription on without a crash', async () => {
@@ -3733,7 +3982,11 @@ describe('durevcode forum control', () => {
         );
         assert.deepEqual(state.promptQueue, []);
         assert.equal(fake.prompts.length, 0);
-        const cards = calls.filter((c) => String((c as { params: { reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } } }).params.reply_markup?.inline_keyboard?.flat?.().map?.((b) => b.callback_data).join('|') ?? '').match(/^(mode|model):/));
+        const cards = calls.filter((c) => {
+            const data = (c as { params: { reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } } })
+                .params.reply_markup?.inline_keyboard?.flat?.().map?.((b) => b.callback_data).join('|') ?? '';
+            return /(^|\|)(mode|modelp?):/.test(data);
+        });
         assert.equal(cards.length, 5, 'every spoken variant renders its card as an inline keyboard');
         await agent.handleInbound(
             telegram,
@@ -4800,7 +5053,10 @@ describe('durevcode thread binding survival', () => {
         const markup = (cards[0].params as Record<string, unknown>).reply_markup as {
             inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
         };
-        assert.deepEqual(markup.inline_keyboard.map((row) => row[0].callback_data), ['model:m-a']);
+        assert.deepEqual(
+            markup.inline_keyboard.map((row) => row[0].callback_data),
+            ['ocp:go', `modelp:${modelCallbackKey('p', 'm-a')}`],
+        );
     });
 
     test('stale persisted binding is dropped and a fresh session is created', async () => {
@@ -5109,7 +5365,7 @@ describe('durevcode thread binding survival', () => {
         state.appliedTopicName = null;
         await agent.syncTopicName(telegram, state);
         assert.equal(edits.length, 1);
-        assert.equal(state.appliedTopicName, '💎 Renamed topic · test01');
+        assert.equal(state.appliedTopicName, 'Renamed topic · test01');
         await agent.syncTopicName(telegram, state);
         assert.equal(edits.length, 1, 'a settled topic must not be renamed again');
         assert.equal(calls.filter((c) => c.op === 'edit').length, 0);
@@ -5128,7 +5384,7 @@ describe('durevcode thread binding survival', () => {
         };
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => live;
         await agent.updateSession(telegram, state);
-        const notice = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('opencode stopped the turn'));
+        const notice = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('OpenCode stopped the turn'));
         assert.ok(notice, 'abnormal finish must be surfaced');
         assert.ok(String((notice.params as Record<string, unknown>).text).includes('output limit reached'));
         assert.equal(state.finalized, true);
@@ -5147,7 +5403,7 @@ describe('durevcode thread binding survival', () => {
         };
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => live;
         await agent.updateSession(telegram, state);
-        const notice = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('opencode stopped the turn'));
+        const notice = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('OpenCode stopped the turn'));
         assert.ok(notice);
         assert.ok(String((notice.params as Record<string, unknown>).text).includes('stop reason: unknown'));
     });
@@ -5168,7 +5424,7 @@ describe('durevcode thread binding survival', () => {
         };
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => live;
         await agent.updateSession(telegram, state);
-        assert.ok(!calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('opencode stopped the turn')));
+        assert.ok(!calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('OpenCode stopped the turn')));
         assert.equal(state.finalized, false);
     });
 
@@ -5353,6 +5609,146 @@ describe('durevcode thread binding survival', () => {
         assert.equal(state.liveTool, null);
     });
 
+    test('a completed tool with a fresh key releases the live slot so reasoning resumes', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            lastEventMessageAt: number;
+            liveTool: { key: string } | null;
+            thinkingText: string;
+        };
+        state.lastEventMessageAt = now;
+        const t1 = now + 1000;
+        const t2 = now + 2000;
+        const t3 = now + 3000;
+        const t4 = now + 4000;
+        const running = (output: string, at: number) => ({
+            key: 'ev_tool_running',
+            event: { kind: 'tool', tool: 'read', status: 'running', summary: 'read file', output, time: at },
+        });
+        const growing = running('part', t2);
+        const completed = {
+            key: 'ev_tool_completed',
+            event: { kind: 'tool', tool: 'read', status: 'completed', summary: 'read file', output: 'ok', time: t3 },
+        };
+        const reasoning = {
+            key: 'ev_reasoning',
+            event: { kind: 'reasoning', text: 'reasoning after the tool', time: t4 },
+        };
+        let events = [running('', t1)];
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => ({
+            getSession: async () => SESSION,
+            readEvents: async () => events,
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+        });
+        now = t1;
+        await agent.updateSession(telegram, state);
+        events = [growing];
+        now = t2;
+        await agent.updateSession(telegram, state);
+        assert.equal(state.liveTool?.key, 'ev_tool_running');
+        events = [growing, completed, reasoning];
+        now = t4;
+        await agent.updateSession(telegram, state);
+        assert.equal(state.liveTool, null, 'the fresh-key completion closes the old live tool');
+        assert.ok(
+            calls.some((c) => String((c.params as Record<string, unknown>).text).includes('reasoning after the tool')),
+            'stored reasoning after the tool is delivered instead of being swallowed by the stale live slot',
+        );
+        await (agent as unknown as { handleServerEvent: (t: unknown, e: unknown) => Promise<void> }).handleServerEvent(
+            telegram,
+            {
+                type: 'message.part.updated',
+                properties: { sessionID: SESSION.id, part: { type: 'reasoning', text: 'live reasoning after the tool' } },
+            },
+        );
+        assert.equal(state.thinkingText, 'live reasoning after the tool');
+    });
+
+    test('DurevEngine shows a running tool on its first observed event', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            activeEngine: string;
+        };
+        agent.activeEngine = 'durevengine';
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            liveTool: { key: string } | null;
+            lastEventMessageAt: number;
+        };
+        state.lastEventMessageAt = now;
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => ({
+            getSession: async () => SESSION,
+            readEvents: async () => [{
+                key: 'ev_durev_tool',
+                event: { kind: 'tool', tool: 'bash', status: 'running', summary: 'bash audit.sh', output: '', time: now + 1000 },
+            }],
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+        });
+        await agent.updateSession(telegram, state);
+        assert.equal(state.liveTool?.key, 'ev_durev_tool', 'the first-seen DurevEngine tool opens the live slot');
+        assert.ok(
+            calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('bash audit.sh')),
+            'the command step is delivered to the topic while it is still running',
+        );
+    });
+
+    test('a fast DurevEngine tool is visible before the final answer', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            activeEngine: string;
+        };
+        agent.activeEngine = 'durevengine';
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            lastEventMessageAt: number;
+        };
+        state.lastEventMessageAt = now;
+        const running = {
+            key: 'ev_durev_fast_running',
+            event: { kind: 'tool', tool: 'read', status: 'running', summary: 'read package.json', output: '', time: now + 1000 },
+        };
+        const completed = {
+            key: 'ev_durev_fast_done',
+            event: { kind: 'tool', tool: 'read', status: 'completed', summary: 'read package.json', output: 'ok', time: now + 1001 },
+        };
+        const finalText = {
+            key: 'ev_durev_final',
+            event: { kind: 'text', text: 'final answer', time: now + 5000 },
+        };
+        let events = [running, completed];
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => ({
+            getSession: async () => SESSION,
+            readEvents: async () => events,
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+        });
+
+        await agent.updateSession(telegram, state);
+        const earlyToolMessages = calls.filter(
+            (c) => c.op === 'send' && String((c.params as Record<string, unknown>).text ?? '').includes('read package.json'),
+        );
+        assert.ok(
+            earlyToolMessages.length > 0,
+            'a tool call must reach the topic in the same poll where DurevEngine reports it',
+        );
+        assert.ok(
+            !earlyToolMessages.some((c) => String((c.params as Record<string, unknown>).text ?? '').includes('final answer')),
+            'the tool step must not wait for the final answer to become visible',
+        );
+
+        now += 4000;
+        events = [running, completed, finalText];
+        await agent.updateSession(telegram, state);
+        assert.ok(
+            calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text ?? '').includes('final answer')),
+            'the final answer is still delivered after the tool call',
+        );
+    });
+
     test('quick tool never opens a live slot', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls } = stubTelegram();
@@ -5383,6 +5779,7 @@ describe('durevcode thread binding survival', () => {
             config: { durevcode: Record<string, unknown> };
         };
         agent.config.durevcode.reasoningRepaint = false;
+        agent.config.durevcode.liveToolRepaint = false;
         const { telegram, calls } = stubTelegram();
         const state = (await attachWatched(agent, telegram)) as unknown as {
             pending: Array<{ kind: string; time: number }>;
@@ -5419,6 +5816,125 @@ describe('durevcode thread binding survival', () => {
         assert.equal(liveEdits().length, 1, 'the completion paints the final state');
         assert.equal(state.liveTool, null);
         assert.equal(state.pending.length, 0);
+    });
+
+    test('bench progress file moves the live tool card while repaint is off', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'durev-bench-live-'));
+        const progressPath = join(dir, 'progress.json');
+        const previous = process.env.TGS_BENCH_PROGRESS_FILE;
+        process.env.TGS_BENCH_PROGRESS_FILE = progressPath;
+        try {
+            writeFileSync(progressPath, JSON.stringify({
+                state: 'running',
+                backend: 'tgs',
+                done: 4,
+                total: 10,
+                updatedAt: Date.now(),
+            }));
+            const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+                config: { durevcode: Record<string, unknown> };
+            };
+            agent.config.durevcode.reasoningRepaint = false;
+            agent.config.durevcode.liveToolRepaint = false;
+            const { telegram, calls } = stubTelegram();
+            const state = (await attachWatched(agent, telegram)) as unknown as {
+                pending: Array<{ kind: string; time: number }>;
+                lastEventMessageAt: number;
+                buildMode: boolean;
+                liveTool: { progressAt: number; lastEditAt: number } | null;
+            };
+            state.buildMode = true;
+            state.lastEventMessageAt = now;
+            const toolFor = (status: string, output: string, time: number) => ({
+                getSession: async () => SESSION,
+                readEvents: async () => [{
+                    key: 'db:bench1',
+                    event: {
+                        kind: 'tool',
+                        tool: 'shell',
+                        status,
+                        summary: 'shell npm run bench -- --mode all',
+                        output,
+                        time,
+                    },
+                }],
+                readTodos: async () => [],
+                getModelLimit: async () => null,
+                readContextSnapshot: async () => null,
+            });
+            const livePosts = () => calls.filter(
+                (c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Bench'),
+            );
+            const liveEdits = () => calls.filter(
+                (c) => c.op === 'edit' && String((c.params as Record<string, unknown>).text).includes('Bench'),
+            );
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            await agent.updateSession(telegram, state);
+            now += 1000;
+            await agent.updateSession(telegram, state);
+            assert.ok(state.liveTool, 'the live slot is open');
+            assert.equal(livePosts().length, 1, 'the bench card posts with the first progress');
+            assert.ok(String((livePosts()[0].params as Record<string, unknown>).text).includes('4/10'));
+
+            writeFileSync(progressPath, JSON.stringify({
+                state: 'running',
+                backend: 'tgs',
+                done: 7,
+                total: 10,
+                updatedAt: Date.now(),
+            }));
+            state.liveTool.progressAt = 0;
+            now += 1000;
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            await agent.updateSession(telegram, state);
+            assert.equal(liveEdits().length, 0, 'progress edits are throttled to four seconds');
+
+            now += 4000;
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            await agent.updateSession(telegram, state);
+            assert.equal(liveEdits().length, 1, 'progress bypasses the repaint-off gate after the throttle');
+            assert.ok(String((liveEdits()[0].params as Record<string, unknown>).text).includes('7/10'));
+
+            writeFileSync(progressPath, JSON.stringify({
+                state: 'running',
+                backend: 'tgs',
+                done: 7,
+                total: 10,
+                etaMs: 90000,
+                updatedAt: Date.now(),
+            }));
+            state.liveTool.progressAt = 0;
+            state.liveTool.lastEditAt = 0;
+            now += 1000;
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            await agent.updateSession(telegram, state);
+            assert.equal(liveEdits().length, 1, 'an ETA-only change does not repaint the card');
+
+            writeFileSync(progressPath, JSON.stringify({
+                state: 'running',
+                backend: 'tgs',
+                done: 8,
+                total: 10,
+                updatedAt: Date.now(),
+            }));
+            state.liveTool.progressAt = 0;
+            state.liveTool.lastEditAt = 0;
+            now += 1000;
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            await agent.updateSession(telegram, state);
+            assert.equal(liveEdits().length, 2, 'a percent change repaints the card');
+            assert.ok(String((liveEdits()[1].params as Record<string, unknown>).text).includes('8/10'));
+
+            now += 4000;
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('completed', 'ok', now);
+            await agent.updateSession(telegram, state);
+            assert.equal(liveEdits().length, 3, 'the completion paints once more');
+            assert.equal(state.liveTool, null);
+        } finally {
+            if (previous === undefined) delete process.env.TGS_BENCH_PROGRESS_FILE;
+            else process.env.TGS_BENCH_PROGRESS_FILE = previous;
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 
     test('gone live message reposts on next update', async () => {
@@ -5486,13 +6002,13 @@ describe('durevcode thread binding survival', () => {
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'ab', now + 1000);
         await agent.updateSession(telegram, state);
         setEditImpl(async () => { throw new Error('edit boom'); });
-        now += 1500;
+        now += 3500;
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'abc', now + 1000);
         await agent.updateSession(telegram, state);
-        now += 1500;
+        now += 3500;
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'abcd', now + 2000);
         await agent.updateSession(telegram, state);
-        now += 1500;
+        now += 3500;
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'abcde', now + 3000);
         await agent.updateSession(telegram, state);
         assert.equal(state.liveTool, null);
@@ -5759,8 +6275,8 @@ describe('durevcode thread binding survival', () => {
         const first = calls.filter((c) => c.op === 'send').map((c) => c.params as Record<string, unknown>).find((p) => String(p.text).includes('Thinking')) as Record<string, unknown> | undefined;
         assert.ok(first, 'the folded bubble posts');
         const shown = String(first.text);
-        assert.ok(shown.includes('Thinking ('), 'the default bubble is the folded progress header');
-        assert.ok(!shown.includes('flow A'), 'the reasoning text stays hidden behind the knob by default');
+        assert.ok(shown.includes('Thinking ('), 'the default bubble keeps the folded progress header');
+        assert.ok(shown.includes('<blockquote>flow A'), 'the live bubble streams the reasoning text, not just a char counter');
         const liveMid = state.thinkingMessageId;
         assert.ok(typeof liveMid === 'number');
         const firstMarkup = first.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined;
@@ -5772,6 +6288,7 @@ describe('durevcode thread binding survival', () => {
         await (agent as unknown as { paintThinkingText: (t: unknown, s: unknown, r: string) => Promise<boolean> }).paintThinkingText(telegram, state, state.thinkingText);
         const pacing = [...calls].reverse().find((c) => c.op === 'edit')?.params as Record<string, unknown> | undefined;
         assert.ok(pacing && String(pacing.text).includes('Thinking ('), 'the walker repaints the folded header');
+        assert.ok(pacing && String(pacing.text).includes('flow A and B'), 'the walker keeps the reasoning text visible');
         assert.equal(pacing?.reply_markup, undefined, 'walker edits carry no knobs at all');
 
         const markup = (agent as unknown as { stopMarkup: (s: unknown) => { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } }).stopMarkup(state);
@@ -5807,6 +6324,28 @@ describe('durevcode thread binding survival', () => {
         assert.ok(expandedArchive, 'finalize edits the bubble again');
         assert.ok(String(expandedArchive.text).includes('<blockquote expandable>flow A and B'), 'the archive always settles into the native collapsed quote');
     }, 8000);
+
+    test('a DurevEngine reasoning turn shows its text in the live bubble, not only in the final archive', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            thinkingActive: boolean;
+            thinkingText: string;
+            thinkingSince: number | null;
+            thinkingFolded: boolean;
+            thinkingMessageId: number | null;
+        };
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) => name === PLUGIN_NAMES.TELEGRAM ? telegram : null;
+        state.thinkingFolded = true;
+        state.thinkingActive = true;
+        state.thinkingText = 'Checking the CTR counter overflow before I patch the cipher.';
+        state.thinkingSince = Date.now() - 1200;
+        await (agent as unknown as { syncThinkingMessage: (t: unknown, s: unknown) => Promise<void> }).syncThinkingMessage(telegram, state);
+        const sent = calls.filter((c) => c.op === 'send').pop() as { params: Record<string, unknown> } | undefined;
+        assert.ok(sent, 'the live thinking bubble is delivered while the turn is active');
+        assert.ok(String(sent?.params.text).includes('Checking the CTR counter overflow'), 'the delivered message carries the model reasoning text');
+        assert.ok(String(sent?.params.text).includes('<blockquote>'), 'the reasoning is shown as an always-open quote');
+    });
 
     test('thought doc upload failure falls back to full-text messages', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
@@ -6257,14 +6796,16 @@ describe('durevcode thread binding survival', () => {
         });
         await (agent as unknown as { typeThinkingStep: (s: unknown) => Promise<void> }).typeThinkingStep(state);
         assert.equal(state.thinkingTypeMs, 6000, 'the 429 pushes the pace to the cap');
-        assert.ok((agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil > Date.now(), 'the global limiter respects the retry window');
+        const limiter = agent as unknown as { chatPacer: TelegramChatPacer; rateLimitedUntil: number };
+        assert.equal(limiter.rateLimitedUntil, 0, 'a chat 429 no longer parks every chat');
+        assert.ok(limiter.chatPacer.penaltyMsLeft(1) > 11_000, 'the flooded chat still waits out retry_after');
         state.thinkingText += ' more tail words arrive';
         state.thinkingAt = Date.now() - 60_000;
         const editsBeforeSilence = calls.filter((c) => c.op === 'edit').length;
         await (agent as unknown as { typeThinkingStep: (s: unknown) => Promise<void> }).typeThinkingStep(state);
         assert.equal(calls.filter((c) => c.op === 'edit').length, editsBeforeSilence, 'the walker stays silent while a real penalty is active');
         assert.equal(state.thinkingTypeMs, 6000, 'a skipped step does not touch the pace');
-        (agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil = 0;
+        limiter.chatPacer.reset();
         setEditImpl(null);
         await (agent as unknown as { typeThinkingStep: (s: unknown) => Promise<void> }).typeThinkingStep(state);
         const afterFirstSuccess = state.thinkingTypeMs;
@@ -6464,7 +7005,7 @@ describe('durevcode thread binding survival', () => {
         const { telegram, calls } = stubTelegram();
         const renamed: Array<Record<string, unknown>> = [];
         (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
-            renamed.push(params);
+            if (params.name !== undefined) renamed.push(params);
             return true;
         };
         const state = (await agent.attachSession(telegram, SESSION)) as unknown as {
@@ -6493,8 +7034,8 @@ describe('durevcode thread binding survival', () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
         let renamed = 0;
-        (telegram as unknown as Record<string, unknown>).editForumTopic = async () => {
-            renamed += 1;
+        (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
+            if (params.name !== undefined) renamed += 1;
             return true;
         };
         const state = (await agent.attachSession(telegram, SESSION)) as unknown as {
@@ -6520,9 +7061,9 @@ describe('durevcode thread binding survival', () => {
         const created = calls.find((c) => c.op === 'create');
         assert.ok(created);
         const params = created.params as Record<string, unknown>;
-        assert.equal(params.icon_custom_emoji_id, '5384090987024892581');
+        assert.equal(params.icon_custom_emoji_id, '5309832892262654231');
         assert.ok(!String(params.name).includes('<'));
-        assert.ok(String(params.name).startsWith('💎 Demo · '));
+        assert.ok(String(params.name).startsWith('Demo · '));
     });
 
     test('restored threads without a stored name get one verification rename', async () => {
@@ -6536,8 +7077,8 @@ describe('durevcode thread binding survival', () => {
             await agent.loadPersisted();
             const { telegram } = stubTelegram();
             let renamed = 0;
-            (telegram as unknown as Record<string, unknown>).editForumTopic = async () => {
-                renamed += 1;
+            (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
+                if (params.name !== undefined) renamed += 1;
                 return true;
             };
             const state = (await agent.attachSession(telegram, SESSION)) as unknown as {
@@ -6558,7 +7099,7 @@ describe('durevcode thread binding survival', () => {
             (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => live;
             await agent.updateSession(telegram, state);
             assert.equal(renamed, 1);
-            assert.ok(state.appliedTopicName?.startsWith('💎 Demo · '));
+            assert.ok(state.appliedTopicName?.startsWith('Demo · '));
             await agent.updateSession(telegram, state);
             assert.equal(renamed, 1);
         } finally {
@@ -6572,7 +7113,7 @@ describe('durevcode thread binding survival', () => {
             statePath,
             JSON.stringify({
                 version: 1,
-                sessions: { ses_test01: { threadId: 50, contextMessageId: 60, pinnedThreadId: 50, lastSeen: now, appliedTopicName: '💎 Demo · test01' } },
+                sessions: { ses_test01: { threadId: 50, contextMessageId: 60, pinnedThreadId: 50, lastSeen: now, appliedTopicName: 'Demo · test01' } },
             }),
         );
         try {
@@ -6580,8 +7121,8 @@ describe('durevcode thread binding survival', () => {
             await agent.loadPersisted();
             const { telegram } = stubTelegram();
             let renamed = 0;
-            (telegram as unknown as Record<string, unknown>).editForumTopic = async () => {
-                renamed += 1;
+            (telegram as unknown as Record<string, unknown>).editForumTopic = async (params: Record<string, unknown>) => {
+                if (params.name !== undefined) renamed += 1;
                 return true;
             };
             const state = (await agent.attachSession(telegram, SESSION)) as unknown as {
@@ -6590,7 +7131,7 @@ describe('durevcode thread binding survival', () => {
                 session: typeof SESSION;
             };
             assert.equal(state.threadId, 50);
-            assert.equal(state.appliedTopicName, '💎 Demo · test01');
+            assert.equal(state.appliedTopicName, 'Demo · test01');
             (agent as unknown as { watched: Map<string, unknown> }).watched.set(SESSION.id as string, state);
             const live = {
                 getSession: async () => SESSION,
@@ -7231,6 +7772,20 @@ agent.getPlugin = (name: string) =>
         assert.ok(runningIdx < thinkingIdx);
     });
 
+    test('persisted event signatures are hashed instead of plaintext', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            persistedFromState: (s: unknown) => { knownEventSig?: Record<string, string> };
+        };
+        const state = await attachWatched(agent, stubTelegram().telegram);
+        const secret = 'user secret message body';
+        state.knownEventSig.set('db:secret', eventSignature({ kind: 'text', text: secret, time: now }));
+        const record = agent.persistedFromState(state);
+        const stored = record.knownEventSig?.['db:secret'] ?? '';
+        assert.equal(stored, signatureHash(`text:${secret}`));
+        assert.equal(stored.includes('secret message'), false);
+        assert.equal(stored.length, 32);
+    });
+
     test('restart with stored signatures skips bumped-time same content', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
             getPlugin: (name: string) => unknown;
@@ -7280,7 +7835,7 @@ agent.getPlugin = (name: string) =>
         await (agent as unknown as { loadPersisted: () => void }).loadPersisted();
         const persisted = (agent as unknown as { persisted: Record<string, { knownEventSig?: Record<string, string> }> })
             .persisted;
-        assert.deepEqual(persisted['ses_sig']?.knownEventSig, { 'db:a': 'text:hi' });
+        assert.deepEqual(persisted['ses_sig']?.knownEventSig, { 'db:a': normalizeEventSignature('text:hi') });
         const typed = agent as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
         (agent as unknown as { watched: Map<string, unknown> }).watched.set(
@@ -7861,7 +8416,7 @@ describe('durevcode questions', () => {
         assert.equal(cardsLanded, 0, 'card did not land while rate limited');
         assert.deepEqual((state as unknown as { knownQuestions: string[] }).knownQuestions, [], 'question must not be marked known on failed delivery');
 
-        (agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil = 0;
+        (agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.reset();
         failing = false;
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
@@ -8089,7 +8644,11 @@ describe('durevcode questions', () => {
 
     test('only the prompt author can finish the poll', async () => {
         const agent = makeAgent({ nativeQuestions: true }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
-        const { telegram, calls, setStopPollImpl } = stubTelegram();
+        const { telegram, calls, setStopPollImpl, setMemberImpl } = stubTelegram();
+        setMemberImpl(async (params: Record<string, unknown>) => ({
+            status: params.user_id === 77 ? 'creator' : 'member',
+            user: params.user_id,
+        }));
         const state = await attachWatched(agent, telegram);
         (state as unknown as { turnUserId: number }).turnUserId = 77;
         const answered: Array<{ sessionId: string; reqId: string; answers: string[][] }> = [];
@@ -8114,6 +8673,36 @@ describe('durevcode questions', () => {
         assert.ok(String((ack?.params as Record<string, unknown> | undefined)?.text ?? '').includes('prompt author'), 'the refusal names the author rule');
         await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_author', from: { id: 77, is_bot: false, first_name: 'Author' }, data: `pollfin:${pollFinToken(agent)}` }));
         assert.deepEqual(answered, [{ sessionId: 'ses_test01', reqId: 'que_1', answers: [['Alpha']] }], 'the author finishes the vote');
+        assert.equal(calls.filter((c) => c.op === 'stoppoll').length, 1);
+    });
+
+    test('a forum admin can finish another author poll', async () => {
+        const agent = makeAgent({ nativeQuestions: true }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls, setStopPollImpl, setMemberImpl } = stubTelegram();
+        setMemberImpl(async (params: Record<string, unknown>) => ({
+            status: params.user_id === 99 ? 'creator' : 'member',
+            user: params.user_id,
+        }));
+        const state = await attachWatched(agent, telegram);
+        (state as unknown as { turnUserId: number }).turnUserId = 77;
+        const answered: Array<{ sessionId: string; reqId: string; answers: string[][] }> = [];
+        const fake = {
+            listQuestions: async () => [QUEST],
+            replyQuestion: async (sessionId: string, reqId: string, answers: string[][]) => {
+                answered.push({ sessionId, reqId, answers });
+                return true;
+            },
+        };
+        await agent.pollQuestions(telegram, fake, state);
+        await agent.pollQuestions(telegram, fake, state);
+        await agent.pollQuestions(telegram, fake, state);
+        setStopPollImpl(async () => stopPollResult([2, 1]));
+        await agent.handleCallback(telegram, fake, finishMsg({
+            id: 'cb_admin_finish',
+            from: { id: 99, is_bot: false, first_name: 'Admin' },
+            data: `pollfin:${pollFinToken(agent)}`,
+        }));
+        assert.deepEqual(answered, [{ sessionId: 'ses_test01', reqId: 'que_1', answers: [['Alpha']] }], 'the admin finishes another author poll');
         assert.equal(calls.filter((c) => c.op === 'stoppoll').length, 1);
     });
 
@@ -8891,9 +9480,338 @@ const MODE_AGENTS = [
         };
         assert.deepEqual(
             markup.inline_keyboard.map((row) => row[0].callback_data),
-            ['model:m-a', 'model:test-model'],
+            [
+                'ocp:go',
+                `modelp:${modelCallbackKey('p', 'test-model')}`,
+                `modelp:${modelCallbackKey('p', 'm-a')}`,
+            ],
         );
         assert.ok(markup.inline_keyboard[1][0].text.includes('Current Model'));
+    });
+
+    test('/models paginates long model lists', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => Array.from({ length: 45 }, (_, index) => ({
+                id: `m-${index}`,
+                providerID: 'p',
+                name: `Model ${index}`,
+            })),
+        };
+        const state = await attachWatched(agent, telegram);
+        await agent.sendModelCard(telegram, fake, state);
+        const first = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:')).at(-1);
+        assert.ok(first, 'the first model page is posted');
+        const firstMarkup = (first.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ callback_data?: string }>>;
+        };
+        const firstNav = firstMarkup.inline_keyboard.at(-1) ?? [];
+        assert.deepEqual(firstNav.map((button) => button.callback_data), ['mpage:0', 'mpage:1']);
+
+        await agent.sendModelCard(telegram, fake, state, 1);
+        const second = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:')).at(-1);
+        assert.ok(second, 'the second model page is posted');
+        const secondMarkup = (second.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ callback_data?: string }>>;
+        };
+        assert.ok((secondMarkup.inline_keyboard[1][0] as { text?: string }).text?.includes('Model 19'));
+        assert.ok((secondMarkup.inline_keyboard[1][0] as { callback_data?: string }).callback_data?.startsWith('modelp:'));
+    });
+
+    test('the API section paginates every enabled cabinet model', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => Array.from({ length: 55 }, (_, index) => ({
+                id: `cabinet-${index}`,
+                providerID: 'opencode',
+                name: `Cabinet ${index}`,
+                cost: [{ input: 0, output: 0 }],
+            })),
+        };
+        const state = await attachWatched(agent, telegram);
+        state.modelProviderFilter = 'personal';
+        await agent.sendModelCard(telegram, fake, state);
+        const first = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:')).at(-1);
+        assert.ok(first, 'the first API page is posted');
+        assert.match(String((first.params as Record<string, unknown>).text), /Access: <b>OpenCode API<\/b> · 55 models/);
+        const firstMarkup = (first.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text?: string; callback_data?: string }>>;
+        };
+        assert.deepEqual(
+            (firstMarkup.inline_keyboard.at(-1) ?? []).map((button) => button.callback_data),
+            ['mpage:0', 'mpage:1'],
+        );
+        const firstLabels = firstMarkup.inline_keyboard.flat().map((button) => button.text ?? '');
+        assert.ok(firstLabels.some((label) => label.includes('Cabinet 0')));
+        assert.ok(!firstLabels.some((label) => label.includes('Cabinet 19')));
+
+        await agent.sendModelCard(telegram, fake, state, 1);
+        const second = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:')).at(-1);
+        assert.ok(second, 'the second API page is posted');
+        const secondMarkup = (second.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text?: string; callback_data?: string }>>;
+        };
+        assert.deepEqual(
+            (secondMarkup.inline_keyboard.at(-1) ?? []).map((button) => button.callback_data),
+            ['mpage:0', 'mpage:1', 'mpage:2'],
+        );
+        assert.ok(secondMarkup.inline_keyboard.flat().some((button) => button.text?.includes('Cabinet 19')));
+    });
+
+    test('model card checks only the selected provider when ids collide', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode', name: 'DeepSeek API One', cost: [{ input: 1, output: 2 }] },
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode', name: 'DeepSeek API Two', cost: [{ input: 1, output: 2 }] },
+            ],
+        };
+        const state = await attachWatched(agent, telegram);
+        state.session = { ...SESSION, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode' }) };
+        state.modelProviderFilter = 'personal';
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card);
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        const checked = markup.inline_keyboard.flat()
+            .filter((button) => button.callback_data.startsWith('modelp:') && button.text.startsWith(EMOJI.check));
+        assert.equal(checked.length, 1, 'only one duplicate model is marked');
+        assert.equal(checked[0].callback_data, `modelp:${modelCallbackKey('opencode', 'deepseek-v4.1-flash')}`);
+        const labels = markup.inline_keyboard.flat()
+            .filter((button) => button.callback_data.startsWith('modelp:'))
+            .map((button) => button.text);
+        assert.ok(labels.every((text) => text.includes('· opencode')), 'the duplicate provider is visible in both labels');
+    });
+
+    test('model card checks one duplicate when the stored provider is unknown', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode', name: 'DeepSeek Free Path', cost: [{ input: 0, output: 0 }] },
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek Go Plus', cost: [{ input: 1, output: 2 }] },
+            ],
+        };
+        const state = await attachWatched(agent, telegram);
+        state.session = { ...SESSION, model: 'deepseek-v4.1-flash' };
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card);
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        const checked = markup.inline_keyboard.flat()
+            .filter((button) => button.callback_data.startsWith('modelp:') && button.text.startsWith(EMOJI.check));
+        assert.equal(checked.length, 1, 'only one duplicate is marked even without a stored provider');
+        assert.equal(
+            checked[0].callback_data,
+            `modelp:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`,
+            'the Go duplicate wins the default selection',
+        );
+    });
+
+    test('ClaudeCode model card filters Claude-only API models', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        (agent as unknown as { activeEngine: string }).activeEngine = 'claudecode';
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'claude-go', providerID: 'opencode-go', name: 'Claude Go', cost: [{ input: 1, output: 1 }] },
+                { id: 'claude-api', providerID: 'opencode', name: 'Claude API', cost: [{ input: 2, output: 2 }] },
+            ],
+        };
+        const state = await attachWatched(agent, telegram);
+        state.modelProviderFilter = 'personal';
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card);
+        const text = String((card.params as Record<string, unknown>).text);
+        assert.match(text, /Access: <b>ClaudeCode API<\/b> · 1 model/);
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        assert.equal(markup.inline_keyboard[0][1].text, '✅ API (1)');
+        const labels = markup.inline_keyboard.flat().map((button) => button.text);
+        assert.ok(labels.some((label) => label.includes('Claude API')));
+        assert.ok(!labels.some((label) => label.includes('Claude Go')));
+        assert.ok(!labels.some((label) => label.includes('GPT API')));
+    });
+
+    test('the model card starts on the OpenCode Go provider by default', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'free-model', providerID: 'opencode', name: 'Free Model' },
+                { id: 'go-model', providerID: 'opencode-go', name: 'Go Model' },
+            ],
+        };
+        const state = await attachWatched(agent, telegram);
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card);
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        const labels = markup.inline_keyboard.flat().map((button) => button.text);
+        assert.ok(labels.some((text) => text.includes('Go Model')));
+        assert.ok(!labels.some((text) => text.includes('Free Model')));
+    });
+
+    test('the model card filters by access category and shows counts', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'go-paid', providerID: 'opencode-go', name: 'Go Paid', cost: [{ input: 1, output: 2 }] },
+                { id: 'go-free', providerID: 'opencode-go', name: 'Go Free', cost: [{ input: 0, output: 0 }] },
+                { id: 'free-model', providerID: 'opencode', name: 'Free Model', cost: [{ input: 0, output: 0 }] },
+                { id: 'personal-paid', providerID: 'opencode', name: 'Personal Paid', cost: [{ input: 2, output: 3 }] },
+                { id: 'community-free', providerID: 'community', name: 'Community Free', cost: [{ input: 0, output: 0 }] },
+            ],
+        };
+        const state = await attachWatched(agent, telegram);
+        state.modelProviderFilter = 'free';
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card);
+        const text = String((card.params as Record<string, unknown>).text);
+        assert.match(text, /Access: <b>OpenCode Free<\/b> · 3 models/);
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        assert.deepEqual(
+            markup.inline_keyboard[0].map((button) => button.text),
+            ['Go (1)', '✅ Free (3)', 'API (3)'],
+        );
+        const labels = markup.inline_keyboard.flat().map((button) => button.text);
+        assert.ok(labels.some((label) => label.includes('Community Free')));
+        assert.ok(labels.some((label) => label.includes('Go Free')));
+        assert.ok(labels.some((label) => label.includes('Free Model')));
+        assert.ok(!labels.some((label) => label.includes('Go Paid')));
+        assert.ok(!labels.some((label) => label.includes('Personal Paid')));
+    });
+
+    test('the engine card offers OpenCode access categories', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            activeEngine: string;
+            engineCardText: (pack: unknown, state?: unknown) => string;
+            engineMarkup: (pack: unknown, state?: unknown) => { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+        };
+        internals.activeEngine = 'opencode';
+        const state = { modelProviderFilter: 'personal', session: { model: '' } };
+        const card = internals.engineCardText(enPack, state);
+        assert.match(card, /OpenCode \(API\)/);
+        const rows = internals.engineMarkup(enPack, state).inline_keyboard;
+        assert.deepEqual(rows[0][0].callback_data, 'engine:durevengine');
+        assert.deepEqual(rows[1][0].callback_data, 'engine:opencode');
+        assert.deepEqual(rows[2][0].callback_data, 'engine:claudecode');
+        assert.deepEqual(rows[3].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.equal(rows[3][2].text, '✅ API');
+    });
+
+    test('the engine card offers ClaudeCode access categories', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            activeEngine: string;
+            engineCardText: (pack: unknown, state?: unknown) => string;
+            engineMarkup: (pack: unknown, state?: unknown) => { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+        };
+        internals.activeEngine = 'claudecode';
+        const state = {
+            modelProviderFilter: 'personal',
+            session: { model: JSON.stringify({ id: 'claude-sonnet-5-5', providerID: 'opencode' }) },
+        };
+        const card = internals.engineCardText(enPack, state);
+        assert.match(card, /ClaudeCode \(API\)/);
+        assert.match(card, /claude-sonnet-5-5/);
+        const rows = internals.engineMarkup(enPack, state).inline_keyboard;
+        assert.deepEqual(rows[2][0].callback_data, 'engine:claudecode');
+        assert.deepEqual(rows[3].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
+        assert.equal(rows[3][1].text, '✅ API');
+    });
+
+    test('DurevEngine model card selects the first model when the inherited model is unavailable', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        (agent as unknown as { activeEngine: string }).activeEngine = 'durevengine';
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'openai/gpt-5-chat', providerID: 'cloudru', name: 'GPT-5 chat' },
+                { id: 'GigaChat/GigaChat-4-708B-A41', providerID: 'cloudru', name: 'GigaChat 4' },
+            ],
+        };
+        const state = await attachWatched(agent, telegram, {
+            ...SESSION,
+            model: JSON.stringify({ id: 'big-pickle', providerID: 'opencode', variant: 'default' }),
+        });
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card, 'model card was posted');
+        const text = String((card.params as Record<string, unknown>).text);
+        assert.ok(text.includes('openai/gpt-5-chat'), 'the first available model is shown as current');
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        const modelButtons = markup.inline_keyboard.flat().filter((button) => button.callback_data.startsWith('modelp:'));
+        assert.deepEqual(
+            modelButtons.map((button) => button.callback_data),
+            [`modelp:${modelCallbackKey('cloudru', 'openai/gpt-5-chat')}`, `modelp:${modelCallbackKey('cloudru', 'GigaChat/GigaChat-4-708B-A41')}`],
+        );
+        assert.ok(modelButtons[0].text.startsWith(EMOJI.check), 'the first model is checked');
+        assert.ok(!modelButtons[1].text.startsWith(EMOJI.check), 'only one model is checked');
+    });
+
+    test('DurevEngine model card selects the first model when no model is stored', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        (agent as unknown as { activeEngine: string }).activeEngine = 'durevengine';
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'openai/gpt-5-chat', providerID: 'cloudru', name: 'GPT-5 chat' },
+                { id: 'big-pickle', providerID: 'opencode', name: 'Big Pickle' },
+            ],
+        };
+        const state = await attachWatched(agent, telegram, { ...SESSION, model: '' });
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card, 'model card was posted');
+        const text = String((card.params as Record<string, unknown>).text);
+        assert.ok(text.includes('openai/gpt-5-chat'), 'the first available model is shown as current');
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        const modelButtons = markup.inline_keyboard.flat().filter((button) => button.callback_data.startsWith('modelp:'));
+        assert.ok(modelButtons[0].text.startsWith(EMOJI.check), 'the first model is checked');
+        assert.ok(!modelButtons[1].text.startsWith(EMOJI.check), 'only one model is checked');
+    });
+
+    test('OpenCode model card leaves the selection unchanged when the stored model is unavailable', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'm-a', providerID: 'p', name: 'Model A' },
+                { id: 'm-b', providerID: 'p', name: 'Model B' },
+            ],
+        };
+        const state = await attachWatched(agent, telegram, {
+            ...SESSION,
+            model: JSON.stringify({ id: 'gone-model', providerID: 'p' }),
+        });
+        await agent.sendModelCard(telegram, fake, state);
+        const card = calls.find((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.ok(card, 'model card was posted');
+        const markup = (card.params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        assert.ok(markup.inline_keyboard.every((row) => !row[0].text.startsWith(EMOJI.check)), 'OpenCode behavior is unchanged');
     });
 
     test('model card offers only the variants the model itself returns', async () => {
@@ -8921,8 +9839,9 @@ const MODE_AGENTS = [
         assert.deepEqual(
             markup.inline_keyboard.map((row) => row.map((cell) => cell.callback_data)),
             [
-                ['model:m-var'],
-                ['model:m-plain'],
+                ['ocp:go', 'ocp:free', 'ocp:personal'],
+                [`modelp:${modelCallbackKey('p', 'm-var')}`],
+                [`modelp:${modelCallbackKey('p', 'm-plain')}`],
                 ['modelvariant:low', 'modelvariant:max'],
             ],
             'only the variants returned by the model appear, deduplicated',
@@ -8967,10 +9886,63 @@ const MODE_AGENTS = [
         const cardMarkup = (card.params as Record<string, unknown>).reply_markup as {
             inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
         };
-        assert.ok(cardMarkup.inline_keyboard[0][0].text.startsWith(EMOJI.check));
-        assert.ok(cardMarkup.inline_keyboard[1][0].text.startsWith(EMOJI.check) === false);
+        assert.ok(cardMarkup.inline_keyboard[1][0].text.startsWith(EMOJI.check));
+        assert.ok(cardMarkup.inline_keyboard[2][0].text.startsWith(EMOJI.check) === false);
         assert.ok(String((card.params as Record<string, unknown>).text).includes('m-a'));
         assert.equal(calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).startsWith('Model:')).length, 0);
+    });
+
+    test('provider-prefixed model ids survive the model callback', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const switched: Array<{ sessionId: string; model: { id: string; providerID: string } }> = [];
+        const fake = {
+            listModels: async () => [
+                { id: 'openai/gpt-5-chat', providerID: 'cloudru', name: 'GPT-5 chat' },
+            ],
+            setModel: async (sessionId: string, model: { id: string; providerID: string }) => {
+                switched.push({ sessionId, model });
+                return true;
+            },
+        };
+        const state = (await attachWatched(agent, telegram)) as unknown as StopState & { threadId: number | null };
+        await agent.handleCallback(telegram, fake, {
+            id: 'cb_mod_slash',
+            from: { id: 42, is_bot: false, first_name: 'Owner' },
+            message: { message_id: 210, chat: { id: 1, type: 'supergroup' }, message_thread_id: state.threadId },
+            data: 'model:openai/gpt-5-chat',
+        });
+        assert.deepEqual(switched, [{
+            sessionId: 'ses_test01',
+            model: { id: 'openai/gpt-5-chat', providerID: 'cloudru' },
+        }]);
+    });
+
+    test('model callback keeps the provider when model ids collide', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const switched: Array<{ sessionId: string; model: { id: string; providerID: string } }> = [];
+        const fake = {
+            listModels: async () => [
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode', name: 'DeepSeek Free Path' },
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek Go Plus' },
+            ],
+            setModel: async (sessionId: string, model: { id: string; providerID: string }) => {
+                switched.push({ sessionId, model });
+                return true;
+            },
+        };
+        const state = (await attachWatched(agent, telegram)) as unknown as StopState & { threadId: number | null };
+        await agent.handleCallback(telegram, fake, {
+            id: 'cb_mod_collision',
+            from: { id: 42, is_bot: false, first_name: 'Owner' },
+            message: { message_id: 211, chat: { id: 1, type: 'supergroup' }, message_thread_id: state.threadId },
+            data: `modelp:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`,
+        });
+        assert.deepEqual(switched, [{
+            sessionId: 'ses_test01',
+            model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' },
+        }]);
     });
 
     test('variant tap sends the variant and refuses one the model does not offer', async () => {
@@ -9597,8 +10569,9 @@ describe('durevcode rate governor feed', () => {
         (state as unknown as { appliedTopicName: string | null }).appliedTopicName = null;
         setTopicNameImpl(async () => { throw rateError(7); });
         await (agent as unknown as { syncTopicName: (t: unknown, s: unknown) => Promise<void> }).syncTopicName(telegram, state);
-        const gov = agent as unknown as { governor: TelegramRateGovernor; rateLimitedUntil: number };
-        assert.ok(gov.rateLimitedUntil > Date.now() + 7000, 'the shared backoff window was applied');
+        const gov = agent as unknown as { governor: TelegramRateGovernor; chatPacer: TelegramChatPacer; rateLimitedUntil: number };
+        assert.equal(gov.rateLimitedUntil, 0, 'a chat 429 no longer parks every chat');
+        assert.ok(gov.chatPacer.penaltyMsLeft(1) > 7000, 'the flooded chat waits out retry_after');
         assert.ok(gov.governor.penaltyMsLeft('topic-rename') > 6000, 'the governor sees the topic-rename pressure');
         assert.equal(calls.filter((c) => c.op === 'topicname').length, 1);
     });
@@ -9610,9 +10583,10 @@ describe('durevcode rate governor feed', () => {
         (state as unknown as { lastEventAt: number }).lastEventAt = Date.now();
         setTypingImpl(async () => { throw rateError(5); });
         await (agent as unknown as { sendProgressTyping: (t: unknown, s: unknown) => Promise<void> }).sendProgressTyping(telegram, state);
-        const gov = agent as unknown as { governor: TelegramRateGovernor; rateLimitedUntil: number };
+        const gov = agent as unknown as { governor: TelegramRateGovernor; chatPacer: TelegramChatPacer; rateLimitedUntil: number };
         assert.ok(gov.governor.penaltyMsLeft('typing') > 4000, 'the governor sees the typing pressure');
-        assert.ok(gov.rateLimitedUntil > Date.now());
+        assert.equal(gov.rateLimitedUntil, 0, 'typing 429 stays inside its chat');
+        assert.ok(gov.chatPacer.penaltyMsLeft(1) > 4000, 'the flooded chat waits out retry_after');
         assert.equal((state as unknown as { lastTypingAt: number }).lastTypingAt, 0, 'typing progress is not stamped on a 429');
         assert.equal(calls.filter((c) => c.op === 'typing').length, 1);
     });
@@ -9704,7 +10678,7 @@ describe('durevcode model error wording', () => {
     test('the free tier refusal is explained in plain words and keeps the raw text', () => {
         const notice = modelErrorNotice(freeTier);
         assert.ok(notice.includes('free-tier'), notice);
-        assert.ok(notice.includes('opencode said:'), 'the provider message must stay visible');
+        assert.ok(notice.includes('OpenCode said:'), 'the provider message must stay visible');
         assert.ok(notice.includes('OpenCode\'s free tier can only be used from within OpenCode.'), notice);
     });
 
@@ -9719,6 +10693,55 @@ describe('durevcode model error wording', () => {
         assert.ok(explainModelError('ECONNREFUSED 127.0.0.1:4096').includes('could not be reached'));
         assert.ok(explainModelError('').includes('did not report'));
         assert.ok(explainModelError('something odd happened').includes('unclear'));
+    });
+
+    test('plain fetch failures are classified as network errors, not an unclear reason', () => {
+        try {
+            assert.ok(explainModelError('fetch failed').includes('could not be reached'));
+            assert.ok(explainModelError('TypeError: fetch failed').includes('could not be reached'));
+            assert.ok(modelErrorNotice('fetch failed').includes('OpenCode said: fetch failed'));
+            assert.equal(setBotLang('ru'), true);
+            assert.ok(explainModelError('fetch failed').includes('не удалось связаться'));
+            assert.equal(setBotLang('zh'), true);
+            assert.ok(explainModelError('fetch failed').includes('无法连接'));
+            assert.equal(setBotLang('hi'), true);
+            assert.ok(explainModelError('fetch failed').includes('पहुँच नहीं'));
+        } finally {
+            setBotLang('en');
+        }
+    });
+
+    test('an empty provider response is explained instead of being an unclear failure', () => {
+        try {
+            assert.ok(explainModelError('empty provider response').includes('empty response'));
+            assert.equal(setBotLang('ru'), true);
+            assert.ok(explainModelError('empty provider response').includes('пустой ответ'));
+            assert.equal(setBotLang('zh'), true);
+            assert.ok(explainModelError('empty provider response').includes('空响应'));
+            assert.equal(setBotLang('hi'), true);
+            assert.ok(explainModelError('empty provider response').includes('खाली प्रतिक्रिया'));
+        } finally {
+            setBotLang('en');
+        }
+    });
+
+    test('DurevEngine errors name DurevEngine instead of opencode', () => {
+        try {
+            const notice = modelErrorNotice('fetch failed', 'durevengine');
+            assert.ok(notice.includes('DurevEngine'), notice);
+            assert.ok(!notice.toLowerCase().includes('opencode'), notice);
+            assert.ok(notice.includes('fetch failed'), 'the raw provider error must stay visible');
+            assert.equal(setBotLang('ru'), true);
+            const ruNotice = modelErrorNotice('fetch failed', 'durevengine');
+            assert.ok(ruNotice.includes('DurevEngine'), ruNotice);
+            assert.ok(!ruNotice.toLowerCase().includes('opencode'), ruNotice);
+            assert.equal(setBotLang('zh'), true);
+            assert.ok(!modelErrorNotice('fetch failed', 'durevengine').toLowerCase().includes('opencode'));
+            assert.equal(setBotLang('hi'), true);
+            assert.ok(!modelErrorNotice('fetch failed', 'durevengine').toLowerCase().includes('opencode'));
+        } finally {
+            setBotLang('en');
+        }
     });
 
     test('the error is read from the shape the server actually sends', () => {
@@ -9767,10 +10790,35 @@ describe('durevcode model error wording', () => {
         const notice = calls
             .filter((c) => c.op === 'send')
             .map((c) => String((c.params as Record<string, unknown>).text))
-            .find((text) => text.includes('opencode error'));
+            .find((text) => text.includes('OpenCode error'));
         assert.ok(notice !== undefined, 'the reason must reach the chat');
         assert.ok(notice!.includes('free-tier'), notice!);
         assert.ok(notice!.includes('OpenCode\'s free tier can only be used from within OpenCode.'), notice!);
+    });
+
+    test('a DurevEngine provider failure is labelled DurevEngine in the chat', async () => {
+        const agent = makeAgent() as unknown as {
+            activeEngine: string;
+            watched: Map<string, unknown>;
+            attachSession: (telegram: unknown, session: unknown) => Promise<unknown>;
+            handleServerEvent: (telegram: unknown, event: unknown) => Promise<void>;
+        };
+        const { telegram, calls } = stubTelegram();
+        const state = (await agent.attachSession(telegram, SESSION)) as { serverErrorText: string | null };
+        agent.activeEngine = 'durevengine';
+        agent.watched.set(SESSION.id, state);
+        await agent.handleServerEvent(telegram, {
+            id: 'evt_durevengine_fetch',
+            type: 'session.error',
+            data: { sessionID: SESSION.id, error: { type: 'unknown', message: 'fetch failed' } },
+        } as unknown as Parameters<typeof serverEventSessionId>[0]);
+        const notice = calls
+            .filter((c) => c.op === 'send')
+            .map((c) => String((c.params as Record<string, unknown>).text))
+            .find((text) => text.includes('DurevEngine'));
+        assert.ok(notice !== undefined, 'the failure reason must reach the chat');
+        assert.ok(!notice!.toLowerCase().includes('opencode'), notice!);
+        assert.ok(notice!.includes('fetch failed'), 'the raw provider error must stay visible');
     });
 
     test('a provider failure arrives as session.execution.failed and reaches the chat', async () => {
@@ -9799,7 +10847,7 @@ describe('durevcode model error wording', () => {
         const notice = calls
             .filter((c) => c.op === 'send')
             .map((c) => String((c.params as Record<string, unknown>).text))
-            .find((text) => text.includes('opencode error'));
+            .find((text) => text.includes('OpenCode error'));
         assert.ok(notice !== undefined, 'the reason must reach the chat');
         assert.ok(notice!.includes('Model unavailable'), notice!);
     });
@@ -9823,7 +10871,7 @@ describe('durevcode model error wording', () => {
         const notice = calls
             .filter((c) => c.op === 'send')
             .map((c) => String((c.params as Record<string, unknown>).text))
-            .find((text) => text.includes('opencode stopped the turn'));
+            .find((text) => text.includes('OpenCode stopped the turn'));
         assert.ok(notice !== undefined, 'the turn failure must be reported');
         assert.ok(notice!.includes('free-tier'), notice);
         assert.ok(notice!.includes('OpenCode\'s free tier can only be used from within OpenCode.'), notice);
@@ -9885,7 +10933,7 @@ describe('durevcode model error wording', () => {
         const notice = calls
             .filter((c) => c.op === 'send')
             .map((c) => String((c.params as Record<string, unknown>).text))
-            .find((text) => text.includes('opencode stopped the turn'));
+            .find((text) => text.includes('OpenCode stopped the turn'));
         assert.ok(notice !== undefined, 'the turn failure must be reported');
         assert.ok(!notice!.includes('free-tier'), notice);
         assert.ok(notice!.includes('did not report'), notice);
@@ -10152,7 +11200,7 @@ describe('durevcode server errors', () => {
             type: 'session.error',
             properties: { sessionID: 'ses_test01', error: {} },
         });
-        const cards = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('opencode error'));
+        const cards = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('OpenCode error'));
         assert.equal(cards.length, 1);
         assert.ok(calls.filter((c) => c.op === 'send').length > sendsBefore);
     });
@@ -10175,6 +11223,105 @@ describe('durevcode poll resilience', () => {
         agent.sessionTicks.delete(state.session.id);
         await agent.pollSession(telegram, {} as never, state);
         assert.equal(entered, 1);
+    });
+
+    test('a stale tick marker is released after the timeout', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            sessionTicks: Set<string>;
+            sessionTickAt: Map<string, number>;
+        };
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as QueueState & { session: { id: string } };
+        agent.sessionTicks = new Set<string>([state.session.id]);
+        agent.sessionTickAt = new Map([[state.session.id, Date.now() - 10 * 60 * 1000]]);
+        let entered = 0;
+        (agent as unknown as { runSessionTick: () => Promise<void> }).runSessionTick = async () => {
+            entered += 1;
+        };
+        await agent.pollSession(telegram, {} as never, state);
+        assert.equal(entered, 1, 'an expired marker must not block the session forever');
+        assert.equal(agent.sessionTicks.has(state.session.id), false, 'the released marker is cleaned up');
+    });
+
+    test('a fresh tick marker keeps the session skipped', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            sessionTicks: Set<string>;
+            sessionTickAt: Map<string, number>;
+            sessionTickLive: Map<string, number>;
+        };
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as QueueState & { session: { id: string } };
+        agent.sessionTicks = new Set<string>([state.session.id]);
+        agent.sessionTickAt = new Map([[state.session.id, Date.now()]]);
+        agent.sessionTickLive = new Map([[state.session.id, 1]]);
+        let entered = 0;
+        (agent as unknown as { runSessionTick: () => Promise<void> }).runSessionTick = async () => {
+            entered += 1;
+        };
+        await agent.pollSession(telegram, {} as never, state);
+        assert.equal(entered, 0);
+    });
+
+    test('a live tick stuck past two timeouts is replaced', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            sessionTicks: Set<string>;
+            sessionTickAt: Map<string, number>;
+            sessionTickLive: Map<string, number>;
+            sessionTickSeq: Map<string, number>;
+        };
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as QueueState & { session: { id: string } };
+        const startedAt = Date.now() - 10 * 60 * 1000;
+        agent.sessionTicks = new Set<string>([state.session.id]);
+        agent.sessionTickAt = new Map([[state.session.id, startedAt]]);
+        agent.sessionTickLive = new Map([[state.session.id, 1]]);
+        agent.sessionTickSeq = new Map([[state.session.id, 1]]);
+        let entered = 0;
+        (agent as unknown as { runSessionTick: () => Promise<void> }).runSessionTick = async () => {
+            entered += 1;
+        };
+        await agent.pollSession(telegram, {} as never, state);
+        assert.equal(entered, 1, 'a hung live tick must not block the session forever');
+        assert.equal(agent.sessionTickSeq.get(state.session.id), 2);
+    });
+
+    test('a cumulative reasoning snapshot is not duplicated by the delta it covers', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            thinkingText: string;
+            lastEventMessageAt: number;
+            reasoningSnapshotSeq: number | null;
+        };
+        state.lastEventMessageAt = Date.now();
+        let events: Array<{ key: string; event: Record<string, unknown> }> = [
+            { key: 'ev_100_7', event: { kind: 'reasoning', text: 'hello', delta: true, time: Date.now() } },
+        ];
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) => name === PLUGIN_NAMES.TELEGRAM ? telegram : ({
+            getSession: async () => SESSION,
+            readEvents: async () => events,
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+        });
+        await (agent as unknown as { handleServerEvent: (t: unknown, e: unknown) => Promise<void> }).handleServerEvent(telegram, {
+            type: 'message.part.updated',
+            properties: { sessionID: SESSION.id, part: { type: 'reasoning', text: 'hello', seq: 'ev_100_7' } },
+        });
+        assert.equal(state.thinkingText, 'hello');
+        await agent.updateSession(telegram, state);
+        assert.equal(state.thinkingText, 'hello', 'the covered delta must not be appended twice');
+        events = [
+            { key: 'ev_100_7', event: { kind: 'reasoning', text: 'hello', delta: true, time: Date.now() } },
+            { key: 'ev_200_8', event: { kind: 'reasoning', text: ' world', delta: true, time: Date.now() } },
+        ];
+        await agent.updateSession(telegram, state);
+        assert.equal(state.thinkingText, 'hello world', 'a newer delta is still appended');
+        await (agent as unknown as { handleServerEvent: (t: unknown, e: unknown) => Promise<void> }).handleServerEvent(telegram, {
+            type: 'message.part.updated',
+            properties: { sessionID: SESSION.id, part: { type: 'reasoning', text: 'hello', seq: 'ev_100_7' } },
+        });
+        assert.equal(state.thinkingText, 'hello world', 'a stale snapshot must not roll the text back');
     });
 
     test('topic not modified is recognised as already in sync', () => {
@@ -11439,7 +12586,7 @@ describe('durevcode question taps', () => {
             throw new Error('Telegram API error: Too Many Requests: retry after 7');
         });
         await agent.handleCallback(stub.telegram, opencode, query({ id: 'cb-tg-tap', data: 'q1:0:1' }));
-        assert.ok((agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil > Date.now(), 'the toggle press absorbed the window');
+        assert.ok((agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.penaltyMsLeft(1) > 6000, 'the toggle press absorbed the window for its chat');
         const picks = (agent as unknown as { questPicks: Map<string, QuestCtx> }).questPicks;
         assert.deepEqual(picks.get('1')?.picks, [['Порт плагина'], []], 'the pick registers before the repaint is attempted');
         const markupAfterFirst = stub.calls.filter((c) => c.op === 'markup').length;
@@ -11472,7 +12619,7 @@ describe('durevcode question taps', () => {
             'resolved text',
         );
         assert.equal(result, false, 'the edit reports failure so the caller keeps the refs');
-        assert.ok((agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil > Date.now(), 'the window was absorbed');
+        assert.ok((agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.penaltyMsLeft(1) > 4000, 'the window was absorbed for its chat');
         assert.equal(stub.calls.filter((c) => c.op === 'edit').length, editsBefore + 1, 'exactly one edit attempt');
         assert.equal(stub.calls.filter((c) => c.op === 'send').length, sendsBefore, 'no fallback message is sent into a live window');
     });
@@ -11488,7 +12635,7 @@ describe('durevcode question taps', () => {
         (agent as unknown as { permReplies: Map<number, unknown> }).permReplies.set(709, { sessionId: 'ses_test01', permId: 'per_1' });
         const markupBefore = calls.filter((c) => c.op === 'markup').length;
         await (agent as unknown as { answerPermission(t: unknown, o: unknown, s: unknown, p: string, r: number, a: boolean): Promise<void> }).answerPermission(telegram, fake, state, 'per_1', 709, true);
-        assert.ok((agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil > Date.now(), 'the cleanup 429 absorbed the window');
+        assert.ok((agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.penaltyMsLeft(1) > 5000, 'the cleanup 429 absorbed the window for its chat');
         assert.equal((agent as unknown as { permReplies: Map<number, unknown> }).permReplies.has(709), false, 'the pending reply ref clears before the cleanup');
         assert.ok(calls.filter((c) => c.op === 'markup').length > markupBefore, 'the cleanup attempt landed');
     });
@@ -11551,7 +12698,7 @@ describe('durevcode priority lane', () => {
         await (agent as unknown as { safePriorityReply: (t: unknown, s: unknown, text: string) => Promise<void> }).safePriorityReply(telegram, state, 'Mode: <b>Plan</b>');
         assert.equal(state.priorityReplies.length, 1, 'the failed reply parks in the queue');
         failing = false;
-        (agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil = 0;
+        (agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.reset();
         await (agent as unknown as { flushPriorityReplies: (t: unknown, s: unknown) => Promise<void> }).flushPriorityReplies(telegram, state);
         assert.equal(state.priorityReplies.length, 0, 'the queued reply flushes after recovery');
         assert.ok(calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Mode: <b>Plan</b>')), 'the parked reply lands');
@@ -11743,7 +12890,7 @@ describe('durevcode priority lane', () => {
             .disarmReplyKeyboards(telegram, [11, 12], 'permission disarm', 'ses_test01');
         assert.equal(stopped, false, 'the sweep stops on the first 429');
         assert.equal(calls.filter((c) => c.op === 'markup').length, 1, 'no further disarm attempt happens');
-        assert.ok((agent as unknown as { rateLimitedUntil: number }).rateLimitedUntil > Date.now(), 'the window parks');
+        assert.ok((agent as unknown as { chatPacer: TelegramChatPacer }).chatPacer.penaltyMsLeft(1) > 3000, 'the window parks for its chat');
         const busy = await (agent as unknown as { disarmReplyKeyboards: (t: unknown, ids: number[], label: string, sid: string) => Promise<boolean> })
             .disarmReplyKeyboards(telegram, [13], 'permission disarm', 'ses_test01');
         assert.equal(busy, false, 'the parked window refuses new sweeps');
@@ -11823,6 +12970,45 @@ describe('durevcode reasoning stream toggle', () => {
             calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('default stream keeps painting')),
             'the reasoning reveal streams into the topic',
         );
+    });
+
+    test('dynamic thinking paints on a new line or a large delta only', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            config: { durevcode: Record<string, unknown> };
+        };
+        agent.config.durevcode.thinkingDeltaChars = 160;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            session: { id: string };
+            thinkingActive: boolean;
+            thinkingText: string;
+            thinkingMessageId: number | null;
+            thinkingAt: number;
+            thinkingPaintChars: number;
+        };
+        state.thinkingActive = true;
+        state.thinkingSince = Date.now() - 2500;
+        state.thinkingText = 'dynamic base';
+        const paint = (agent as unknown as { paintThinkingText: (t: unknown, s: unknown, r: string, f: boolean) => Promise<boolean> }).paintThinkingText.bind(agent);
+        const edits = () => calls.filter((c) => c.op === 'edit' && String((c.params as Record<string, unknown>).text).includes('Thinking'));
+        await paint(telegram, state, state.thinkingText, false);
+        assert.ok(typeof state.thinkingMessageId === 'number', 'the bubble mounts');
+        assert.equal(edits().length, 0);
+
+        state.thinkingAt = 0;
+        state.thinkingText += ' plus';
+        await paint(telegram, state, state.thinkingText, false);
+        assert.equal(edits().length, 0, 'a small delta waits for more text');
+
+        state.thinkingAt = 0;
+        state.thinkingText += '\nnext line';
+        await paint(telegram, state, state.thinkingText, false);
+        assert.equal(edits().length, 1, 'a new line paints at once');
+
+        state.thinkingAt = 0;
+        state.thinkingText += 'x'.repeat(200);
+        await paint(telegram, state, state.thinkingText, false);
+        assert.equal(edits().length, 2, 'a large delta paints');
     });
 
     test('with reasoningRepaint off the bubble mounts once and freezes while streaming', async () => {
@@ -11934,6 +13120,36 @@ describe('durevcode callback ack retry', () => {
     });
 });
 
+describe('durevcode callback toast text', () => {
+    test('the engine switch toast carries no markup', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const ack = (agent as unknown as { ackCallback: (t: unknown, q: unknown, l: string, x?: string) => Promise<void> }).ackCallback.bind(agent);
+        await ack(telegram, { id: 'cb-toast-1' }, 'engine', enPack.engineSwitched('opencode'));
+        const toast = calls.find((c) => c.op === 'ack') as { params: Record<string, unknown> } | undefined;
+        assert.equal(toast?.params.text, '🚀 Engine switched to OpenCode.');
+        assert.ok(!String(toast?.params.text).includes('<'), 'answerCallbackQuery has no parse mode');
+    });
+
+    test('a markup-only toast sends no text at all', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        await (agent as unknown as { ackCallback: (t: unknown, q: unknown, l: string, x?: string) => Promise<void> })
+            .ackCallback(telegram, { id: 'cb-toast-2' }, 'callback', '<b></b>');
+        const toast = calls.find((c) => c.op === 'ack') as { params: Record<string, unknown> } | undefined;
+        assert.equal('text' in (toast?.params ?? {}), false);
+    });
+
+    test('a plain toast text stays byte-identical', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        await (agent as unknown as { ackCallback: (t: unknown, q: unknown, l: string, x?: string) => Promise<void> })
+            .ackCallback(telegram, { id: 'cb-toast-3' }, 'callback', enPack.OUTDATED_ASK_AGAIN);
+        const toast = calls.find((c) => c.op === 'ack') as { params: Record<string, unknown> } | undefined;
+        assert.equal(toast?.params.text, 'Outdated, ask again.');
+    });
+});
+
 describe('durevcode thought finalize retry', () => {
     test('a thought fold survives a network blip on its own', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
@@ -11989,6 +13205,31 @@ describe('durevcode thought finalize retry', () => {
     }, 20000);
 });
 
+describe('durevcode reasoning archive without a live bubble', () => {
+    test('reasoning is posted when the turn ends before the first paint timer fires', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            thinkingActive: boolean;
+            thinkingMessageId: number | null;
+            thinkingSince: number | null;
+            thinkingText: string;
+        };
+        state.thinkingActive = true;
+        state.thinkingSince = Date.now() - 1500;
+        state.thinkingText = 'durevengine internal deliberation';
+        state.thinkingMessageId = null;
+        await (agent as unknown as { clearThinkingMessage: (t: unknown, s: unknown) => Promise<void> }).clearThinkingMessage(
+            telegram,
+            state,
+        );
+        assert.ok(
+            calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('durevengine internal deliberation')),
+            'the thought archive is posted even though no live bubble was ever painted',
+        );
+    });
+});
+
 describe('durevcode stop control pacing', () => {
     let now = 12000000;
 
@@ -12042,5 +13283,1935 @@ describe('durevcode stop control pacing', () => {
         await Promise.all([ensure.call(agent, telegram, state), ensure.call(agent, telegram, state)]);
         assert.equal(sends, 1, 'the racing syncs share one card');
         assert.equal(state.stopMessageId, 779);
+    });
+});
+
+describe('durevcode engine selection', () => {
+    test('defaults to OpenCode and routes an explicit DurevEngine callback', async () => {
+        const agent = makeAgent();
+        const opencode = { kind: 'opencode' };
+        const durevengine = { kind: 'durevengine' };
+        const claudecode = { kind: 'claudecode' };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engine: () => unknown;
+            activeEngine: string;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            switchEngine: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE
+                ? opencode
+                : name === PLUGIN_NAMES.DUREVENGINE
+                    ? durevengine
+                    : name === PLUGIN_NAMES.CLAUDECODE
+                        ? claudecode
+                        : null;
+
+        assert.equal(internals.activeEngine, 'opencode', 'no DUREVCODE_ENGINE means OpenCode');
+        assert.equal(internals.engine(), opencode, 'the default prompt target is the OpenCode plugin');
+
+        const switched: string[] = [];
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.switchEngine = async (_telegram, _query, target) => {
+            switched.push(String(target));
+        };
+        await internals.handleCallback(
+            {},
+            {},
+            { id: 'cb-engine-port-1', from: { id: 1 }, chat_instance: 'test', data: 'engine:durevengine' },
+        );
+        assert.deepEqual(switched, ['durevengine'], 'the engine callback selects DurevEngine explicitly');
+
+        await internals.handleCallback(
+            {},
+            {},
+            { id: 'cb-engine-port-2', from: { id: 1 }, chat_instance: 'test', data: 'engine:claudecode' },
+        );
+        assert.deepEqual(switched, ['durevengine', 'claudecode'], 'the engine callback selects ClaudeCode explicitly');
+
+        const explicit = new DurevcodeAgent({ ...agent.config, engine: 'durevengine' });
+        const explicitInternals = explicit as unknown as {
+            getPlugin: (name: string) => unknown;
+            engine: () => unknown;
+        };
+        explicitInternals.getPlugin = internals.getPlugin;
+        assert.equal(explicitInternals.engine(), durevengine, 'an explicit engine selection routes prompts to DurevEngine');
+
+        const claudeAgent = new DurevcodeAgent({ ...agent.config, engine: 'claudecode' });
+        const claudeInternals = claudeAgent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engine: () => unknown;
+        };
+        claudeInternals.getPlugin = internals.getPlugin;
+        assert.equal(claudeInternals.engine(), claudecode, 'an explicit ClaudeCode engine routes prompts to the ClaudeCode plugin');
+    });
+
+    test('an engine card switches back after the first switch clears watched sessions', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            activeEngine: string;
+            watched: Map<string, unknown>;
+            providerPluginReady: (...args: unknown[]) => boolean;
+            switchEngine: (telegram: unknown, query: Record<string, unknown>, target: string) => Promise<void>;
+            activateEngine: (...args: unknown[]) => Promise<void>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            editEngineTextCard: (...args: unknown[]) => Promise<void>;
+            savePersisted: () => void;
+        };
+        internals.watched.set(SESSION.id, { session: SESSION, threadId: 42, laneChatId: 1 });
+        internals.providerPluginReady = () => true;
+        internals.ackCallback = async () => {};
+        const edits: Array<{ chatId: unknown; messageId: unknown }> = [];
+        internals.editEngineTextCard = async (_telegram, chatId, messageId) => {
+            edits.push({ chatId, messageId });
+        };
+        internals.savePersisted = () => {};
+        internals.activateEngine = async (target) => {
+            internals.activeEngine = String(target);
+            internals.watched.clear();
+        };
+        const query = (id: string) => ({
+            id,
+            from: { id: 1 },
+            chat_instance: 'test',
+            message: { message_id: 77, chat: { id: 1 }, message_thread_id: 42 },
+        });
+
+        await internals.switchEngine({}, query('cb-engine-card-1'), 'durevengine');
+        assert.equal(internals.activeEngine, 'durevengine');
+        await internals.switchEngine({}, query('cb-engine-card-2'), 'opencode');
+        assert.equal(internals.activeEngine, 'opencode', 'the same card must switch back without a watched session');
+        assert.deepEqual(edits, [
+            { chatId: 1, messageId: 77 },
+            { chatId: 1, messageId: 77 },
+        ], 'both switches edit the card in the callback chat');
+    });
+
+    test('the engine card footer follows the switched engine and model', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const internals = agent as unknown as {
+            decorateTelegram: (telegram: unknown) => void;
+            editEngineTextCard: (
+                telegram: unknown,
+                chatId: number,
+                messageId: number,
+                text: string,
+                markup: unknown,
+                state: unknown,
+            ) => Promise<void>;
+        };
+        internals.decorateTelegram(telegram);
+        const state = {
+            session: {
+                ...SESSION,
+                model: JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go' }),
+            },
+            engine: 'claudecode',
+            engineProvider: 'modelsdev',
+            laneChatId: 1,
+            threadId: 7,
+        };
+        await internals.editEngineTextCard(telegram, 1, 501, '<b>Agent engine</b>', undefined, state);
+        const edit = calls.find((call) => call.op === 'edit');
+        const text = String((edit?.params as Record<string, unknown> | undefined)?.text ?? '');
+        assert.match(text, /ClaudeCode/);
+        assert.match(text, /OpenCode Go/);
+        assert.match(text, /claude-haiku-5-5/);
+        assert.doesNotMatch(text, /DurevEngine|Models Dev|deepseek/);
+    });
+
+    test('the DurevEngine footer names the Models Dev backend', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const internals = agent as unknown as {
+            decorateTelegram: (telegram: unknown) => void;
+            editEngineTextCard: (
+                telegram: unknown,
+                chatId: number,
+                messageId: number,
+                text: string,
+                markup: unknown,
+                state: unknown,
+            ) => Promise<void>;
+        };
+        internals.decorateTelegram(telegram);
+        const state = {
+            session: {
+                ...SESSION,
+                model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' }),
+            },
+            engine: 'durevengine',
+            engineProvider: 'modelsdev',
+            laneChatId: 1,
+            threadId: 7,
+        };
+        await internals.editEngineTextCard(telegram, 1, 501, '<b>Agent engine</b>', undefined, state);
+        const edit = calls.find((call) => call.op === 'edit');
+        const text = String((edit?.params as Record<string, unknown> | undefined)?.text ?? '');
+        assert.match(text, /DurevEngine, Models Dev, deepseek-v4\.1-flash/);
+        assert.doesNotMatch(text, /opencode-go/);
+    });
+
+    test('the engine card shows engine, provider and model', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            activeEngine: string;
+            activeProvider: string;
+            lastStampProvider: string;
+            lastStampModel: string;
+            stampModelByEngine: Map<string, string>;
+            engineCardText: (pack: unknown) => string;
+        };
+        internals.activeEngine = 'opencode';
+        internals.lastStampProvider = 'opencode';
+        internals.stampModelByEngine.set('opencode', 'deepseek-v4.1-flash');
+        const opencodeCard = internals.engineCardText(enPack);
+        assert.match(opencodeCard, /OpenCode/);
+        assert.match(opencodeCard, /\(Go\)/);
+        assert.match(opencodeCard, /deepseek-v4\.1-flash/);
+
+        internals.activeEngine = 'durevengine';
+        internals.activeProvider = 'cloudru';
+        internals.lastStampModel = 'GigaChat/GigaChat-4-708B-A41';
+        const durevCard = internals.engineCardText(enPack);
+        assert.match(durevCard, /DurevEngine/);
+        assert.match(durevCard, /Cloud\.ru/);
+        assert.match(durevCard, /GigaChat\/GigaChat-4-708B-A41/);
+    });
+
+    test('/engine and /providers open their cards', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            sendEngineCard: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        const opened: string[] = [];
+        internals.sendEngineCard = async () => { opened.push('engine'); };
+        internals.sendProviderCard = async () => { opened.push('providers'); };
+        assert.equal(await internals.dispatchInboxCommand({}, {}, {}, '/engine', undefined), true);
+        assert.equal(await internals.dispatchInboxCommand({}, {}, {}, '/providers', undefined), true);
+        assert.equal(await internals.dispatchInboxCommand({}, {}, {}, '/provider', undefined), true);
+        assert.deepEqual(opened, ['engine', 'providers', 'providers']);
+    });
+
+    test('/limits renders the active Go allowance meters', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        const replies: string[] = [];
+        internals.safePriorityReply = async (_telegram, _state, text) => {
+            replies.push(String(text));
+        };
+        const opencode = {
+            getUsageLimits: async () => ({
+                workspace: { id: 'org_test', name: 'Personal' },
+                go: {
+                    rolling: { percent: 1, limited: false, resetsAt: 1_800_000_000_000 },
+                    weekly: { percent: 21, limited: false, resetsAt: 1_800_500_000_000 },
+                    monthly: { percent: 10, limited: false, resetsAt: 1_802_000_000_000 },
+                },
+                budgets: [],
+            }),
+        };
+        assert.equal(await internals.dispatchInboxCommand({}, opencode, {}, '/limits', undefined), true);
+        assert.equal(replies.length, 1);
+        assert.match(replies[0], /Personal/);
+        assert.match(replies[0], /5h <b>1%<\/b>/);
+        assert.match(replies[0], /weekly <b>21%<\/b>/);
+        assert.match(replies[0], /monthly <b>10%<\/b>/);
+    });
+
+    test('/limits uses a rich markdown table when the Bot API supports it', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        const calls: Array<{ rich_message?: { markdown?: string } }> = [];
+        const telegram = {
+            sendRichMessage: async (params: { rich_message?: { markdown?: string } }) => {
+                calls.push(params);
+                return { message_id: 1 };
+            },
+        };
+        const opencode = {
+            getUsageLimits: async () => ({
+                workspace: { id: 'org_test', name: 'Personal' },
+                go: {
+                    rolling: { percent: 1, limited: false, resetsAt: 1_800_000_000_000 },
+                    weekly: { percent: 21, limited: false, resetsAt: 1_800_500_000_000 },
+                    monthly: { percent: 10, limited: false, resetsAt: 1_802_000_000_000 },
+                },
+                budgets: [],
+            }),
+        };
+        assert.equal(await internals.dispatchInboxCommand(telegram, opencode, {}, '/limits', undefined), true);
+        assert.equal(calls.length, 1);
+        const markdown = calls[0].rich_message?.markdown || '';
+        assert.match(markdown, /^\| Window \| Usage \| Resets \|$/m);
+        assert.match(markdown, /\| ⏳ 5h \| `░░░░░░░░░░` \*\*1%\*\* \|/);
+        assert.match(markdown, /\| 📅 Weekly \| `██░░░░░░░░` \*\*21%\*\* \|/);
+        assert.match(markdown, /\| 🗓 Monthly \| `█░░░░░░░░░` \*\*10%\*\* \|/);
+        assert.match(markdown, /\*\*Personal\*\*/);
+        assert.doesNotMatch(markdown, /deepseek-v4\.1-flash/);
+    });
+
+    test('/skills lists the skills exposed by .opencode', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        const replies: string[] = [];
+        internals.safePriorityReply = async (_telegram, _state, text) => {
+            replies.push(String(text));
+        };
+        const opencode = {
+            listSkills: async () => ([
+                { id: 'expert-engineer', name: 'Expert Engineer', description: 'Deep code analysis' },
+                { id: 'tgs', name: 'TGS', description: 'Lottie rendering' },
+            ]),
+        };
+        assert.equal(await internals.dispatchInboxCommand({}, opencode, {}, '/skills', undefined), true);
+        assert.equal(replies.length, 1);
+        assert.match(replies[0], /OpenCode skills/);
+        assert.match(replies[0], /Expert Engineer/);
+        assert.match(replies[0], /TGS/);
+    });
+
+    test('/reset creates and attaches a fresh session in the same topic', async () => {
+        const agent = makeAgent();
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        state.session = { ...SESSION, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        const fresh = { ...SESSION, id: 'ses_fresh01', title: 'Fresh' };
+        const replies: string[] = [];
+        const setModel = jest.fn(async () => true);
+        const opencode = {
+            createSession: jest.fn(async () => fresh),
+            renameSession: jest.fn(async () => true),
+            interruptSession: jest.fn(async () => true),
+            deleteSession: jest.fn(async () => true),
+            setModel,
+            setAgent: jest.fn(async () => true),
+        };
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            attachSession: (...args: unknown[]) => Promise<Record<string, unknown>>;
+            watched: Map<string, unknown>;
+            tombstonedSessions: Map<string, number>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        internals.safePriorityReply = async (_telegram, _state, text) => { replies.push(String(text)); };
+        internals.attachSession = async (_telegram, _session, threadId) => ({
+            ...state,
+            session: fresh,
+            threadId: threadId as number,
+            contextMessageId: null,
+            contextLimit: null,
+            sessionAgent: '',
+            buildMode: false,
+            promptQueue: [],
+            pending: [],
+            pendingKeys: new Map(),
+            finalized: false,
+        });
+
+        assert.equal(await internals.dispatchInboxCommand(telegram, opencode, state, '/reset', undefined), true);
+        assert.equal(opencode.createSession.mock.calls.length, 1);
+        assert.ok(internals.watched.has('ses_fresh01'));
+        assert.equal(internals.watched.has(SESSION.id), false);
+        assert.equal(internals.tombstonedSessions.has(SESSION.id), true);
+        assert.equal(setModel.mock.calls[0][0], 'ses_fresh01');
+        assert.deepEqual(setModel.mock.calls[0][1], { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' });
+        assert.ok(replies.some((text) => text.includes('Session reset')));
+    });
+
+    test('/engine accepts explicit text targets in addition to the card', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            sendEngineCard: (...args: unknown[]) => Promise<void>;
+            switchEngineByCommand: (...args: unknown[]) => Promise<void>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        internals.sendEngineCard = async () => {};
+        const targets: string[] = [];
+        internals.switchEngineByCommand = async (_telegram, _state, target) => {
+            targets.push(String(target));
+        };
+        assert.equal(await internals.dispatchInboxCommand({}, {}, {}, '/engine durevengine', undefined), true);
+        assert.equal(await internals.dispatchInboxCommand({}, {}, {}, '/engine opencode', undefined), true);
+        assert.equal(await internals.dispatchInboxCommand({}, {}, {}, '/engine', undefined), true);
+        assert.deepEqual(targets, ['durevengine', 'opencode'], 'text targets switch directly; bare /engine still opens the card');
+    });
+
+    test('provider callbacks route all four DurevEngine providers', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            switchProvider: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        const switched: string[] = [];
+        internals.switchProvider = async (_telegram, _query, provider) => {
+            switched.push(String(provider));
+        };
+        for (const [index, provider] of ['cloudru', 'gigachat', 'huggingface', 'modelsdev'].entries()) {
+            await internals.handleCallback(
+                {},
+                {},
+                { id: `cb-provider-port-${index}`, from: { id: 1 }, chat_instance: 'test', data: `provider:${provider}` },
+            );
+        }
+        assert.deepEqual(switched, ['cloudru', 'gigachat', 'huggingface', 'modelsdev']);
+    });
+
+    test('OpenCode provider card lists Go, Free and API access categories', async () => {
+        const agent = makeAgent();
+        const replies: Array<{ text: string; markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined }> = [];
+        const internals = agent as unknown as {
+            engineOrNull: () => unknown;
+            lp: (scope: string) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+        };
+        let providerCalls = 0;
+        internals.engineOrNull = () => ({
+            listProviders: async () => {
+                providerCalls += 1;
+                return [{ id: 'anthropic', name: 'Anthropic', activation: 'configured' }];
+            },
+            listModels: async () => [
+                { id: 'go-paid', providerID: 'opencode-go', name: 'Go Paid', cost: [{ input: 1, output: 2 }] },
+                { id: 'go-free', providerID: 'opencode-go', name: 'Go Free', cost: [{ input: 0, output: 0 }] },
+                { id: 'free-model', providerID: 'opencode', name: 'Free Model', cost: [{ input: 0, output: 0 }] },
+                { id: 'personal-paid', providerID: 'opencode', name: 'Personal Paid', cost: [{ input: 3, output: 4 }] },
+                { id: 'anthropic-paid', providerID: 'anthropic', name: 'Claude Paid', cost: [{ input: 5, output: 6 }] },
+                { id: 'community-free', providerID: 'community', name: 'Community Free', cost: [{ input: 0, output: 0 }] },
+            ],
+        });
+        internals.lp = () => enPack;
+        internals.safePriorityReply = async (_telegram, _state, text, markup) => {
+            replies.push({ text: String(text), markup: markup as typeof replies[number]['markup'] });
+        };
+        await internals.sendProviderCard({}, {});
+
+        assert.equal(providerCalls, 0, 'raw integrations are not used for the OpenCode access card');
+        assert.equal(replies.length, 1);
+        assert.match(replies[0].text, /OpenCode access/);
+        assert.match(replies[0].text, /✅ OpenCode Go · 1/);
+        assert.doesNotMatch(replies[0].text, /Anthropic/);
+        const rows = replies[0].markup?.inline_keyboard ?? [];
+        assert.equal(rows.length, 1, 'the card is a single category row');
+        assert.deepEqual(rows[0].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.deepEqual(rows[0].map((button) => button.text), ['✅ Go (1)', 'Free (3)', 'API (4)']);
+    });
+
+    test('ClaudeCode provider card lists Go and API Claude categories', async () => {
+        const agent = makeAgent();
+        const replies: Array<{ text: string; markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined }> = [];
+        const internals = agent as unknown as {
+            activeEngine: string;
+            engineOrNull: () => unknown;
+            lp: (scope: string) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+        };
+        internals.activeEngine = 'claudecode';
+        internals.engineOrNull = () => ({
+            listModels: async () => [
+                { id: 'claude-go', providerID: 'opencode-go', name: 'Claude Go', cost: [{ input: 1, output: 2 }] },
+                { id: 'claude-free', providerID: 'opencode', name: 'Claude Free', cost: [{ input: 0, output: 0 }] },
+                { id: 'claude-api', providerID: 'opencode', name: 'Claude API', cost: [{ input: 3, output: 4 }] },
+            ],
+        });
+        internals.lp = () => enPack;
+        internals.safePriorityReply = async (_telegram, _state, text, markup) => {
+            replies.push({ text: String(text), markup: markup as typeof replies[number]['markup'] });
+        };
+        await internals.sendProviderCard({}, {});
+
+        assert.equal(replies.length, 1);
+        assert.match(replies[0].text, /ClaudeCode access/);
+        assert.match(replies[0].text, /✅ ClaudeCode Go · 1/);
+        const rows = replies[0].markup?.inline_keyboard ?? [];
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rows[0].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
+        assert.deepEqual(rows[0].map((button) => button.text), ['✅ Go (1)', 'API (2)']);
+    });
+
+    test('OpenCode provider card still renders access categories when the catalog fails', async () => {
+        const agent = makeAgent();
+        const replies: Array<{ text: string; markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined }> = [];
+        const internals = agent as unknown as {
+            engineOrNull: () => unknown;
+            lp: (scope: string) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+        };
+        internals.engineOrNull = () => ({
+            listProviders: async () => { throw new Error('provider api down'); },
+            listModels: async () => { throw new Error('model api down'); },
+        });
+        internals.lp = () => enPack;
+        internals.safePriorityReply = async (_telegram, _state, text, markup) => {
+            replies.push({ text: String(text), markup: markup as typeof replies[number]['markup'] });
+        };
+        await internals.sendProviderCard({}, {});
+
+        assert.equal(replies.length, 1);
+        assert.match(replies[0].text, /OpenCode access/);
+        assert.match(replies[0].text, /Could not load models/);
+        assert.deepEqual(
+            replies[0].markup?.inline_keyboard[0].map((button) => button.callback_data),
+            ['ocp:go', 'ocp:free', 'ocp:personal'],
+        );
+    });
+
+    test('Models Dev provider card paginates long model provider lists', async () => {
+        const agent = makeAgent();
+        const replies: Array<{ text: string; markup: { inline_keyboard: Array<Array<{ callback_data: string }>> } | undefined }> = [];
+        const internals = agent as unknown as {
+            activeEngine: string;
+            activeProvider: string;
+            engineOrNull: () => unknown;
+            lp: (scope: string) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+        };
+        internals.activeEngine = 'durevengine';
+        internals.activeProvider = 'modelsdev';
+        internals.engineOrNull = () => ({
+            listProviders: async () => DUREVENGINE_PROVIDERS.map((provider) => ({ ...provider })),
+            listModels: async () => Array.from({ length: 61 }, (_, index) => ({
+                id: `provider-${index}/model`,
+                providerID: `provider-${index}`,
+                name: `Model ${index}`,
+            })),
+        });
+        internals.lp = () => enPack;
+        internals.safePriorityReply = async (_telegram, _state, text, markup) => {
+            replies.push({ text: String(text), markup: markup as typeof replies[number]['markup'] });
+        };
+        await internals.sendProviderCard({}, {}, 1);
+
+        assert.equal(replies.length, 1);
+        assert.match(replies[0].text, /DurevEngine · Models Dev/);
+        const rows = replies[0].markup?.inline_keyboard ?? [];
+        assert.equal(rows.length, 25, 'twenty providers, one navigation row and four backend switches');
+        assert.deepEqual(rows[20].map((button) => button.callback_data), ['ocpg:0', 'ocpg:1', 'ocpg:2']);
+        assert.equal((rows[20][1] as { text?: string }).text, '2/4');
+    });
+
+    test('Models Dev provider card lists model providers and keeps backend switches', async () => {
+        const agent = makeAgent();
+        const replies: Array<{ text: string; markup: { inline_keyboard: Array<Array<{ callback_data: string }>> } | undefined }> = [];
+        const internals = agent as unknown as {
+            activeEngine: string;
+            activeProvider: string;
+            engineOrNull: () => unknown;
+            lp: (scope: string) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+        };
+        internals.activeEngine = 'durevengine';
+        internals.activeProvider = 'modelsdev';
+        internals.engineOrNull = () => ({
+            listProviders: async () => DUREVENGINE_PROVIDERS.map((provider) => ({ ...provider })),
+            listModels: async () => [
+                { id: 'opencode-go/kimi-k3', providerID: 'opencode-go', name: 'Kimi K3' },
+                { id: 'opencode/big-pickle', providerID: 'opencode', name: 'Big Pickle' },
+                { id: 'openai/gpt-5', providerID: 'openai', name: 'GPT-5' },
+            ],
+        });
+        internals.lp = () => enPack;
+        internals.safePriorityReply = async (_telegram, _state, text, markup) => {
+            replies.push({ text: String(text), markup: markup as typeof replies[number]['markup'] });
+        };
+        await internals.sendProviderCard({}, {});
+
+        assert.equal(replies.length, 1);
+        assert.match(replies[0].text, /DurevEngine · Models Dev/);
+        assert.match(replies[0].text, /✅ OpenCode Go/);
+        assert.match(replies[0].text, /gear buttons switch/);
+        const rows = replies[0].markup?.inline_keyboard ?? [];
+        assert.deepEqual(rows.slice(0, 3).map((row) => row[0].callback_data), [
+            'ocp:b3BlbmNvZGUtZ28',
+            'ocp:b3BlbmNvZGU',
+            'ocp:b3BlbmFp',
+        ]);
+        assert.deepEqual(rows.slice(3).map((row) => row[0].callback_data), [
+            'provider:cloudru',
+            'provider:gigachat',
+            'provider:huggingface',
+            'provider:modelsdev',
+        ]);
+    });
+
+    test('OpenCode access callback filters the model card by billing category', async () => {
+        const agent = makeAgent();
+        const state = { session: { id: 'ses_provider' }, modelProviderFilter: null } as Record<string, unknown>;
+        const shown: Array<{ providerIDs: Array<string | undefined>; messageId: number | null }> = [];
+        const internals = agent as unknown as {
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            callbackTarget: (...args: unknown[]) => unknown;
+            lp: (scope: string) => unknown;
+            listModelsCached: (...args: unknown[]) => Promise<unknown[]>;
+            editModelCard: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => {};
+        internals.callbackTarget = () => state;
+        internals.lp = () => enPack;
+        internals.listModelsCached = async () => ([
+            { id: 'go-paid', providerID: 'opencode-go', name: 'Go Paid', cost: [{ input: 1, output: 2 }] },
+            { id: 'go-free', providerID: 'opencode-go', name: 'Go Free', cost: [{ input: 0, output: 0 }] },
+            { id: 'api-model', providerID: 'opencode', name: 'API Model', cost: [{ input: 0, output: 0 }] },
+            { id: 'community-free', providerID: 'community', name: 'Community Free', cost: [{ input: 0, output: 0 }] },
+        ]);
+        internals.editModelCard = async (_telegram, target, models, messageId) => {
+            shown.push({
+                providerIDs: (models as Array<{ providerID?: string }>).map((model) => model.providerID),
+                messageId: messageId as number | null,
+            });
+        };
+
+        await internals.handleCallback(
+            {},
+            {},
+            {
+                id: 'cb-opencode-provider',
+                from: { id: 1 },
+                chat_instance: 'test',
+                message: { message_id: 91, chat: { id: 1 } },
+                data: 'ocp:free',
+            },
+        );
+
+        assert.deepEqual(shown, [{ providerIDs: ['opencode-go', 'opencode', 'community'], messageId: 91 }]);
+        assert.equal((state as { modelProviderFilter?: string | null }).modelProviderFilter, 'free');
+    });
+
+    test('the access callback is acked before the model catalog fetch', async () => {
+        const agent = makeAgent();
+        const state = { session: { id: 'ses_provider_ack' }, modelProviderFilter: null } as Record<string, unknown>;
+        const order: string[] = [];
+        const internals = agent as unknown as {
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            callbackTarget: (...args: unknown[]) => unknown;
+            lp: (scope: string) => unknown;
+            listModelsCached: (...args: unknown[]) => Promise<unknown[]>;
+            editModelCard: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.callbackTarget = () => state;
+        internals.lp = () => enPack;
+        internals.ackCallback = async () => {
+            order.push('ack');
+        };
+        internals.listModelsCached = async () => {
+            order.push('models');
+            return [{ id: 'go-paid', providerID: 'opencode-go', name: 'Go', cost: [{ input: 1, output: 2 }] }];
+        };
+        internals.editModelCard = async () => {
+            order.push('edit');
+        };
+
+        await internals.handleCallback({}, {}, {
+            id: 'cb-opencode-ack',
+            from: { id: 1 },
+            chat_instance: 'test',
+            message: { message_id: 92, chat: { id: 1 } },
+            data: 'ocp:go',
+        });
+
+        assert.deepEqual(order.slice(0, 2), ['ack', 'models'], 'the callback is acked before the catalog is fetched');
+    });
+
+    test('OpenCode provider page callback re-renders the requested page', async () => {
+        const agent = makeAgent();
+        const state = { session: { id: 'ses_provider_page' } } as Record<string, unknown>;
+        const calls: Array<{ page: number; messageId: number | null }> = [];
+        const internals = agent as unknown as {
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            callbackTarget: (...args: unknown[]) => unknown;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => {};
+        internals.callbackTarget = () => state;
+        internals.sendProviderCard = async (_telegram, _state, page, messageId) => {
+            calls.push({ page: page as number, messageId: messageId as number | null });
+        };
+
+        await internals.handleCallback(
+            {},
+            {},
+            {
+                id: 'cb-opencode-page',
+                from: { id: 1 },
+                chat_instance: 'test',
+                message: { message_id: 92, chat: { id: 1 } },
+                data: 'ocpg:3',
+            },
+        );
+
+        assert.deepEqual(calls, [{ page: 3, messageId: 92 }]);
+    });
+
+    test('provider callback does not mutate runtime provider while OpenCode is active', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            callbackTarget: (...args: unknown[]) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            activateEngine: (...args: unknown[]) => Promise<void>;
+            activeProvider: string;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => {};
+        internals.callbackTarget = () => ({});
+        const replies: string[] = [];
+        internals.safePriorityReply = async (_telegram, _state, text) => { replies.push(String(text)); };
+        let activations = 0;
+        internals.activateEngine = async () => { activations += 1; };
+        const providerBefore = internals.activeProvider;
+
+        await internals.handleCallback(
+            {},
+            {},
+            { id: 'cb-provider-opencode-1', from: { id: 1 }, chat_instance: 'test', data: 'provider:cloudru' },
+        );
+
+        assert.equal(activations, 0, 'OpenCode must not activate a DurevEngine provider');
+        assert.equal(internals.activeProvider, providerBefore, 'the stored DurevEngine provider stays untouched');
+        assert.equal(replies.length, 1);
+        assert.match(replies[0], /Pick an OpenCode access category/);
+    });
+
+    test('defaults to Models Dev without an explicit provider flag', () => {
+        const previous = process.env.DUREVCODE_ENGINE_PROVIDER;
+        delete process.env.DUREVCODE_ENGINE_PROVIDER;
+        try {
+            const base = makeAgent().config;
+            const withCloudru = new DurevcodeAgent({ ...base, cloudru: { apiKey: 'test-key' } });
+            const internals = withCloudru as unknown as { autoEngineProvider: () => string };
+            assert.equal(internals.autoEngineProvider(), 'modelsdev');
+            const explicit = new DurevcodeAgent({ ...base, engineProvider: 'cloudru' });
+            assert.equal(
+                (explicit as unknown as { autoEngineProvider: () => string }).autoEngineProvider(),
+                'cloudru',
+            );
+        } finally {
+            if (previous === undefined) delete process.env.DUREVCODE_ENGINE_PROVIDER;
+            else process.env.DUREVCODE_ENGINE_PROVIDER = previous;
+        }
+    });
+});
+
+describe('durevcode external mirror sessions', () => {
+    test('attaches with a zero replay floor and never auto-continues another CLI', async () => {
+        const agent = makeAgent();
+        const { telegram } = stubTelegram();
+        const externalSession = { ...SESSION, id: 'ses_ext01', title: 'Claude terminal', external: true };
+        const state = (await attachWatched(agent, telegram, externalSession)) as unknown as {
+            baselineAt: number;
+            replayFloorAt: number;
+            session: typeof externalSession;
+        };
+        assert.equal(state.baselineAt, 0, 'external events keep their transcript timestamps');
+        assert.equal(state.replayFloorAt, 0, 'external history is replayed instead of suppressed');
+
+        const internals = agent as unknown as {
+            autoContinueBlocked: (s: unknown) => boolean;
+        };
+        assert.equal(
+            internals.autoContinueBlocked({ ...state, session: { ...state.session, external: false } }),
+            false,
+            'a regular session may auto-continue',
+        );
+        assert.equal(
+            internals.autoContinueBlocked({ ...state, session: { ...state.session, external: true } }),
+            true,
+            'an external session never receives an automatic prompt',
+        );
+    });
+
+    test('refreshes the engine session list after the cache window', async () => {
+        const agent = makeAgent();
+        const rows = [{ ...SESSION }];
+        const source = { listSessions: async () => rows.map((row) => ({ ...row })) };
+        const internals = agent as unknown as {
+            listSessionsOnce: (source: unknown, limit?: number) => Promise<Array<{ id: string }>>;
+        };
+        let now = 1_000_000;
+        const spy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+            const first = await internals.listSessionsOnce(source, 20);
+            assert.deepEqual(first.map((row) => row.id), ['ses_test01']);
+            rows.push({ ...SESSION, id: 'ses_late01' });
+            const cached = await internals.listSessionsOnce(source, 20);
+            assert.deepEqual(cached.map((row) => row.id), ['ses_test01'], 'the cached list is reused inside the window');
+            now += 5000;
+            const fresh = await internals.listSessionsOnce(source, 20);
+            assert.deepEqual(
+                fresh.map((row) => row.id),
+                ['ses_test01', 'ses_late01'],
+                'a session created outside the agent appears after the cache window',
+            );
+        } finally {
+            spy.mockRestore();
+        }
+    });
+});
+
+function stubEngineRows(kind: string) {
+    const created: Array<Record<string, unknown>> = [];
+    return {
+        kind,
+        created,
+        createSession: async (directory: string) => {
+            const row = {
+                ...SESSION,
+                id: `ses_${kind}_${created.length + 1}`,
+                title: 'Fresh',
+                directory,
+            };
+            created.push(row);
+            return row;
+        },
+        getSession: async (id: string) => created.find((row) => row.id === id) ?? null,
+        renameSession: async () => true,
+        deleteSession: async () => true,
+        listModels: async () => [],
+        getModelLimit: async () => null,
+        listAgents: async () => [],
+        setAgent: async () => true,
+        setModel: async () => true,
+        subscribeEvents: () => () => undefined,
+        interruptSession: async () => true,
+    };
+}
+
+describe('durevcode per-topic engines', () => {
+    test('switches only the topic engine and keeps the global default', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string }; engine: string; threadId: number | null }>;
+            persisted: Record<string, { engine?: string; engineKey?: string; threadId: number | null }>;
+            retiredSessions: Map<string, number>;
+            activeEngine: string;
+            syncTopicEngineMark: (telegram: unknown, state: unknown, rename: boolean, force: boolean) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-topic-engine-1',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engine:claudecode',
+            message: {
+                message_id: 501,
+                message_thread_id: threadId,
+                chat: { id: 1 },
+            },
+        });
+
+        const next = [...internals.watched.values()].find((entry) => entry.session.id !== SESSION.id);
+        assert.ok(next, 'the topic received a new session');
+        assert.equal(next!.engine, 'claudecode');
+        assert.equal(internals.activeEngine, 'opencode', 'the global default stays OpenCode');
+        assert.equal(internals.persisted[next!.session.id].engine, 'claudecode');
+        assert.equal(
+            internals.persisted[next!.session.id].engineKey,
+            `claudecode:${(next as unknown as { engineProvider: string }).engineProvider}`,
+        );
+        assert.ok(internals.retiredSessions.has(SESSION.id), 'the old session is not auto-picked again');
+        assert.equal(internals.watched.has(SESSION.id), false);
+        await internals.syncTopicEngineMark(telegram, next, true, true);
+        const mark = calls.find(
+            (call) => call.op === 'topicname'
+                && (call.params as Record<string, unknown>).icon_custom_emoji_id === '5235579393115438657',
+        );
+        assert.ok(mark, 'the topic receives the ClaudeCode icon');
+        const markName = (mark!.params as Record<string, unknown>).name;
+        if (markName !== undefined) assert.match(String(markName), /^Demo · /, 'the title stays plain');
+    });
+
+    test('engine defaults pick the Go catalog entries', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            engineDefaultModel: (
+                kind: string,
+                provider: string,
+                models: Array<{
+                    id: string;
+                    providerID: string;
+                    name?: string;
+                    cost?: unknown;
+                    variants?: Array<{ id: string }>;
+                }>,
+                category?: string,
+            ) => { id: string; providerID: string; variant?: string } | null;
+        };
+        const models = [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode', name: 'DeepSeek Free Path', cost: [{ input: 0, output: 0 }], variants: [{ id: 'max' }] },
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', cost: [{ input: 1, output: 2 }], variants: [{ id: 'low' }, { id: 'max' }] },
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku 5.5', cost: [{ input: 1, output: 2 }], variants: [{ id: 'low' }, { id: 'high' }] },
+        ];
+        assert.deepEqual(
+            internals.engineDefaultModel('durevengine', 'modelsdev', models),
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+            'DurevEngine picks the Go DeepSeek model at MAX effort',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('opencode', 'modelsdev', models),
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+            'OpenCode picks the Go DeepSeek model at MAX effort',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('claudecode', 'modelsdev', models),
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' },
+            'ClaudeCode picks the Go Haiku model at LOW effort',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('claudecode', 'modelsdev', [
+                { id: 'claude-haiku-5-5-20251001', providerID: 'opencode-go', name: 'Claude Haiku 5.5', variants: [{ id: 'low' }] },
+            ]),
+            { id: 'claude-haiku-5-5-20251001', providerID: 'opencode-go', variant: 'low' },
+            'a dated Haiku id still matches the default',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('durevengine', 'modelsdev', [
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash', variants: [{ id: 'max' }] },
+                { id: 'deepseek-v4.1-flash-1017', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'max' }] },
+            ]),
+            { id: 'deepseek-v4.1-flash-1017', providerID: 'opencode-go', variant: 'max' },
+            'the 1017 DeepSeek revision is preferred when both are present',
+        );
+    });
+
+    test('environment model defaults follow the Go, Free and API sections', () => {
+        const agent = makeAgent({}, {
+            modelDefaults: {
+                go: 'opencode-go/gpt-oss-20b',
+                free: 'community-small',
+                personal: 'opencode/claude-sonnet',
+            },
+        });
+        const internals = agent as unknown as {
+            engineDefaultModel: (
+                kind: string,
+                provider: string,
+                models: Array<{
+                    id: string;
+                    providerID: string;
+                    name?: string;
+                    cost?: unknown;
+                    variants?: Array<{ id: string }>;
+                }>,
+                category?: string,
+            ) => { id: string; providerID: string; variant?: string } | null;
+        };
+        const models = [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash', cost: [{ input: 1, output: 2 }], variants: [{ id: 'max' }] },
+            { id: 'gpt-oss-20b', providerID: 'opencode-go', name: 'GPT OSS 20B', cost: [{ input: 0, output: 0 }] },
+            { id: 'community-small', providerID: 'community', name: 'Community Small', cost: [{ input: 0, output: 0 }] },
+            { id: 'big-pickle', providerID: 'opencode', name: 'Big Pickle', cost: [{ input: 0, output: 0 }] },
+            { id: 'claude-sonnet', providerID: 'opencode', name: 'Claude Sonnet', cost: [{ input: 3, output: 4 }] },
+        ];
+        assert.deepEqual(
+            internals.engineDefaultModel('opencode', 'modelsdev', models, 'go'),
+            { id: 'gpt-oss-20b', providerID: 'opencode-go' },
+            'the Go section uses its configured default',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('opencode', 'modelsdev', models, 'free'),
+            { id: 'community-small', providerID: 'community' },
+            'the Free section uses its configured default',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('opencode', 'modelsdev', models, 'personal'),
+            { id: 'claude-sonnet', providerID: 'opencode' },
+            'the API section uses its configured default',
+        );
+
+        const fallback = makeAgent({}, {
+            modelDefaults: { go: 'opencode-go/missing', free: 'missing', personal: 'missing' },
+        }) as unknown as typeof internals;
+        assert.deepEqual(
+            fallback.engineDefaultModel('opencode', 'modelsdev', models, 'go'),
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+            'a missing Go default falls back to the built-in Go model',
+        );
+        assert.deepEqual(
+            fallback.engineDefaultModel('opencode', 'modelsdev', models, 'free'),
+            { id: 'gpt-oss-20b', providerID: 'opencode-go' },
+            'a missing Free default falls back to the first free model',
+        );
+        assert.deepEqual(
+            fallback.engineDefaultModel('opencode', 'modelsdev', models, 'personal'),
+            { id: 'claude-sonnet', providerID: 'opencode' },
+            'a missing API default falls back to the first paid opencode model',
+        );
+    });
+
+    test('effort defaults choose MAX for DeepSeek and LOW for Claude', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            preferredModelVariant: (
+                kind: string,
+                model: { id: string; name?: string; variants?: Array<{ id: string }> },
+                current?: string,
+            ) => string;
+        };
+        assert.equal(
+            internals.preferredModelVariant('opencode', {
+                id: 'deepseek-v4.1-flash',
+                name: 'DeepSeek V4.1 Flash 1017',
+                variants: [{ id: 'low' }, { id: 'high' }, { id: 'max' }],
+            }),
+            'max',
+        );
+        assert.equal(
+            internals.preferredModelVariant('claudecode', {
+                id: 'claude-haiku-5-5',
+                name: 'Claude Haiku 5.5',
+                variants: [{ id: 'low' }, { id: 'high' }],
+            }),
+            'low',
+        );
+        assert.equal(
+            internals.preferredModelVariant('opencode', {
+                id: 'deepseek-v4.1-flash',
+                variants: [{ id: 'low' }, { id: 'high' }, { id: 'max' }],
+            }, 'high'),
+            'high',
+            'an explicit effort survives when the model still offers it',
+        );
+    });
+
+    test('tapping the active OpenCode engine applies the MAX effort', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        opencode.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'low' }, { id: 'max' }] },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        opencode.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) => name === PLUGIN_NAMES.OPENCODE ? opencode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        state.engine = 'opencode';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-same-opencode',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'eng:opencode',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+        ], 'the matching DeepSeek model is upgraded to MAX');
+        assert.equal(state.session.model, JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' }));
+    });
+
+    test('tapping the active ClaudeCode engine applies the LOW effort', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const claudecode = stubEngineRows('claudecode');
+        claudecode.listModels = async () => [
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku 5.5', variants: [{ id: 'none' }, { id: 'low' }, { id: 'high' }] },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        claudecode.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) => name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        state.engine = 'claudecode';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go' }) };
+        await internals.handleCallback(telegram, claudecode, {
+            id: 'cb-engine-same-claude-low',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'eng:claudecode',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' },
+        ], 'the matching Claude model is set to LOW');
+        assert.equal(state.session.model, JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' }));
+    });
+
+    test('switching to ClaudeCode selects and stamps the Go Haiku default', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        claudecode.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'max' }] },
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku 5.5', variants: [{ id: 'low' }, { id: 'high' }] },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        claudecode.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string; model: string }; engine: string; threadId: number | null }>;
+            messageStamps: Map<string, { engine: string; provider: string; model: string }>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-claude-default',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engine:claudecode',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' },
+        ], 'the new ClaudeCode session receives the Go Haiku default at LOW effort');
+        const next = [...internals.watched.values()].find((entry) => entry.threadId === threadId);
+        assert.equal(next?.engine, 'claudecode');
+        assert.equal(next?.session.model, JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' }));
+        const card = calls.filter((call) => call.op === 'edit' && (call.params as Record<string, unknown>).message_id === 501).at(-1);
+        assert.match(String((card?.params as Record<string, unknown> | undefined)?.text), /Claude Haiku 5\.5|claude-haiku-5-5/);
+        const stamp = internals.messageStamps.get('1:501');
+        assert.equal(stamp?.engine, enPack.ENGINE_CLAUDECODE_LABEL);
+        assert.match(stamp?.provider ?? '', /OpenCode Go/);
+        assert.equal(stamp?.model, 'claude-haiku-5-5');
+        assert.ok(!String(stamp?.model).includes('deepseek'));
+        await (agent as unknown as {
+            sendModelCard: (t: unknown, o: unknown, s: unknown, page: number | null, messageId: number | null) => Promise<void>;
+        }).sendModelCard(telegram, claudecode, next as unknown as never, null, null);
+        const modelCard = [...calls].reverse().find((call) =>
+            call.op === 'send' && JSON.stringify((call.params as Record<string, unknown>).reply_markup ?? '').includes('modelp:'));
+        const rows = (modelCard?.params as {
+            reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data: string }>> };
+        } | undefined)?.reply_markup?.inline_keyboard ?? [];
+        const checked = rows.flat().find((button) =>
+            button.callback_data === `modelp:${modelCallbackKey('opencode-go', 'claude-haiku-5-5')}`);
+        assert.ok(checked?.text.startsWith(EMOJI.check), 'the model card marks the Go Haiku default');
+        const lowEffort = rows.flat().find((button) => button.callback_data === 'modelvariant:low');
+        assert.ok(lowEffort?.text.startsWith(EMOJI.check), 'the model card marks LOW effort');
+    });
+
+    test('tapping the active engine repairs its default model and stamp', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        claudecode.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'max' }] },
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku 5.5', variants: [{ id: 'low' }, { id: 'high' }] },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        claudecode.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string; model: string }; engine: string; engineProvider: string; threadId: number | null }>;
+            messageStamps: Map<string, { engine: string; provider: string; model: string }>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        state.engine = 'claudecode';
+        state.engineProvider = 'modelsdev';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-same-claude',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engine:claudecode',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' },
+        ], 'the stale ClaudeCode model is repaired to the Go Haiku default at LOW effort');
+        assert.equal(state.session.model, JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' }));
+        const stamp = internals.messageStamps.get('1:501');
+        assert.equal(stamp?.engine, enPack.ENGINE_CLAUDECODE_LABEL);
+        assert.equal(stamp?.model, 'claude-haiku-5-5');
+        assert.ok(!String(stamp?.model).includes('deepseek'));
+    });
+
+    test('/engine opens the combined engine menu', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        opencode.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017' },
+            { id: 'go-free-model', providerID: 'opencode-go', name: 'Go Free Model', cost: [{ input: 0, output: 0 }] },
+            { id: 'api-model', providerID: 'opencode', name: 'API Model', cost: [{ input: 1, output: 1 }] },
+        ];
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            sendEngineCard: (telegram: unknown, state: unknown) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) => name === PLUGIN_NAMES.OPENCODE ? opencode : null;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        state.engine = 'opencode';
+        state.modelProviderFilter = 'go';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        calls.length = 0;
+        await internals.sendEngineCard(telegram, state);
+        const card = calls.find((call) => call.op === 'send');
+        const params = card?.params as {
+            text?: string;
+            reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data: string }>> };
+        } | undefined;
+        const buttons = params?.reply_markup?.inline_keyboard?.flat() ?? [];
+        const keys = buttons.map((button) => button.callback_data);
+        assert.match(String(params?.text), /Agent engine/);
+        assert.match(String(params?.text), /Choose an engine/);
+        assert.ok(keys.includes('eng:durevengine'));
+        assert.ok(keys.includes('eng:opencode'));
+        assert.ok(keys.includes('eng:claudecode'));
+        assert.ok(keys.includes('engp:a:go'));
+        assert.ok(keys.includes('engp:a:free'));
+        assert.ok(keys.includes(`engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`));
+    });
+
+    test('DurevEngine Models Dev offers Go, Free and API with Go DeepSeek selected', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const durevengine = stubEngineRows('durevengine');
+        durevengine.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017' },
+            { id: 'free-model', providerID: 'opencode', name: 'Free Model', cost: [{ input: 0, output: 0 }] },
+            { id: 'personal-model', providerID: 'custom', name: 'Personal Model', cost: [{ input: 1, output: 2 }] },
+        ];
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engineMenuContent: (state: unknown) => Promise<{
+                text: string;
+                markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+            }>;
+        };
+        internals.getPlugin = (name: string) => {
+            if (name === PLUGIN_NAMES.OPENCODE) return opencode;
+            if (name === PLUGIN_NAMES.DUREVENGINE) return durevengine;
+            return null;
+        };
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        state.engine = 'durevengine';
+        state.engineProvider = 'modelsdev';
+        state.modelProviderFilter = undefined;
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        const content = await internals.engineMenuContent(state);
+        const keys = content.markup.inline_keyboard.flat().map((button) => button.callback_data);
+        assert.ok(keys.includes('engp:b:modelsdev'), 'Models Dev is offered as the backend provider');
+        assert.ok(keys.includes('engp:a:go'), 'Go is offered');
+        assert.ok(keys.includes('engp:a:free'), 'Free is offered');
+        assert.ok(keys.includes('engp:a:personal'), 'API is offered');
+        assert.ok(keys.includes(`engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`), 'the Go DeepSeek model is offered');
+        assert.ok(!keys.includes(`engm:${modelCallbackKey('opencode', 'free-model')}`), 'the Free model is hidden under the default Go category');
+        assert.match(content.text, /Models Dev/);
+        assert.match(content.text, /Go/);
+        assert.match(content.text, /DeepSeek V4\.1 Flash 1017/);
+    });
+
+    test('Claude effort stays visible on the first page', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const claudecode = stubEngineRows('claudecode');
+        const models = Array.from({ length: 10 }, (_, index) => ({
+            id: index === 9 ? 'claude-haiku-5-5' : `claude-sonnet-${index}`,
+            providerID: 'opencode-go',
+            name: index === 9 ? 'Claude Haiku 5.5' : `Claude Sonnet ${index}`,
+            ...(index === 9 ? { variants: [{ id: 'low' }, { id: 'high' }] } : {}),
+        }));
+        claudecode.listModels = async () => models;
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engineMenuContent: (state: unknown) => Promise<{
+                text: string;
+                markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+            }>;
+        };
+        internals.getPlugin = (name: string) => name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        state.engine = 'claudecode';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' }) };
+        state.engineMenuPage = undefined;
+        const content = await internals.engineMenuContent(state);
+        const buttons = content.markup.inline_keyboard.flat();
+        const currentKey = `engm:${modelCallbackKey('opencode-go', 'claude-haiku-5-5')}`;
+        const modelButtons = buttons.filter((button) => button.callback_data.startsWith('engm:'));
+        assert.equal(modelButtons[0].callback_data, currentKey, 'the current model is sorted to the top');
+        assert.ok(buttons.some((button) => button.callback_data === currentKey), 'the current model is on the visible page');
+        const low = buttons.find((button) => button.callback_data === 'engv:low');
+        assert.ok(low?.text.startsWith(EMOJI.check), 'LOW effort is marked on the visible page');
+        assert.ok(buttons.some((button) => button.callback_data === 'engpg:0'), 'the menu opens on the first page');
+    });
+
+    test('disabled and deprecated models are dropped from the catalog', async () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            listModelsCached: (source: unknown) => Promise<Array<{ id: string }>>;
+        };
+        const models = await internals.listModelsCached({
+            listModels: async () => [
+                { id: 'enabled', providerID: 'p' },
+                { id: 'disabled', providerID: 'p', enabled: false },
+                { id: 'deprecated', providerID: 'p', status: 'deprecated' },
+            ],
+        });
+        assert.deepEqual(models.map((model) => model.id), ['enabled']);
+    });
+
+    test('DurevEngine normalizes prefixed ids and classifies free models by cost', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const durevengine = stubEngineRows('durevengine');
+        durevengine.listModels = async () => [
+            {
+                id: 'opencode-go/deepseek-v4.1-flash',
+                providerID: 'opencode-go',
+                name: 'DeepSeek V4.1 Flash 1017',
+                cost: [{ input: 1, output: 2 }],
+                variants: [{ id: 'low' }, { id: 'max' }],
+            },
+            {
+                id: 'opencode-go/subq-savant-1.4-free',
+                providerID: 'opencode-go',
+                name: 'SubQ Savant 1.4 Free',
+                cost: [{ input: 0, output: 0 }],
+            },
+            {
+                id: 'opencode/big-pickle',
+                providerID: 'opencode',
+                name: 'Big Pickle',
+                cost: [{ input: 0, output: 0 }],
+            },
+            {
+                id: 'community/free-model',
+                providerID: 'community',
+                name: 'Community Free',
+                cost: [{ input: 0, output: 0 }],
+            },
+            {
+                id: 'opencode-go/disabled-model',
+                providerID: 'opencode-go',
+                name: 'Disabled Model',
+                enabled: false,
+                cost: [{ input: 1, output: 2 }],
+            },
+        ];
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engineMenuContent: (state: unknown) => Promise<{
+                text: string;
+                markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+            }>;
+        };
+        internals.getPlugin = (name: string) => {
+            if (name === PLUGIN_NAMES.OPENCODE) return opencode;
+            if (name === PLUGIN_NAMES.DUREVENGINE) return durevengine;
+            return null;
+        };
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        state.engine = 'durevengine';
+        state.engineProvider = 'modelsdev';
+        state.modelProviderFilter = undefined;
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' }) };
+        const content = await internals.engineMenuContent(state);
+        const buttons = content.markup.inline_keyboard.flat();
+        assert.ok(
+            buttons.some((button) => button.callback_data === `engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`),
+            'the prefixed catalog id is normalized before the model key',
+        );
+        assert.match(content.text, /DeepSeek V4\.1 Flash 1017/);
+        assert.doesNotMatch(content.text, /SubQ Savant/);
+        assert.ok(
+            !buttons.some((button) => button.callback_data === `engm:${modelCallbackKey('opencode-go', 'disabled-model')}`),
+            'a disabled OpenCode model is hidden',
+        );
+        assert.doesNotMatch(content.text, /Disabled Model/);
+        const category = (name: string): string | undefined =>
+            buttons.find((button) => button.callback_data === `engp:a:${name}`)?.text;
+        assert.match(category('go') ?? '', /Go \(1\)/);
+        assert.match(category('free') ?? '', /Free \(3\)/);
+        assert.match(category('personal') ?? '', /API \(2\)/);
+    });
+
+    test('the engine menu changes model buttons when a provider is picked', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        opencode.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017' },
+            { id: 'go-free-model', providerID: 'opencode-go', name: 'Go Free Model', cost: [{ input: 0, output: 0 }] },
+            { id: 'api-model', providerID: 'opencode', name: 'API Model', cost: [{ input: 1, output: 1 }] },
+        ];
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            engineMenuContent: (state: unknown) => Promise<{
+                text: string;
+                markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+            }>;
+            watched: Map<string, { session: { id: string; model: string }; engine: string; threadId: number | null; modelProviderFilter?: string | null }>;
+        };
+        internals.getPlugin = (name: string) => name === PLUGIN_NAMES.OPENCODE ? opencode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        state.engine = 'opencode';
+        state.modelProviderFilter = 'go';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        const goKey = `engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`;
+        const goFreeKey = `engm:${modelCallbackKey('opencode-go', 'go-free-model')}`;
+        const apiKey = `engm:${modelCallbackKey('opencode', 'api-model')}`;
+        const initial = await internals.engineMenuContent(state);
+        const initialKeys = initial.markup.inline_keyboard.flat().map((button) => button.callback_data);
+        assert.ok(initialKeys.includes(goKey), 'the Go model is offered');
+        assert.ok(!initialKeys.includes(goFreeKey), 'the free opencode-go model is in Free, not Go');
+        assert.ok(!initialKeys.includes(apiKey), 'the API model is hidden under Go');
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-menu-free',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engp:a:free',
+            message: { message_id: 601, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.equal(state.modelProviderFilter, 'free');
+        const freeCard = calls.filter((call) => call.op === 'edit').at(-1);
+        const freeKeys = ((freeCard?.params as Record<string, unknown> | undefined)?.reply_markup as {
+            inline_keyboard?: Array<Array<{ callback_data: string }>>;
+        } | undefined)?.inline_keyboard?.flat().map((button) => button.callback_data) ?? [];
+        assert.ok(freeKeys.includes(goFreeKey), 'the free opencode-go model appears under Free');
+        assert.ok(!freeKeys.includes(goKey), 'the paid Go model is hidden under Free');
+        assert.ok(!freeKeys.includes(apiKey), 'the API model is hidden under Free');
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-menu-provider',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engp:a:personal',
+            message: { message_id: 601, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.equal(state.modelProviderFilter, 'personal');
+        const edited = calls.filter((call) => call.op === 'edit').at(-1);
+        const editedKeys = ((edited?.params as Record<string, unknown> | undefined)?.reply_markup as {
+            inline_keyboard?: Array<Array<{ callback_data: string }>>;
+        } | undefined)?.inline_keyboard?.flat().map((button) => button.callback_data) ?? [];
+        assert.ok(editedKeys.includes(apiKey), 'the API model appears after picking API');
+        assert.ok(!editedKeys.includes(goKey), 'the Go model is hidden under API');
+        assert.ok(!editedKeys.includes(goFreeKey), 'the Free model is hidden under API');
+    });
+
+    test('a model button in the engine menu applies the model and moves the checkmark', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        opencode.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017' },
+            { id: 'deepseek-v4.1-pro', providerID: 'opencode-go', name: 'DeepSeek V4.1 Pro' },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        opencode.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string; model: string }; engine: string; threadId: number | null; modelProviderFilter?: string | null }>;
+        };
+        internals.getPlugin = (name: string) => name === PLUGIN_NAMES.OPENCODE ? opencode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        state.engine = 'opencode';
+        state.modelProviderFilter = 'go';
+        state.session = { ...state.session, model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }) };
+        const nextKey = `engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-pro')}`;
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-menu-model',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: nextKey,
+            message: { message_id: 602, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'deepseek-v4.1-pro', providerID: 'opencode-go' },
+        ], 'the picked model is sent to the engine');
+        assert.equal(state.session.model, JSON.stringify({ id: 'deepseek-v4.1-pro', providerID: 'opencode-go' }));
+        const edited = calls.filter((call) => call.op === 'edit').at(-1);
+        const buttons = ((edited?.params as Record<string, unknown> | undefined)?.reply_markup as {
+            inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+        } | undefined)?.inline_keyboard?.flat() ?? [];
+        const checked = buttons.find((button) => button.callback_data === nextKey);
+        assert.ok(checked?.text.startsWith(EMOJI.check), 'the model card checkmark moved to the picked model');
+    });
+
+    test('a queued engine switch paints an indicator immediately', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const create = claudecode.createSession;
+        claudecode.createSession = async (directory: string) => {
+            await gate;
+            return create(directory);
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        calls.length = 0;
+        const pending = internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-indicator',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'eng:claudecode',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const indicator = calls.filter((call) => call.op === 'edit').at(-1);
+        assert.match(String((indicator?.params as Record<string, unknown> | undefined)?.text), /Switching to ClaudeCode/);
+        release();
+        await pending;
+    });
+
+    test('rapid engine taps collapse to the latest target', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string }; engine: string; threadId: number | null }>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        calls.length = 0;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const create = claudecode.createSession;
+        claudecode.createSession = async (directory: string) => {
+            await gate;
+            return create(directory);
+        };
+        const query = (id: string, data: string) => ({
+            id,
+            from: { id: 1 },
+            chat_instance: 'test',
+            data,
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        const first = internals.handleCallback(telegram, opencode, query('cb-engine-rapid-1', 'engine:claudecode'));
+        await new Promise((resolve) => setImmediate(resolve));
+        const second = internals.handleCallback(telegram, opencode, query('cb-engine-rapid-2', 'engine:opencode'));
+        const third = internals.handleCallback(telegram, opencode, query('cb-engine-rapid-3', 'engine:claudecode'));
+        release();
+        await Promise.all([first, second, third]);
+        assert.equal(claudecode.created.length, 1, 'the first switch runs once');
+        assert.equal(opencode.created.length, 0, 'the intermediate target is skipped');
+        const final = [...internals.watched.values()].find((entry) => entry.threadId === threadId);
+        assert.equal(final?.engine, 'claudecode', 'the topic lands on the last tapped engine');
+        const edits = calls.filter((call) => call.op === 'edit');
+        assert.ok(edits.length <= 2, 'the indicator and the final state are coalesced into at most two edits');
+        assert.match(String((edits.at(-1)?.params as Record<string, unknown> | undefined)?.text), /ClaudeCode/);
+    });
+
+    test('a rate-limited topic refuses an engine switch without creating a session', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            rateLimitedUntil: number;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        const acks: string[] = [];
+        internals.ackCallback = async (_telegram, _query, _label, text) => {
+            acks.push(String(text ?? ''));
+        };
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        calls.length = 0;
+        internals.rateLimitedUntil = Date.now() + 40_000;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-rate-limited',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engine:claudecode',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.equal(claudecode.created.length, 0, 'no session is created while Telegram is rate limiting');
+        assert.deepEqual(calls.map((call) => call.op), [], 'no Telegram mutations are sent while rate limited');
+        assert.ok(acks.some((text) => text.includes('Rate limited')), 'the press is answered with the rate-limit notice');
+    });
+
+    test('creates Claude topics with the Claude icon and title mark', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            persisted: Record<string, Record<string, unknown>>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? stubEngineRows('opencode') : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.persisted[SESSION.id] = {
+            threadId: null,
+            contextMessageId: null,
+            pinnedThreadId: null,
+            lastSeen: Date.now(),
+            engine: 'claudecode',
+            engineProvider: 'huggingface',
+            engineKey: 'claudecode:huggingface',
+        };
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        assert.equal(state.engine, 'claudecode');
+        const created = calls.find((call) => call.op === 'create');
+        assert.ok(created, 'the Claude session got its own topic');
+        const params = created!.params as Record<string, unknown>;
+        assert.equal(params.icon_custom_emoji_id, '5235579393115438657');
+        assert.match(String(params.name), /^Demo · /, 'the custom emoji is the only mark');
+    });
+
+    test('falls back to the plain Claude emoji when the custom topic icon is rejected', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            persisted: Record<string, Record<string, unknown>>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? stubEngineRows('opencode') : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.persisted[SESSION.id] = {
+            threadId: null,
+            contextMessageId: null,
+            pinnedThreadId: null,
+            lastSeen: Date.now(),
+            engine: 'claudecode',
+            engineProvider: 'huggingface',
+            engineKey: 'claudecode:huggingface',
+        };
+        const seen: Array<Record<string, unknown>> = [];
+        (telegram as unknown as Record<string, unknown>).createForumTopic = async (params: Record<string, unknown>) => {
+            seen.push(params);
+            if (params.icon_custom_emoji_id !== undefined) throw new Error('Bad Request: invalid icon_custom_emoji_id');
+            return { message_thread_id: 41, name: params.name, icon_color: 0 };
+        };
+        const state = (await attachWatched(agent, telegram, { ...SESSION })) as unknown as { threadId: number | null };
+        assert.equal(state.threadId, 41);
+        assert.equal(seen.length, 2);
+        assert.match(String(seen[1].name), /^Demo · /);
+        assert.ok(!String(seen[1].name).includes('😒'));
+        assert.ok(!String(seen[1].name).includes('💎'));
+    });
+
+    test('restores a persisted per-topic engine on attach', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            persisted: Record<string, Record<string, unknown>>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? stubEngineRows('opencode') : name === PLUGIN_NAMES.CLAUDECODE ? claudecode : null;
+        internals.persisted.ses_restored = {
+            threadId: 77,
+            contextMessageId: null,
+            pinnedThreadId: null,
+            lastSeen: Date.now(),
+            engine: 'claudecode',
+            engineProvider: 'huggingface',
+            engineKey: 'claudecode:huggingface',
+        };
+        const state = await attachWatched(agent, telegram, { ...SESSION, id: 'ses_restored' });
+        assert.equal(state.engine, 'claudecode');
+        assert.equal(state.engineProvider, 'huggingface');
+    });
+
+    test('renders the engine card from the topic engine', () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engineCardText: (pack: unknown, state?: unknown) => string;
+            engineMarkup: (pack: unknown, state?: unknown) => { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.CLAUDECODE ? stubEngineRows('claudecode') : null;
+        const state = {
+            session: {
+                ...SESSION,
+                model: JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go' }),
+            },
+            engine: 'claudecode',
+            engineProvider: 'huggingface',
+            modelProviderFilter: 'personal',
+            threadId: 12,
+        };
+        const card = internals.engineCardText(enPack, state);
+        assert.match(card, /ClaudeCode \(API\)/);
+        const rows = internals.engineMarkup(enPack, state).inline_keyboard;
+        assert.match(rows[2][0].text, /✅ ClaudeCode/);
+        assert.equal(rows[3][1].callback_data, 'ocp:personal');
+    });
+
+    test('creates a fresh topic directly on the engine named by its first message', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const claudecode = stubEngineRows('claudecode');
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { engine: string }>;
+            handleUnknownThread: (...args: unknown[]) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM
+                ? telegram
+                : name === PLUGIN_NAMES.OPENCODE
+                    ? opencode
+                    : name === PLUGIN_NAMES.CLAUDECODE
+                        ? claudecode
+                        : null;
+        internals.adminCardGate = async () => true;
+        internals.safePriorityReply = async () => undefined;
+
+        await internals.handleUnknownThread(
+            telegram,
+            opencode,
+            { message_id: 880, chat: { id: 1, type: 'supergroup' }, message_thread_id: 880, text: '/engine claudecode', from: { id: 1, is_bot: false }, date: 0 },
+            880,
+        );
+
+        assert.equal(claudecode.created.length, 1, 'the first message creates the session on ClaudeCode');
+        assert.equal(opencode.created.length, 0, 'no throwaway OpenCode session is created');
+        const sessionId = (claudecode.created[0] as { id: string }).id;
+        assert.equal(internals.watched.get(sessionId)?.engine, 'claudecode');
+    });
+
+    test('parses /engine targets for explicit topic creation', () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const internals = agent as unknown as {
+            requestedEngineFromText: (text: string) => string | null;
+        };
+        assert.equal(internals.requestedEngineFromText('/engine claudecode'), 'claudecode');
+        assert.equal(internals.requestedEngineFromText('/engine@bot durevcode'), 'durevengine');
+        assert.equal(internals.requestedEngineFromText('/engine opencode'), 'opencode');
+        assert.equal(internals.requestedEngineFromText('/engine'), null);
+        assert.equal(internals.requestedEngineFromText('hello'), null);
+    });
+});
+
+describe('durevcode per-topic engine discovery', () => {
+    test('restores a bound foreign-engine topic on the next sync', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const restoredRow = { ...SESSION, id: 'ses_cc_restored', directory: '/repo' };
+        const opencode = {
+            ...stubEngineRows('opencode'),
+            listSessions: async () => [],
+        };
+        const claudecode = {
+            ...stubEngineRows('claudecode'),
+            listSessions: async () => [restoredRow],
+            getSession: async (id: string) => (id === restoredRow.id ? restoredRow : null),
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            persisted: Record<string, Record<string, unknown>>;
+            watched: Map<string, { engine: string; threadId: number | null }>;
+            syncSessions: () => Promise<void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM
+                ? telegram
+                : name === PLUGIN_NAMES.OPENCODE
+                    ? opencode
+                    : name === PLUGIN_NAMES.CLAUDECODE
+                        ? claudecode
+                        : null;
+        internals.persisted[restoredRow.id] = {
+            threadId: 55,
+            contextMessageId: null,
+            pinnedThreadId: null,
+            lastSeen: Date.now(),
+            engine: 'claudecode',
+            engineProvider: 'huggingface',
+            engineKey: 'claudecode:huggingface',
+        };
+
+        assert.equal((internals as unknown as { perTopicEngineEnabled: () => boolean }).perTopicEngineEnabled(), true);
+        await internals.syncSessions();
+
+        const state = internals.watched.get(restoredRow.id);
+        assert.ok(state, 'the bound topic session was restored');
+        assert.equal(state!.engine, 'claudecode');
+        assert.equal(state!.threadId, 55);
     });
 });

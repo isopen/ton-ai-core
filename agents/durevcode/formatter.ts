@@ -1,4 +1,5 @@
-import type { ModelApiInfo, ModelVariantInfo, QuestionRequest, RadarEvent } from '@ton-ai/opencode';
+import { createHash } from 'node:crypto';
+import type { ModelApiInfo, ModelVariantInfo, QuestionRequest, RadarEvent, UsageLimitsInfo } from '@ton-ai/opencode';
 import { parseTmdEntities, safeHref, codeLangClass, TmdEntity } from '@ton-ai/tmd';
 
 export const TELEGRAM_TEXT_LIMIT = 4096;
@@ -7,10 +8,16 @@ export const FORUM_TOPIC_NAME_LIMIT = 128;
 export const TOOL_OUTPUT_CAP = 1200;
 export const LIVE_OUTPUT_MAX = 3000;
 export const LIVE_CARD_LIMIT = 3500;
+export const CALLBACK_TOAST_LIMIT = 200;
 export const TOOL_DURATION_MIN_SEC = 1;
 const CODE_SPOILER_LINES = 8;
 const CODE_NOTE_CHARS = 240;
-export const TOPIC_ICON_CUSTOM_EMOJI_ID = '5384090987024892581';
+export const TOPIC_ICON_CUSTOM_EMOJI_ID = '5309958691854754293';
+const LEGACY_TOPIC_ICON_CUSTOM_EMOJI_ID = '5384090987024892581';
+export const OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5309832892262654231';
+export const CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5235579393115438657';
+const LEGACY_CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5899837428797020489';
+export const CLAUDE_TOPIC_EMOJI = '😒';
 const THOUGHT_ARCHIVE_CAP = 3600;
 export const EMOJI = {
     stop: '⛔️',
@@ -158,10 +165,6 @@ export function checkIcon(): string {
     return icon('thumbs');
 }
 
-export function stopIcon(): string {
-    return icon('stop');
-}
-
 export function rocketIcon(): string {
     return icon('rocket');
 }
@@ -175,19 +178,56 @@ function topicTagSuffix(sessionId: string): string {
     return ` · ${tag}`;
 }
 
-export function parseTopicTitle(name: string, sessionId: string): string {
-    const suffix = topicTagSuffix(sessionId);
+function topicNamePrefix(engine?: string): string {
+    return '';
+}
+
+export function topicIconCustomEmojiId(engine?: string): string {
+    if (engine === 'claudecode') return CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID;
+    if (engine === 'opencode') return OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID;
+    return TOPIC_ICON_CUSTOM_EMOJI_ID;
+}
+
+function topicPrefixes(_engine?: string): string[] {
+    return [`${CLAUDE_TOPIC_EMOJI} `, `${EMOJI.gram} `];
+}
+
+const LEGACY_TOPIC_PREFIX = new RegExp(
+    `^<tg-emoji emoji-id="(?:${TOPIC_ICON_CUSTOM_EMOJI_ID}|${LEGACY_TOPIC_ICON_CUSTOM_EMOJI_ID}|${OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID}|${CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID}|${LEGACY_CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID})">[^<]*</tg-emoji> `,
+);
+
+function stripTopicPrefixes(name: string, engine?: string): string {
     let title = name.replace(/\s+/g, ' ').trim();
-    const legacyPrefix = `${icon('gram')} `;
-    if (title.startsWith(legacyPrefix)) title = title.slice(legacyPrefix.length).trim();
-    const renderedPrefix = `${EMOJI.gram} `;
-    if (title.startsWith(renderedPrefix)) title = title.slice(renderedPrefix.length).trim();
+    for (let guard = 0; guard < 6; guard += 1) {
+        const legacy = LEGACY_TOPIC_PREFIX.exec(title);
+        if (legacy) {
+            title = title.slice(legacy[0].length).trim();
+            continue;
+        }
+        const prefix = topicPrefixes(engine).find((candidate) => title.startsWith(candidate));
+        if (!prefix) break;
+        title = title.slice(prefix.length).trim();
+    }
+    return title;
+}
+
+export function markTopicName(name: string, engine?: string): string {
+    const prefix = topicNamePrefix(engine);
+    const clean = stripTopicPrefixes(name, 'claudecode') || 'Untitled session';
+    const budget = FORUM_TOPIC_NAME_LIMIT - prefix.length - 8;
+    const head = clean.length > budget ? `${clean.slice(0, Math.max(0, budget))}…` : clean;
+    return `${prefix}${head}`;
+}
+
+export function parseTopicTitle(name: string, sessionId: string, engine?: string): string {
+    const suffix = topicTagSuffix(sessionId);
+    let title = stripTopicPrefixes(name, engine);
     if (title.endsWith(suffix)) title = title.slice(0, -suffix.length).trim();
     return (title || 'Untitled session').slice(0, 200);
 }
 
-export function formatTopicName(title: string, sessionId: string): string {
-    const prefix = `${EMOJI.gram} `;
+export function formatTopicName(title: string, sessionId: string, engine?: string): string {
+    const prefix = topicNamePrefix(engine);
     const suffix = topicTagSuffix(sessionId);
     const cleanTitle = title.replace(/\s+/g, ' ').trim() || 'Untitled session';
     const budget = FORUM_TOPIC_NAME_LIMIT - prefix.length - suffix.length - 8;
@@ -197,6 +237,22 @@ export function formatTopicName(title: string, sessionId: string): string {
 
 export function escapeHtml(text: string): string {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+export function plainToastText(text: string): string {
+    const stripped = text.replace(/<\/?[a-zA-Z][^<>]*>/g, '');
+    const unescaped = stripped.replace(/&(amp|lt|gt|quot|#39);/g, (_match: string, name: string): string => {
+        if (name === 'amp') return '&';
+        if (name === 'lt') return '<';
+        if (name === 'gt') return '>';
+        if (name === 'quot') return '"';
+        return "'";
+    });
+    return truncate(unescaped.replace(/\s+/g, ' ').trim(), CALLBACK_TOAST_LIMIT);
+}
+
+function escapeAttribute(text: string): string {
+    return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function renderTmdEntities(text: string, entities: TmdEntity[]): string {
@@ -210,8 +266,9 @@ function renderTmdEntities(text: string, entities: TmdEntity[]): string {
     let pos = 0;
     const tagsFor = (e: TmdEntity): Open | null => {
         if (e._ === 'messageEntityTextLink') {
+            const href = safeHref(e.url || '#').replace(/[\uE000-\uF8FF]/g, '');
             return {
-                open: `<a href="${esc(safeHref(e.url || '#'))}">`,
+                open: `<a href="${escapeAttribute(href)}">`,
                 close: '</a>',
                 end: Math.min(e.offset + e.length, text.length),
             };
@@ -287,6 +344,19 @@ export function langFromPath(path: string): string {
     return base.slice(dot + 1).toLowerCase();
 }
 
+function normalizeBlockLines(text: string): string {
+    return text.split('\n').map((line) => {
+        if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) return '──────────';
+        const ordered = /^(\s*)(\d{1,3})[.)]\s+(.*)$/.exec(line);
+        if (ordered) return `${ordered[1]}${ordered[2]}. ${ordered[3]}`;
+        const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+        if (bullet) return `${bullet[1]}• ${bullet[2]}`;
+        const quote = /^(\s*)>\s?(.*)$/.exec(line);
+        if (quote) return `${quote[1]}▎ ${quote[2]}`;
+        return line;
+    }).join('\n');
+}
+
 export function markdownToTelegramHtml(text: string): string {
     const source = text.replace(/[\uE000-\uF8FF]/g, '');
     const blocks: Array<{ code: string; lang: string }> = [];
@@ -299,6 +369,7 @@ export function markdownToTelegramHtml(text: string): string {
         codes.push(code ?? '');
         return `\uE000C${codes.length - 1}\uE000`;
     });
+    body = normalizeBlockLines(body);
     body = body.replace(/^#{1,6}\s+(.+)$/gm, '**$1**');
     body = body.replace(/\*\*([^*]+?)\*\*|\*([^*\n]+?)\*/g, (_match: string, bold: string, italic: string): string => {
         if (bold !== undefined) return `*${bold}*`;
@@ -350,8 +421,15 @@ export function splitTelegramHtml(text: string, limit: number = TELEGRAM_TEXT_LI
         }
         const room = max - head.length;
         let cut = room;
-        const nl = rest.lastIndexOf('\n', room);
-        if (nl > room * 0.25) cut = nl;
+        if (parts.length <= 200) {
+            const nl = rest.lastIndexOf('\n', room);
+            if (nl > room * 0.25) {
+                cut = nl;
+            } else {
+                const space = Math.max(rest.lastIndexOf(' ', room), rest.lastIndexOf('\t', room));
+                if (space > room * 0.5) cut = space;
+            }
+        }
         const probe = rest.slice(0, cut);
         const lt = probe.lastIndexOf('<');
         const gt = probe.lastIndexOf('>');
@@ -379,10 +457,6 @@ export function splitTelegramHtml(text: string, limit: number = TELEGRAM_TEXT_LI
         parts.push(head + body + closing);
         rest = rest.slice(cut);
         if (rest.startsWith('\n')) rest = rest.slice(1);
-        if (parts.length > 200) {
-            parts.push(stack.map((e) => e.open).join('') + rest);
-            break;
-        }
     }
     return parts;
 }
@@ -413,6 +487,168 @@ export function repoRelative(filePath: string, directory: string): string {
     return filePath.startsWith(prefix) ? filePath.slice(prefix.length) : filePath;
 }
 
+export function modelCallbackKey(providerID: string | undefined, id: string): string {
+    return createHash('sha256').update(`${providerID || ''}\0${id}`).digest('base64url').slice(0, 12);
+}
+
+export type ModelAccessCategory = 'go' | 'free' | 'personal';
+
+export type ModelAccessEngine = 'opencode' | 'claudecode';
+
+export const MODEL_ACCESS_CATEGORIES: readonly ModelAccessCategory[] = ['go', 'free', 'personal'];
+
+export const CLAUDE_ACCESS_CATEGORIES: readonly ModelAccessCategory[] = ['go', 'personal'];
+
+export const MODEL_ACCESS_NAMES: Record<ModelAccessCategory, string> = {
+    go: 'Go',
+    free: 'Free',
+    personal: 'API',
+};
+
+export function isModelAccessCategory(value: unknown): value is ModelAccessCategory {
+    return value === 'go' || value === 'free' || value === 'personal';
+}
+
+export function modelIsFree(model: Pick<ModelApiInfo, 'cost'>): boolean {
+    const raw = model.cost;
+    const tiers = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    if (tiers.length === 0) return false;
+    return tiers.every((tier) => {
+        const input = typeof tier?.input === 'number' ? tier.input : 0;
+        const output = typeof tier?.output === 'number' ? tier.output : 0;
+        const cacheRead = typeof tier?.cache?.read === 'number' ? tier.cache.read : 0;
+        const cacheWrite = typeof tier?.cache?.write === 'number' ? tier.cache.write : 0;
+        return input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0;
+    });
+}
+
+export function modelMatchesAccess(
+    model: Pick<ModelApiInfo, 'providerID' | 'cost'>,
+    category: ModelAccessCategory,
+    engine: ModelAccessEngine = 'opencode',
+): boolean {
+    if (engine === 'claudecode') {
+        if (category === 'go') return model.providerID === 'opencode-go';
+        if (category === 'personal') return model.providerID !== 'opencode-go';
+        return false;
+    }
+    if (category === 'free') return modelIsFree(model);
+    if (category === 'go') return !modelIsFree(model) && model.providerID === 'opencode-go';
+    if (category === 'personal') return model.providerID !== 'opencode-go';
+    return false;
+}
+
+export function modelAccessCategory(model: Pick<ModelApiInfo, 'providerID' | 'cost'>): ModelAccessCategory {
+    if (modelIsFree(model)) return 'free';
+    if (model.providerID === 'opencode-go') return 'go';
+    return 'personal';
+}
+
+export function modelAccessCategories(engine: ModelAccessEngine = 'opencode'): readonly ModelAccessCategory[] {
+    return engine === 'claudecode' ? CLAUDE_ACCESS_CATEGORIES : MODEL_ACCESS_CATEGORIES;
+}
+
+export function modelAccessCategoryFor(
+    model: Pick<ModelApiInfo, 'providerID' | 'cost'>,
+    engine: ModelAccessEngine = 'opencode',
+): ModelAccessCategory {
+    if (engine === 'claudecode') return model.providerID === 'opencode-go' ? 'go' : 'personal';
+    return modelAccessCategory(model);
+}
+
+export function filterModelsByAccess(
+    models: ReadonlyArray<ModelApiInfo>,
+    category: ModelAccessCategory,
+    engine: ModelAccessEngine = 'opencode',
+): ModelApiInfo[] {
+    return models.filter((model) => modelMatchesAccess(model, category, engine));
+}
+
+export function countModelsByAccess(
+    models: ReadonlyArray<ModelApiInfo>,
+    engine: ModelAccessEngine = 'opencode',
+): Record<ModelAccessCategory, number> {
+    const counts: Record<ModelAccessCategory, number> = { go: 0, free: 0, personal: 0 };
+    for (const category of modelAccessCategories(engine)) {
+        counts[category] = models.filter((model) => modelMatchesAccess(model, category, engine)).length;
+    }
+    return counts;
+}
+
+function usageReset(value: number): string {
+    if (!Number.isFinite(value) || value <= 0) return '—';
+    return new Date(value).toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+    });
+}
+
+export function formatUsageLimits(info: UsageLimitsInfo, planLabel: string): string {
+    const name = info.workspace.name || info.workspace.id;
+    const title = planLabel ? `<b>${escapeHtml(planLabel)}</b> · ${escapeHtml(name)}` : `<b>${escapeHtml(name)}</b>`;
+    if (!info.go) {
+        return [
+            title,
+            'No active Go allowance is reported for this workspace.',
+        ].join('\n');
+    }
+    const meter = (label: string, value: { percent: number; limited: boolean }): string =>
+        `${label} <b>${Math.max(0, Math.min(100, Math.round(value.percent)))}%</b>${value.limited ? ' (limit reached)' : ''}`;
+    return [
+        title,
+        `${icon('hourglass')} ${meter('5h', info.go.rolling)} · ${meter('weekly', info.go.weekly)} · ${meter('monthly', info.go.monthly)}`,
+        `Resets: 5h ${usageReset(info.go.rolling.resetsAt)} · weekly ${usageReset(info.go.weekly.resetsAt)} · monthly ${usageReset(info.go.monthly.resetsAt)}`,
+    ].join('\n');
+}
+
+function richMarkdownText(value: string): string {
+    return String(value || '').replace(/([\\*_~`[\]|])/g, '\\$1');
+}
+
+function usagePercent(value: { percent: number }): number {
+    return Math.max(0, Math.min(100, Math.round(value.percent)));
+}
+
+function usageBar(value: { percent: number }): string {
+    const filled = Math.round(usagePercent(value) / 10);
+    return `${'█'.repeat(filled)}${'░'.repeat(10 - filled)}`;
+}
+
+export function formatUsageLimitsRich(info: UsageLimitsInfo, planLabel: string): string {
+    const name = info.workspace.name || info.workspace.id;
+    const title = planLabel ? `#### ⚡ ${richMarkdownText(planLabel)}` : `#### ⚡ ${richMarkdownText(name)}`;
+    if (!info.go) {
+        return [
+            title,
+            '',
+            `**${richMarkdownText(name)}**`,
+            '',
+            'No active Go allowance is reported for this workspace.',
+        ].join('\n');
+    }
+    const row = (
+        label: string,
+        value: { percent: number; limited: boolean; resetsAt: number },
+    ): string => {
+        const percent = usagePercent(value);
+        const limited = value.limited ? ' ⚠️' : '';
+        return `| ${label} | \`${usageBar(value)}\` **${percent}%**${limited} | ${usageReset(value.resetsAt)} |`;
+    };
+    return [
+        title,
+        '',
+        `**${richMarkdownText(name)}**`,
+        '',
+        '| Window | Usage | Resets |',
+        '|:--|:--|:--|',
+        row('⏳ 5h', info.go.rolling),
+        row('📅 Weekly', info.go.weekly),
+        row('🗓 Monthly', info.go.monthly),
+    ].join('\n');
+}
+
 export function displayModel(model: string): string {
     return modelRef(model).id;
 }
@@ -433,6 +669,10 @@ export function modelRef(model: string): { id: string; variant: string } {
             if (id) return { id, variant };
         }
     } catch {
+    }
+    const hash = trimmed.indexOf('#');
+    if (hash > 0 && hash < trimmed.length - 1) {
+        return { id: trimmed.slice(0, hash), variant: trimmed.slice(hash + 1) };
     }
     return { id: trimmed, variant: '' };
 }
@@ -570,17 +810,17 @@ export function formatContextPin(state: ContextState): string {
     const modeSuffix = state.mode ? ` · ${state.mode}` : '';
     const lifetime = state.cumulative.toLocaleString('en-US');
     const head = state.cumulativeOnly
-        ? `Context${modeSuffix}:\n${icon('coin')} <code>${lifetime} lifetime</code>`
+        ? `Context${modeSuffix}:\n${icon('coin')} ${lifetime} lifetime`
         : state.limit && state.limit > 0
-            ? `Context (${Math.floor((state.occupancy / state.limit) * 100)}%)${modeSuffix}:\n${icon('coin')} <code>${state.occupancy.toLocaleString('en-US')}/${state.limit.toLocaleString('en-US')}</code>`
-            : `Context${modeSuffix}:\n${icon('coin')} <code>${state.occupancy.toLocaleString('en-US')} tokens</code>`;
+            ? `Context (${Math.floor((state.occupancy / state.limit) * 100)}%)${modeSuffix}:\n${icon('coin')} ${state.occupancy.toLocaleString('en-US')}/${state.limit.toLocaleString('en-US')}`
+            : `Context${modeSuffix}:\n${icon('coin')} ${state.occupancy.toLocaleString('en-US')} tokens`;
     const rows =
-        `${icon('inbox')} <code>${state.input.toLocaleString('en-US')} in</code>  ` +
-        `${icon('outbox')} <code>${state.output.toLocaleString('en-US')} out</code>\n` +
-        `${icon('brain')} <code>${state.reasoning.toLocaleString('en-US')} reasoning</code>\n` +
-        `${icon('cache')} <code>${state.cacheRead.toLocaleString('en-US')} cache</code>\n` +
-        `${icon('money')} <code>$${state.cost.toFixed(4)}</code>`;
-    const tail = state.cumulativeOnly ? '' : `\n${icon('timer')} <code>${lifetime} lifetime</code>`;
+        `${icon('inbox')} ${state.input.toLocaleString('en-US')} in  ` +
+        `${icon('outbox')} ${state.output.toLocaleString('en-US')} out\n` +
+        `${icon('brain')} ${state.reasoning.toLocaleString('en-US')} reasoning\n` +
+        `${icon('cache')} ${state.cacheRead.toLocaleString('en-US')} cache\n` +
+        `${icon('money')} $${state.cost.toFixed(4)}`;
+    const tail = state.cumulativeOnly ? '' : `\n${icon('timer')} ${lifetime} lifetime`;
     return `${head}\n${rows}${tail}`;
 }
 
@@ -655,19 +895,28 @@ export function formatConsoleBatch(events: RadarEvent[], todos: TodoItem[] | nul
     if (todos && todos.length > 0) {
         chunks.push(todoLines(todos, planLabel));
     }
+    let streamed = '';
+    const flushStreamed = (): void => {
+        if (!streamed) return;
+        chunks.push([markdownToTelegramHtml(streamed)]);
+        streamed = '';
+    };
     for (const event of events) {
         switch (event.kind) {
             case 'text':
-                chunks.push([markdownToTelegramHtml(event.text)]);
+                streamed += event.text;
                 break;
             case 'user':
+                flushStreamed();
                 chunks.push([`${icon('chat')} <i>${escapeHtml(truncate(event.text, 500))}</i>`]);
                 break;
             case 'tool': {
+                flushStreamed();
                 chunks.push(toolBlockLines(event.status, event.summary, truncate(event.output ?? '', TOOL_OUTPUT_CAP), event.durationSec));
                 break;
             }
             case 'files':
+                flushStreamed();
                 chunks.push([`${icon('folder')} ${escapeHtml(event.files.join(', '))}`]);
                 break;
             case 'reasoning':
@@ -676,5 +925,6 @@ export function formatConsoleBatch(events: RadarEvent[], todos: TodoItem[] | nul
                 break;
         }
     }
+    flushStreamed();
     return chunks.map((chunk) => chunk.join('\n')).join('\n');
 }

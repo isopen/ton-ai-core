@@ -22,6 +22,7 @@ interface AgentInternals {
     persisted: Record<string, Record<string, unknown>>;
     tombstonedSessions: Map<string, number>;
     topicProbedAt: Map<string, number>;
+    plainLanes: Map<number, string>;
     threadsEnabled: boolean;
     config: { durevcode: { statePath: string } };
     loadPersisted: () => void;
@@ -704,6 +705,94 @@ describe('a session that already exists in the forum is never added again', () =
         internals(restarted).loadPersisted();
         assert.equal(internals(restarted).findRecoveredSessionIdByThread(777), 'ses_test01',
             'the topic -> session link survives a restart');
+    });
+
+    test('findRecoveredSessionIdByThread skips a session watched on another topic', () => {
+        const agent = makeAgent();
+        const watched = internals(agent).watched;
+        watched.set('ses_elsewhere', { ...baseState('ses_elsewhere', 555) });
+        internals(agent).persisted['ses_elsewhere'] = { threadId: 555, contextMessageId: null, pinnedThreadId: null, lastSeen: now };
+        internals(agent).topicTags.set(sessionTagOf('ses_elsewhere'), { sessionId: 'ses_elsewhere', threadId: 999, at: now });
+        assert.equal(internals(agent).findRecoveredSessionIdByThread(999), null,
+            'a live session bound to another topic is never recovered for a stale link');
+    });
+
+    test('findRecoveredSessionIdByThread skips a plain-lane session', () => {
+        const agent = makeAgent();
+        internals(agent).plainLanes.set(2124209827, 'ses_lane');
+        internals(agent).topicTags.set(sessionTagOf('ses_lane'), { sessionId: 'ses_lane', threadId: 999, at: now });
+        assert.equal(internals(agent).findRecoveredSessionIdByThread(999), null,
+            'a private-chat lane session is never pulled into a forum topic');
+    });
+
+    test('a stale topic link never posts into the topic that owns the session', async () => {
+        const agent = makeAgent();
+        const { telegram, calls } = stubTelegram();
+        const other = row('ses_other');
+        const state = baseState('ses_other', 555);
+        internals(agent).watched.set('ses_other', state);
+        internals(agent).persisted['ses_other'] = {
+            threadId: 999, contextMessageId: null, pinnedThreadId: null, lastSeen: now,
+        };
+        internals(agent).topicTags.set(sessionTagOf('ses_other'), { sessionId: 'ses_other', threadId: 999, at: now });
+        const createSession = jest.fn(async () => row('ses_fresh'));
+        const fakeOpencode = {
+            getSession: async (id: string) => (id === 'ses_other' ? other : null),
+            listSessions: async () => [] as never[],
+            sendPrompt: async () => ({ admitted: true, busy: false }),
+            createSession,
+        };
+        internals(agent).getPlugin = (name: string) => (name === 'telegram-bot-api' ? telegram : fakeOpencode);
+        await internals(agent).handleInbound(telegram, fakeOpencode, inboundMsg(999, 'write here'));
+        assert.equal(internals(agent).watched.get('ses_other')?.threadId, 555,
+            'the session keeps the topic it is really bound to');
+        assert.equal(internals(agent).watched.has('ses_fresh'), true,
+            'the topic gets its own session instead of borrowing another one');
+        assert.equal(createSession.mock.calls.length, 1, 'one session for one topic');
+    });
+
+    test('legacy topic keys are folded into the canonical tag at load', () => {
+        const agent = makeAgent();
+        writeStateFile(agent, {
+            version: 1,
+            sessions: {
+                ses_bound1: { threadId: 555, contextMessageId: null, pinnedThreadId: 555, lastSeen: now },
+            },
+            topics: {
+                '901648': { sessionId: 'ses_legacy1', threadId: 700, at: now },
+                otherKey: { sessionId: 'ses_bound1', threadId: 701, at: now },
+            },
+        });
+        internals(agent).loadPersisted();
+        assert.equal(internals(agent).topicTags.has('901648'), false, 'the legacy key is gone');
+        assert.equal(internals(agent).topicTags.get(sessionTagOf('ses_legacy1'))?.threadId, 700,
+            'its topic link survives under the canonical tag');
+        assert.equal(internals(agent).findRecoveredSessionIdByThread(700), 'ses_legacy1');
+        assert.equal(internals(agent).topicTags.has('otherKey'), false, 'a link that contradicts the binding is dropped');
+        assert.equal(internals(agent).findRecoveredSessionIdByThread(701), null);
+    });
+
+    test('a topic name carrying another session tag is dropped at load', () => {
+        const agent = makeAgent();
+        writeStateFile(agent, {
+            version: 1,
+            sessions: {
+                ses_host01: {
+                    threadId: 123864, contextMessageId: null, pinnedThreadId: 123864, lastSeen: now,
+                    appliedTopicName: '💎 Тут будут тесты · bmiUjg', userNamed: true,
+                },
+                ses_owner1: {
+                    threadId: 131561, contextMessageId: null, pinnedThreadId: 131561, lastSeen: now,
+                    appliedTopicName: '💎 Свои тесты · s_owner1', userNamed: true,
+                },
+            },
+        });
+        internals(agent).loadPersisted();
+        assert.equal(internals(agent).persisted['ses_host01']?.appliedTopicName, undefined,
+            'the foreign name is dropped so the real title is restored');
+        assert.equal(internals(agent).persisted['ses_host01']?.userNamed, false);
+        assert.equal(internals(agent).persisted['ses_owner1']?.appliedTopicName !== undefined, true,
+            'a name that carries its own tag is kept');
     });
 });
 

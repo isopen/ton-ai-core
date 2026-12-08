@@ -131,6 +131,10 @@ export function runChecker(spec: ProbeSpec, filesChanged: string[], finalText: s
                     return { kind: 'jest', ok: false, detail: `hidden test fetch failed: ${source.stderr.trim().slice(0, 300)}` };
                 }
                 const target = resolve(spec.worktreeDir, checker.spec);
+                const root = resolve(spec.worktreeDir);
+                if (!target.startsWith(`${root}/`)) {
+                    return { kind: 'jest', ok: false, detail: `hidden test path escapes worktree: ${checker.spec}` };
+                }
                 mkdirSync(dirname(target), { recursive: true });
                 writeFileSync(target, source.stdout);
                 hiddenNote = ` hidden=${checker.testFilesFrom}:${checker.spec}`;

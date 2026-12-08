@@ -88,10 +88,15 @@ function stubTelegram() {
     };
 }
 
-function stubContended(events: Array<{ key: string; event: Record<string, unknown> }> = []) {
+function stubContended(
+    events: Array<{ key: string; event: Record<string, unknown> }> = [],
+    options: { setModelResult?: boolean; catalog?: Array<{ id: string; providerID: string }> } = {},
+) {
     const prompts: Array<{ sessionId: string; text: string }> = [];
     const interrupts: string[] = [];
     const created: string[] = [];
+    const models: Array<{ sessionId: string; model: { id: string; providerID: string; variant?: string } }> = [];
+    const deleted: string[] = [];
     const opencode = {
         sendPrompt: async (sessionId: string, text: string) => {
             prompts.push({ sessionId, text });
@@ -102,7 +107,14 @@ function stubContended(events: Array<{ key: string; event: Record<string, unknow
             return { ...SESSION, id: CHILD_ID };
         },
         setAgent: async () => true,
-        setModel: async () => true,
+        setModel: async (sessionId: string, model: { id: string; providerID: string; variant?: string }) => {
+            models.push({ sessionId, model });
+            return options.setModelResult ?? true;
+        },
+        deleteSession: async (sessionId: string) => {
+            deleted.push(sessionId);
+            return true;
+        },
         hasMessage: async () => true,
         readEvents: async (sessionId: string) => (sessionId === CHILD_ID ? events : []),
         readTodos: async () => [],
@@ -113,11 +125,11 @@ function stubContended(events: Array<{ key: string; event: Record<string, unknow
         ensureServer: async () => true,
         getSession: async () => null,
         renameSession: async () => true,
-        listModels: async () => [],
+        listModels: async () => options.catalog ?? [],
         replyPermission: async () => true,
         replyQuestion: async () => true,
     };
-    return { opencode, prompts, interrupts, created };
+    return { opencode, prompts, interrupts, created, models, deleted };
 }
 
 type State = Record<string, any>;
@@ -528,5 +540,97 @@ describe('contended prompts run as parallel subagents', () => {
             { message_id: 999, allow_sending_without_reply: true },
             'later sends quote the asker again',
         );
+    });
+
+    test('a subagent inherits the selected model together with its provider', async () => {
+        const agent = makeAgent();
+        const stub = stubTelegram();
+        const fake = stubContended();
+        const state = await attachWatched(agent, stub.telegram);
+        state.session = {
+            ...state.session,
+            model: JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }),
+        };
+        await spawnContended(agent, stub.telegram, state, fake, 'dm task', 7);
+
+        assert.deepEqual(
+            fake.models,
+            [{ sessionId: CHILD_ID, model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' } }],
+            'the child session gets the parent model and provider',
+        );
+        assert.deepEqual(fake.prompts, [{ sessionId: CHILD_ID, text: 'dm task' }], 'the prompt still runs on the child');
+    });
+
+    test('a subagent resolves the provider for a legacy provider slash model', async () => {
+        const agent = makeAgent();
+        const stub = stubTelegram();
+        const fake = stubContended();
+        const state = await attachWatched(agent, stub.telegram);
+        state.session = { ...state.session, model: 'opencode-go/deepseek-v4.1-flash' };
+        await spawnContended(agent, stub.telegram, state, fake, 'dm task', 7);
+
+        assert.deepEqual(
+            fake.models,
+            [{ sessionId: CHILD_ID, model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' } }],
+            'the legacy provider slash form is split into provider and model',
+        );
+    });
+
+    test('a subagent resolves the provider from the model catalog', async () => {
+        const agent = makeAgent();
+        const stub = stubTelegram();
+        const fake = stubContended([], { catalog: [{ id: 'test-model', providerID: 'opencode' }] });
+        const state = await attachWatched(agent, stub.telegram);
+        await spawnContended(agent, stub.telegram, state, fake, 'dm task', 7);
+
+        assert.deepEqual(
+            fake.models,
+            [{ sessionId: CHILD_ID, model: { id: 'test-model', providerID: 'opencode' } }],
+            'the catalog supplies the missing provider id',
+        );
+    });
+
+    test('a subagent does not start when the selected model cannot be applied', async () => {
+        const agent = makeAgent();
+        const stub = stubTelegram();
+        const fake = stubContended([], { setModelResult: false });
+        const state = await attachWatched(agent, stub.telegram);
+        state.session = { ...state.session, model: JSON.stringify({ id: 'test-model', providerID: 'opencode' }) };
+        const launched = await (agent as unknown as {
+            launchSubagent: (t: unknown, o: unknown, s: unknown, task: string, a: unknown) => Promise<boolean>;
+        }).launchSubagent(stub.telegram, fake.opencode, state, 'dm task', { replyTo: null, mention: '', uid: 0, chatId: 7 });
+
+        assert.equal(launched, false, 'the spawn is refused instead of running on the wrong model');
+        assert.deepEqual(fake.deleted, [CHILD_ID], 'the orphan child session is removed');
+        assert.deepEqual(fake.prompts, [], 'no prompt is sent to the child');
+    });
+
+    test('a provider error on a subagent finishes its run and tells the lane', async () => {
+        const agent = makeAgent();
+        const stub = stubTelegram();
+        const fake = stubContended();
+        const state = await attachWatched(agent, stub.telegram);
+        const run = await spawnContended(agent, stub.telegram, state, fake, 'dm task', 7);
+        stub.calls.length = 0;
+
+        await (agent as unknown as {
+            handleServerEvent: (t: unknown, e: unknown) => Promise<void>;
+        }).handleServerEvent(stub.telegram, {
+            type: 'session.error',
+            properties: {
+                sessionID: CHILD_ID,
+                error: { message: 'Every provider serving this model trains on request data.' },
+            },
+        });
+
+        assert.equal(run.finished, true, 'the failed run is not left hanging');
+        const sends = stub.calls.filter((c) => c.op === 'send');
+        assert.ok(
+            sends.some((c) => String((c.params as Record<string, unknown>).text).includes('trains on request data')),
+            `the lane hears about the failure, got: ${JSON.stringify(sends.map((c) => c.params))}`,
+        );
+        const reset = stub.calls.find((c) => c.op === 'markup');
+        assert.ok(reset, 'the dispatch card loses its stop button');
+        assert.equal(JSON.stringify((reset.params as Record<string, unknown>).reply_markup), '{"inline_keyboard":[]}');
     });
 });

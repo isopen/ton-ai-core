@@ -13,7 +13,10 @@ import {
     truncate,
 } from '../formatter';
 import {
+    EngineKind,
     StatusCardInput,
+    ENGINE_LABELS,
+    engineErrorName,
     formatTokenShort,
     langSectionLine,
     opencodeSourceDisplay,
@@ -40,6 +43,42 @@ export const ADMIN_ONLY_MODES = '只有论坛管理员可以更改模式。';
 export const ADMIN_ONLY_SESSION_CARDS = '只有论坛管理员可以调取会话卡片。';
 export const ADMIN_ONLY_SETTINGS = '只有论坛管理员可以更改设置。';
 export const ADMIN_ONLY_MODELS = '只有论坛管理员可以更改模型。';
+export const ADMIN_ONLY_ENGINE = '只有论坛管理员可以切换引擎。';
+export const ENGINE_CARD_TITLE = `${icon('bot')} <b>代理引擎</b>`;
+export const ENGINE_CURRENT = '当前引擎';
+export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
+export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
+export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
+export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
+export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
+export const ENGINE_PROVIDER_MODELSDEV_LABEL = 'Models Dev';
+export const ENGINE_CARD_HINT = '切换会保留所有会话和设置。模型用 /models 选择。';
+export const ENGINE_MENU_HINT = '先在下方选择引擎，再选择提供商和模型。切换会保留会话和设置。';
+export const ALL_MODELS_LABEL = '全部模型';
+export const modelCount = (count: number): string => `模型：${count}`;
+export const ENGINE_ALREADY_ACTIVE = '该选项已处于活动状态。';
+export const ENGINE_NOT_READY = `${icon('warn')} 提供商未配置 — 请设置 CLOUDRU_API_KEY/GIGACHAT_API_KEY，或使用本地 Hugging Face。`;
+export const ENGINE_SWITCH_FAILED = `${icon('fail')} 无法切换引擎，请重试。`;
+export const PROVIDER_CARD_TITLE = 'DurevEngine 提供商';
+export const PROVIDER_CARD_HINT = '选择 DurevEngine 使用的模型提供商。切换提供商会保留会话和设置。';
+export const MODEL_PROVIDER_HINT = '上方按钮用于筛选模型列表；齿轮按钮用于切换 DurevEngine 后端。';
+export const MODEL_ACCESS_LABEL = '访问权限';
+export const modelAccessLine = (label: string, count: number): string =>
+    `${MODEL_ACCESS_LABEL}: <b>${escapeHtml(label)}</b> · ${count} 个模型`;
+export const OPENCODE_ACCESS_TITLE = 'OpenCode 访问权限';
+export const OPENCODE_ACCESS_HINT = 'Go — 订阅。Free — 免费模型。API — 你的 API 密钥。选择类别以筛选 /models。';
+export const CLAUDE_ACCESS_TITLE = 'ClaudeCode 访问权限';
+export const CLAUDE_ACCESS_HINT = 'Go — 订阅中的 Claude 模型。API — 使用你的 API 密钥的 Claude 模型。选择类别以筛选 /models。';
+export const PROVIDER_ALREADY_ACTIVE = '该提供商已处于激活状态。';
+export const PROVIDER_SWITCH_FAILED = `${icon('fail')} 无法切换提供商，请重试。`;
+export const PROVIDER_OPENCODE_HINT = '选择 OpenCode 访问类别：Go（订阅）、Free（免费模型）或 API（你的 API 密钥）。/models 会显示该类别。';
+export const providerListMore = (hidden: number): string => `… 还有 ${hidden} 个 — 用 /models 筛选`;
+export const providerSwitched = (label: string): string => `${icon('rocket')} 提供商已切换到 ${label}。`;
+export const engineSwitched = (kind: EngineKind): string =>
+    `${icon('rocket')} 引擎已切换为 ${ENGINE_LABELS[kind]}。`;
+export const engineSwitching = (kind: EngineKind): string =>
+    `${icon('hourglass')} 正在切换到 ${ENGINE_LABELS[kind]}…`;
 export const ACK_RATE_LIMITED = '请求受限，请稍后再试。';
 export const ACK_ON_ITS_WAY = '已收到，马上处理。';
 export const ANSWER_ALL_QUESTIONS = '请先回答所有问题。';
@@ -110,6 +149,8 @@ export const CHARS_LABEL = '字符';
 export const PLAN_LABEL = '计划';
 export const CMD_DESC_STOP = '中断当前回合';
 export const CMD_DESC_STATUS = '显示状态卡片';
+export const CMD_DESC_ENGINE = '查看或切换代理引擎';
+export const CMD_DESC_PROVIDERS = '查看或切换 DurevEngine 提供商';
 export const CMD_DESC_MODE = '运行模式与仅观察';
 export const CMD_DESC_MODELS = '列出或切换模型';
 export const CMD_DESC_SETTINGS = '实时设置卡片';
@@ -125,6 +166,8 @@ export function helpCardText(): string {
         '',
         `/stop — ${CMD_DESC_STOP}`,
         `/status — ${CMD_DESC_STATUS}`,
+        `/engine — ${CMD_DESC_ENGINE}`,
+        `/providers — ${CMD_DESC_PROVIDERS}`,
         `/mode — ${CMD_DESC_MODE}`,
         `/models — ${CMD_DESC_MODELS}`,
         `/settings — ${CMD_DESC_SETTINGS}`,
@@ -184,32 +227,35 @@ export function promptFailed(errText: string): string {
     return `${icon('fail')} 请求失败：${errText}`;
 }
 
-export function opencodeRetry(errText: string): string {
-    return `${icon('warn')} opencode 错误：${escapeHtml(errText)} — 正在重试，你的请求仍在队列中。`;
+export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} 错误：${escapeHtml(errText)} — 正在重试，你的请求仍在队列中。`;
 }
 
-export function opencodeRetryNotice(attempt: number, waitSec: number | null, text: string): string {
+export function opencodeRetryNotice(attempt: number, waitSec: number | null, text: string, engine: EngineKind = 'opencode'): string {
     const label = attempt > 0 ? `第 ${attempt} 次重试` : '重试';
     const wait = waitSec !== null && waitSec > 0 ? `，约 ${waitSec} 秒后` : '';
     const reason = text.trim() ? `：${escapeHtml(truncate(text.trim(), 400))}` : '';
-    return `${hourglassIcon()} opencode ${label}${wait}${reason}`;
+    return `${hourglassIcon()} ${engineErrorName(engine)} ${label}${wait}${reason}`;
 }
 
-export function turnStoppedByServer(reason: string): string {
-    return `${icon('warn')} opencode 停止了本轮：${escapeHtml(reason)}\n\n请再次输入以继续。`;
+export function turnStoppedByServer(reason: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} 停止了本轮：${escapeHtml(reason)}\n\n请再次输入以继续。`;
 }
 
-export function opencodeModelError(text: string): string {
-    return `${icon('warn')} opencode 错误：${escapeHtml(text)}`;
+export function opencodeModelError(text: string, engine: EngineKind = 'opencode'): string {
+    return `${icon('warn')} ${engineErrorName(engine)} 错误：${escapeHtml(text)}`;
 }
 
-export function explainModelError(text: string): string {
+export function explainModelError(text: string, engine: EngineKind = 'opencode'): string {
     const raw = text.trim();
+    const name = engineErrorName(engine);
     const has = (pattern: RegExp): boolean => pattern.test(raw);
     if (has(/FreeTierError|free tier can only be used/i)) {
-        return '提供商不接受来自 OpenCode 客户端之外的请求使用免费套餐模型。 '
-            + '代理运行的是本地 opencode 服务器，因此这些模型在这里返回 HTTP 403。 '
-            + '请选择使用自己 API 密钥的模型，或在允许免费套餐的 OpenCode 应用中运行任务。';
+        return engine === 'durevengine'
+            ? '提供商不接受外部客户端使用免费套餐模型。请选择使用自己 API 密钥的模型。'
+            : '提供商不接受来自 OpenCode 客户端之外的请求使用免费套餐模型。 '
+                + '代理运行的是本地 opencode 服务器，因此这些模型在这里返回 HTTP 403。 '
+                + '请选择使用自己 API 密钥的模型，或在允许免费套餐的 OpenCode 应用中运行任务。';
     }
     if (has(/VariantUnavailableError|Variant unavailable/i)) {
         return '会话绑定的模型变体该模型并不提供，因此本轮无法开始。 '
@@ -224,10 +270,15 @@ export function explainModelError(text: string): string {
     if (has(/context length|context_length|maximum context|too many tokens/i)) {
         return '请求已超出模型的上下文窗口。请为该主题开启新会话。';
     }
-    if (has(/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|network/i)) {
-        return '无法连接到提供商端点。请检查网络和 opencode 服务器。';
+    if (has(/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|fetch failed|failed to fetch|network/i)) {
+        return engine === 'durevengine'
+            ? '无法连接到提供商端点。请检查网络和 DurevEngine 提供商设置。'
+            : '无法连接到提供商端点。请检查网络和 opencode 服务器。';
     }
-    if (!raw) return 'opencode 未报告本轮停止的原因。';
+    if (has(/empty provider response/i)) {
+        return '模型返回了空响应，没有给出答案。请重试或在此主题中切换模型。';
+    }
+    if (!raw) return `${name} 未报告本轮停止的原因。`;
     return '模型调用因不明原因失败。';
 }
 
@@ -236,11 +287,11 @@ export function isFreeLimitError(text: string): boolean {
         || /FreeTierError|free tier can only be used/i.test(text);
 }
 
-export function modelErrorNotice(text: string): string {
+export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'): string {
     const raw = text.trim();
-    const explanation = explainModelError(raw);
+    const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\nopencode 的回复：${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} 的回复：${truncate(raw, 400)}`;
 }
 
 export function mediaUnparsed(label: string): string {
@@ -316,8 +367,9 @@ export function modeCardText(input: { build: boolean; current: string; plain: bo
     );
 }
 
-export function modelCardText(currentId: string, currentVariant: string, models?: ModelApiInfo[]): string {
-    const current = (models ?? []).find((m) => m.id === currentId);
+export function modelCardText(currentId: string, currentVariant: string, models?: ModelApiInfo[], currentProviderID = ''): string {
+    const current = (models ?? []).find((m) => m.id === currentId && (!currentProviderID || m.providerID === currentProviderID))
+        ?? (models ?? []).find((m) => m.id === currentId);
     const context = formatModelContext(current?.limit);
     const caps = current ? describeModelCapabilities(current) : [];
     const lines = [`模型：<b>${escapeHtml(currentId || '默认')}</b> — 点击切换。`];

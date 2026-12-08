@@ -88,8 +88,13 @@ function patchProbeConfig(worktreeDir: string): void {
 }
 
 export function removeProbeWorktree(repoDir: string, worktreeDir: string): void {
-    spawnSync('git', ['worktree', 'remove', '--force', resolve(worktreeDir)], { cwd: repoDir, encoding: 'utf8' });
-    spawnSync('rm', ['-rf', resolve(worktreeDir)], { encoding: 'utf8' });
+    const target = resolve(worktreeDir);
+    const repo = resolve(repoDir);
+    if (target.length < 4 || target === '/' || target === repo || target === resolve(process.env.HOME || '/')) {
+        throw new Error(`refusing to remove unsafe worktree path: ${target}`);
+    }
+    spawnSync('git', ['worktree', 'remove', '--force', target], { cwd: repo, encoding: 'utf8' });
+    spawnSync('rm', ['-rf', target], { encoding: 'utf8' });
 }
 
 export function changedFiles(worktreeDir: string): string[] {

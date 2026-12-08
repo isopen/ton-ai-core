@@ -20,6 +20,258 @@ export interface FailOutcome {
     attempt: number;
 }
 
+export type ChatPacerPriority = 'interactive' | 'background';
+export type ChatMutationClass = 'send' | 'edit';
+
+export interface ChatPacerOptions {
+    windowMs: number;
+    groupLimit: number;
+    privateLimit: number;
+    groupGapMs: number;
+    privateGapMs: number;
+    interactiveReserve: number;
+    interactiveGapMs: number;
+    methodShare: number;
+}
+
+export const CHAT_PACER_DEFAULTS: ChatPacerOptions = {
+    windowMs: 60_000,
+    groupLimit: 18,
+    privateLimit: 26,
+    groupGapMs: 1000,
+    privateGapMs: 600,
+    interactiveReserve: 0,
+    interactiveGapMs: 0,
+    methodShare: 0.75,
+};
+
+function chatPacerSleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        timer.unref?.();
+    });
+}
+
+export class TelegramChatPacer {
+    private readonly options: ChatPacerOptions;
+    private readonly stamps = new Map<string, number[]>();
+    private readonly methodStamps = new Map<string, Partial<Record<ChatMutationClass, number[]>>>();
+    private readonly penalties = new Map<string, number>();
+    private readonly queues = new Map<string, Promise<void>>();
+    private readonly pending = new Map<string, number>();
+    private readonly backgroundActive = new Map<string, number>();
+    private readonly backgroundWaiters = new Map<string, Array<() => void>>();
+    private readonly interactiveWaiting = new Map<string, number>();
+    private generation = 0;
+
+    constructor(
+        private readonly now: () => number = Date.now,
+        private readonly sleep: (ms: number) => Promise<void> = chatPacerSleep,
+        options: Partial<ChatPacerOptions> = {},
+    ) {
+        this.options = { ...CHAT_PACER_DEFAULTS, ...options };
+    }
+
+    private key(chatId: number | string): string {
+        return String(chatId).trim();
+    }
+
+    private limits(chatId: number | string): { max: number; gapMs: number } {
+        const numeric = typeof chatId === 'number' ? chatId : Number(chatId);
+        const group = Number.isFinite(numeric) && numeric < 0;
+        return group
+            ? { max: Math.max(1, this.options.groupLimit), gapMs: Math.max(0, this.options.groupGapMs) }
+            : { max: Math.max(1, this.options.privateLimit), gapMs: Math.max(0, this.options.privateGapMs) };
+    }
+
+    private limitFor(chatId: number | string, priority: ChatPacerPriority): number {
+        const max = this.limits(chatId).max;
+        if (priority === 'interactive') return max;
+        const reserve = Math.min(Math.max(0, this.options.interactiveReserve), Math.max(0, max - 1));
+        return Math.max(1, max - reserve);
+    }
+
+    private recent(key: string, now: number): number[] {
+        const list = (this.stamps.get(key) ?? []).filter((at) => now - at < this.options.windowMs);
+        if (list.length === 0) this.stamps.delete(key);
+        else this.stamps.set(key, list);
+        return list;
+    }
+
+    private recentMethod(key: string, method: ChatMutationClass, now: number): number[] {
+        const bucket = this.methodStamps.get(key);
+        const list = (bucket?.[method] ?? []).filter((at) => now - at < this.options.windowMs);
+        if (list.length === 0) {
+            if (!bucket) return list;
+            delete bucket[method];
+            if (!bucket.send && !bucket.edit) this.methodStamps.delete(key);
+            return list;
+        }
+        if (bucket) bucket[method] = list;
+        return list;
+    }
+
+    private methodCeiling(chatId: number | string, method: ChatMutationClass): number | null {
+        const share = Math.min(1, Math.max(0.5, this.options.methodShare));
+        if (share >= 1) return null;
+        return Math.max(1, Math.floor(this.limits(chatId).max * share));
+    }
+
+    private record(key: string, method: ChatMutationClass | undefined, now: number): void {
+        const recent = this.recent(key, now);
+        recent.push(now);
+        this.stamps.set(key, recent);
+        if (!method) return;
+        const bucket = this.methodStamps.get(key) ?? {};
+        const list = (bucket[method] ?? []).filter((at) => now - at < this.options.windowMs);
+        list.push(now);
+        bucket[method] = list;
+        this.methodStamps.set(key, bucket);
+    }
+
+    delayMs(chatId: number | string, priority: ChatPacerPriority = 'background', method?: ChatMutationClass): number {
+        const key = this.key(chatId);
+        if (!key) return 0;
+        const now = this.now();
+        const { gapMs } = this.limits(chatId);
+        const gap = priority === 'interactive' && this.options.interactiveGapMs > 0
+            ? Math.min(gapMs, this.options.interactiveGapMs)
+            : gapMs;
+        const max = this.limitFor(chatId, priority);
+        const recent = this.recent(key, now);
+        let wait = Math.max(0, (this.penalties.get(key) ?? 0) - now);
+        const last = recent.at(-1);
+        if (last !== undefined) wait = Math.max(wait, last + gap - now);
+        if (recent.length >= max) wait = Math.max(wait, recent[0] + this.options.windowMs - now);
+        if (priority === 'background' && method) {
+            const ceiling = this.methodCeiling(chatId, method);
+            if (ceiling !== null) {
+                const forMethod = this.recentMethod(key, method, now);
+                if (forMethod.length >= ceiling) wait = Math.max(wait, forMethod[0] + this.options.windowMs - now);
+            }
+        }
+        return Math.max(0, Math.round(wait));
+    }
+
+    async wait(chatId: number | string, priority: ChatPacerPriority = 'background', method?: ChatMutationClass): Promise<void> {
+        const key = this.key(chatId);
+        if (!key) return;
+        this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+        try {
+            if (priority === 'background') await this.acquireBackground(key, chatId);
+            else this.interactiveWaiting.set(key, (this.interactiveWaiting.get(key) ?? 0) + 1);
+            await this.enqueue(key, chatId, priority, method);
+        } finally {
+            if (priority === 'background') this.releaseBackground(key);
+            else this.releaseInteractive(key);
+            const left = (this.pending.get(key) ?? 1) - 1;
+            if (left > 0) this.pending.set(key, left);
+            else this.pending.delete(key);
+        }
+    }
+
+    private async enqueue(key: string, chatId: number | string, priority: ChatPacerPriority, method?: ChatMutationClass): Promise<void> {
+        const generation = this.generation;
+        const previous = this.queues.get(key) ?? Promise.resolve();
+        const run = previous.then(async () => {
+            for (;;) {
+                if (generation !== this.generation) return;
+                const delay = this.delayMs(chatId, priority, method);
+                if (delay <= 0) break;
+                await this.sleep(delay);
+            }
+            if (generation !== this.generation) return;
+            const now = this.now();
+            this.record(key, method, now);
+            if ((this.penalties.get(key) ?? 0) <= now) this.penalties.delete(key);
+        });
+        const tail = run.then(() => undefined, () => undefined);
+        this.queues.set(key, tail);
+        try {
+            await run;
+        } finally {
+            if (this.queues.get(key) === tail) this.queues.delete(key);
+        }
+    }
+
+    private async acquireBackground(key: string, chatId: number | string): Promise<void> {
+        for (;;) {
+            while ((this.backgroundActive.get(key) ?? 0) > 0 || (this.interactiveWaiting.get(key) ?? 0) > 0) {
+                await new Promise<void>((resolve) => {
+                    const waiters = this.backgroundWaiters.get(key) ?? [];
+                    waiters.push(resolve);
+                    this.backgroundWaiters.set(key, waiters);
+                });
+            }
+            const delay = this.delayMs(chatId, 'background');
+            if (delay <= 0) break;
+            await this.sleep(delay);
+        }
+        this.backgroundActive.set(key, 1);
+    }
+
+    private releaseBackground(key: string): void {
+        if ((this.backgroundActive.get(key) ?? 0) > 0) this.backgroundActive.set(key, 0);
+        this.admitBackground(key);
+    }
+
+    private releaseInteractive(key: string): void {
+        const left = (this.interactiveWaiting.get(key) ?? 1) - 1;
+        if (left > 0) {
+            this.interactiveWaiting.set(key, left);
+            return;
+        }
+        this.interactiveWaiting.delete(key);
+        this.admitBackground(key);
+    }
+
+    private admitBackground(key: string): void {
+        if ((this.backgroundActive.get(key) ?? 0) > 0) return;
+        if ((this.interactiveWaiting.get(key) ?? 0) > 0) return;
+        const waiters = this.backgroundWaiters.get(key);
+        if (!waiters || waiters.length === 0) return;
+        const next = waiters.shift();
+        if (waiters.length === 0) this.backgroundWaiters.delete(key);
+        next?.();
+    }
+
+    backlog(chatId: number | string): number {
+        const key = this.key(chatId);
+        if (!key) return 0;
+        return this.pending.get(key) ?? 0;
+    }
+
+    noteRateLimit(chatId: number | string, retryAfterSec: number): number {
+        const key = this.key(chatId);
+        if (!key) return 0;
+        const waitSec = Number.isFinite(retryAfterSec) ? Math.max(0, Math.round(retryAfterSec)) : 0;
+        const until = this.now() + waitSec * 1000 + 500;
+        this.penalties.set(key, Math.max(until, this.penalties.get(key) ?? 0));
+        return waitSec;
+    }
+
+    penaltyMsLeft(chatId: number | string): number {
+        const key = this.key(chatId);
+        if (!key) return 0;
+        return Math.max(0, (this.penalties.get(key) ?? 0) - this.now());
+    }
+
+    reset(): void {
+        this.generation += 1;
+        for (const waiters of this.backgroundWaiters.values()) {
+            for (const resolve of waiters) resolve();
+        }
+        this.backgroundWaiters.clear();
+        this.backgroundActive.clear();
+        this.interactiveWaiting.clear();
+        this.stamps.clear();
+        this.methodStamps.clear();
+        this.penalties.clear();
+        this.queues.clear();
+        this.pending.clear();
+    }
+}
+
 export class TelegramRateGovernor {
     private tokens = new Map<string, number>();
     private penaltyUntil = new Map<string, number>();
@@ -58,7 +310,8 @@ export class TelegramRateGovernor {
     }
 
     note429(scope: string, retryAfterSec: number, marginMs = 1000): number {
-        const until = this.now() + Math.max(0, retryAfterSec) * 1000 + marginMs;
+        const wait = Number.isFinite(retryAfterSec) ? Math.max(0, retryAfterSec) : 0;
+        const until = this.now() + wait * 1000 + marginMs;
         this.penaltyUntil.set(scope, Math.max(until, this.penaltyUntil.get(scope) ?? 0));
         return until;
     }

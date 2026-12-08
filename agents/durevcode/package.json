@@ -5,12 +5,19 @@
   "main": "index.js",
   "scripts": {
     "start": "npx ts-node index.ts",
+    "install:bridge": "node scripts/install-bridge.cjs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "author": "testertesterov",
   "license": "Boost Software License 1.0",
   "dependencies": {
+    "@ton-ai/claudecode": "*",
+    "@ton-ai/cloudru": "*",
     "@ton-ai/core": "*",
+    "@ton-ai/durevengine": "*",
+    "@ton-ai/gigachat": "*",
+    "@ton-ai/huggingface": "*",
+    "@ton-ai/modelsdev": "*",
     "@ton-ai/opencode": "*",
     "@ton-ai/telegram-bot-api": "*",
     "@ton-ai/tmd": "*",

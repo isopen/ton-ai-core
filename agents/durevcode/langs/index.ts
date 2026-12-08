@@ -5,6 +5,7 @@ import {
     escapeHtml,
     formatModelContext,
     icon,
+    modelCallbackKey,
     modelVariantIds,
     truncate,
 } from '../formatter';
@@ -40,6 +41,18 @@ export function opencodeSourceDisplay(baseUrl: string): string {
     return trimmed || 'unknown';
 }
 
+export type EngineKind = 'durevengine' | 'opencode' | 'claudecode';
+
+export const ENGINE_LABELS: Record<EngineKind, string> = {
+    durevengine: 'DurevEngine',
+    opencode: 'OpenCode',
+    claudecode: 'ClaudeCode',
+};
+
+export function engineErrorName(engine: EngineKind): string {
+    return ENGINE_LABELS[engine];
+}
+
 export function answerLeadHtml(mention: string, uid?: number): string {
     return uid !== undefined && uid > 0
         ? `<a href="tg://user?id=${uid}">${escapeHtml(mention)}</a>`
@@ -50,10 +63,15 @@ export function transcriptEcho(text: string): string {
     return `${icon('chat')} ${escapeHtml(text)}`;
 }
 
-export function modelCardEntries(models: ModelApiInfo[], currentId: string): ModelApiInfo[] {
+function sameModel(model: ModelApiInfo, currentId: string, currentProviderID: string): boolean {
+    if (model.id !== currentId) return false;
+    return !currentProviderID || model.providerID === currentProviderID;
+}
+
+export function modelCardEntries(models: ModelApiInfo[], currentId: string, currentProviderID = ''): ModelApiInfo[] {
     const cappedModels = models.slice(0, 19);
-    if (currentId && !cappedModels.some((m) => m.id === currentId)) {
-        const currentModel = models.find((m) => m.id === currentId);
+    if (currentId && !cappedModels.some((m) => sameModel(m, currentId, currentProviderID))) {
+        const currentModel = models.find((m) => sameModel(m, currentId, currentProviderID));
         if (currentModel) cappedModels.push(currentModel);
     }
     return cappedModels;
@@ -63,27 +81,50 @@ export function modelCardMarkup(
     models: ModelApiInfo[],
     currentId: string,
     currentVariant: string,
+    currentProviderID = '',
+    duplicateIds: ReadonlySet<string> = new Set<string>(),
 ): InlineKeyboardMarkup {
+    let markedCurrent = false;
     const label = (m: ModelApiInfo) => {
-        const prefix = m.id === currentId ? `${EMOJI.check} ` : '';
+        const isCurrent = !markedCurrent && sameModel(m, currentId, currentProviderID);
+        if (isCurrent) markedCurrent = true;
+        const prefix = isCurrent ? `${EMOJI.check} ` : '';
         const context = formatModelContext(m.limit);
-        const base = truncate(m.name || m.id, context ? 28 : 40);
-        return context ? `${prefix}${base} · ${context}` : `${prefix}${base}`;
+        const provider = duplicateIds.has(m.id) && m.providerID ? ` · ${m.providerID}` : '';
+        const base = truncate(m.name || m.id, Math.max(8, (context ? 28 : 40) - provider.length));
+        return context ? `${prefix}${base}${provider} · ${context}` : `${prefix}${base}${provider}`;
     };
-    const cappedModels = modelCardEntries(models, currentId);
+    const cappedModels = modelCardEntries(models, currentId, currentProviderID);
     const rows: InlineKeyboardMarkup['inline_keyboard'] = cappedModels.map((m) => [{
         text: label(m),
-        callback_data: `model:${m.id}`,
+        callback_data: `modelp:${modelCallbackKey(m.providerID, m.id)}`,
     }]);
-    const current = cappedModels.find((m) => m.id === currentId);
+    const current = cappedModels.find((m) => sameModel(m, currentId, currentProviderID));
     const variants = current ? modelVariantIds(current) : [];
     if (variants.length > 0) {
-        rows.push(variants.map((variant) => ({
+        const buttons = variants.map((variant) => ({
             text: variant === currentVariant ? `${EMOJI.check} ${variant}` : variant,
             callback_data: `modelvariant:${variant}`,
-        })));
+        }));
+        rows.push(...variantButtonRows(buttons));
     }
     return { inline_keyboard: rows };
+}
+
+const VARIANT_ROW_BUDGET = 24;
+
+function variantButtonRows(
+    buttons: InlineKeyboardMarkup['inline_keyboard'][number],
+): InlineKeyboardMarkup['inline_keyboard'] {
+    if (buttons.length <= 1) return buttons.length === 1 ? [buttons] : [];
+    const width = buttons.reduce((sum, button) => sum + button.text.length, 0) + (buttons.length - 1) * 2;
+    if (width <= VARIANT_ROW_BUDGET) return [buttons];
+    const size = Math.ceil(buttons.length / 2);
+    const rows: InlineKeyboardMarkup['inline_keyboard'] = [];
+    for (let index = 0; index < buttons.length; index += size) {
+        rows.push(buttons.slice(index, index + size));
+    }
+    return rows;
 }
 
 export interface StatusCardVoiceStats {
