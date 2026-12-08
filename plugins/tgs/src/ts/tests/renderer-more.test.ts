@@ -590,4 +590,41 @@ describe('renderFrame deep coverage', () => {
             (globalThis as any).createImageBitmap = realCreateImageBitmap;
         }
     });
+
+    it('survives a cyclic precomp asset reference', () => {
+        const c = render({
+            layers: [{
+                ind: 0, ty: 0, refId: 'A', ip: 0, op: 180,
+                ks: {
+                    o: { a: 0, k: 100 }, r: { a: 0, k: 0 },
+                    p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] },
+                },
+            }],
+            assets: [{ id: 'A', layers: [{ ind: 1, ty: 0, refId: 'A' }] }],
+        });
+        expect(c.ctx.fills).toEqual([]);
+    });
+
+    it('maps precomp child frames through timeRemap', () => {
+        const child = {
+            ind: 1, ty: 4, ip: 0, op: 15,
+            ks: {
+                o: { a: 0, k: 100 }, r: { a: 0, k: 0 },
+                p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] },
+            },
+            shapes: [RECT, FILL_RED],
+        };
+        const root = {
+            ind: 0, ty: 0, refId: 'A', ip: 0, op: 180,
+            tm: { a: 1, k: [{ t: 0, s: [0] }, { t: 30, s: [1] }] },
+            ks: {
+                o: { a: 0, k: 100 }, r: { a: 0, k: 0 },
+                p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] },
+            },
+        };
+        const early = render({ layers: [root], assets: [{ id: 'A', layers: [child] }] }, { frame: 0 });
+        const late = render({ layers: [root], assets: [{ id: 'A', layers: [child] }] }, { frame: 20 });
+        expect(early.ctx.fills).toContain('rgba(255,0,0,1)');
+        expect(late.ctx.fills).toEqual([]);
+    });
 });

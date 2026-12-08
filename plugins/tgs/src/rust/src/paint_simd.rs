@@ -810,7 +810,7 @@ mod simd {
         let cr = col & 0xff;
         let cg = (col >> 8) & 0xff;
         let cb = (col >> 16) & 0xff;
-        if n < 8 {
+        if n < 4 {
             let mut p = 0usize;
             while p < n {
                 let cov8 = u32::from(*cov.add(p));

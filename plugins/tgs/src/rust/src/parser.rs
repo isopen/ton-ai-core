@@ -8,7 +8,7 @@ use crate::types::{
 };
 use crate::json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type ParseError = crate::TgsError;
 
@@ -22,7 +22,7 @@ const DEFAULT_CACHE_SIZE: f64 = 10.0;
 
 struct ModelCache {
     size: f64,
-    map: HashMap<String, ParsedAnimation>,
+    map: HashMap<String, Arc<ParsedAnimation>>,
     order: VecDeque<String>,
 }
 
@@ -46,7 +46,7 @@ pub fn configure_model_cache_size(size: f64) {
     }
 }
 
-fn cache_touch(guard: &mut ModelCache, key: &str) -> Option<ParsedAnimation> {
+fn cache_touch(guard: &mut ModelCache, key: &str) -> Option<Arc<ParsedAnimation>> {
     let existing = guard.map.get(key)?.clone();
     guard.map.remove(key);
     guard.order.retain(|k| k != key);
@@ -55,12 +55,12 @@ fn cache_touch(guard: &mut ModelCache, key: &str) -> Option<ParsedAnimation> {
     Some(existing)
 }
 
-fn cache_get_value(key: &str) -> Option<ParsedAnimation> {
+fn cache_get_value(key: &str) -> Option<Arc<ParsedAnimation>> {
     let guard = model_cache().lock().unwrap();
     guard.map.get(key).cloned()
 }
 
-fn cache_put(key: &str, value: ParsedAnimation) {
+fn cache_put(key: &str, value: Arc<ParsedAnimation>) {
     let mut guard = model_cache().lock().unwrap();
     let size = guard.size;
     if size <= 0.0 {
@@ -746,7 +746,7 @@ fn parse_animation(data: &mut JsonValue) -> ParsedAnimation {
 }
 
 
-pub fn parse_tgs(json: &str, options: Option<ParseOptions>) -> Result<ParsedAnimation, ParseError> {
+pub fn parse_tgs_shared(json: &str, options: Option<ParseOptions>) -> Result<Arc<ParsedAnimation>, ParseError> {
     let opts_key = options
         .as_ref()
         .and_then(|o| o.key.clone())
@@ -760,11 +760,15 @@ pub fn parse_tgs(json: &str, options: Option<ParseOptions>) -> Result<ParsedAnim
     if !layers_ok {
         return Err(crate::TgsError("TGS has no layers".to_string()));
     }
+    let animation = Arc::new(animation);
     if let Some(key) = &opts_key {
         cache_put(key, animation.clone());
-        return Ok(animation.clone());
     }
     Ok(animation)
+}
+
+pub fn parse_tgs(json: &str, options: Option<ParseOptions>) -> Result<ParsedAnimation, ParseError> {
+    parse_tgs_shared(json, options).map(Arc::unwrap_or_clone)
 }
 
 pub fn parse_tgs_lex(json: &str, options: Option<ParseOptions>) -> Result<ParsedAnimation, ParseError> {
@@ -786,15 +790,15 @@ fn build_animation(mut data: JsonValue, options: Option<ParseOptions>) -> Result
         .filter(|k| !k.is_empty());
     if let Some(key) = &opts_key {
         if let Some(cached) = cache_get_value(key) {
-            return Ok(cached);
+            return Ok(Arc::unwrap_or_clone(cached));
         }
     }
     let animation = parse_animation(&mut data);
+    let animation = Arc::new(animation);
     if let Some(key) = &opts_key {
         cache_put(key, animation.clone());
-        return Ok(animation.clone());
     }
-    Ok(animation)
+    Ok(Arc::unwrap_or_clone(animation))
 }
 
 fn parse_json_value(json: &str) -> Result<JsonValue, crate::TgsError> {
@@ -1009,8 +1013,8 @@ mod cache_tests {
 
     static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-    fn new_anim(n: f64) -> ParsedAnimation {
-        ParsedAnimation { width: n, ..Default::default() }
+    fn new_anim(n: f64) -> std::sync::Arc<ParsedAnimation> {
+        std::sync::Arc::new(ParsedAnimation { width: n, ..Default::default() })
     }
 
     fn serial<T>(f: impl FnOnce() -> T) -> T {
@@ -1072,6 +1076,24 @@ mod cache_tests {
             assert!(!guard.map.contains_key("ut-p1"));
             assert!(guard.map.contains_key("ut-p2"));
             drop(guard);
+            configure_model_cache_size(10.0);
+        })
+    }
+
+    #[test]
+    fn shared_parse_reuses_cached_model() {
+        serial(|| {
+            configure_model_cache_size(2.0);
+            let json = r#"{"layers":[],"w":10}"#;
+            let opts = || {
+                Some(super::ParseOptions {
+                    key: Some("ut-shared".to_string()),
+                    cache: true,
+                })
+            };
+            let a = super::parse_tgs_shared(json, opts()).unwrap();
+            let b = super::parse_tgs_shared(json, opts()).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
             configure_model_cache_size(10.0);
         })
     }

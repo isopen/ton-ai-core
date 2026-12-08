@@ -1,8 +1,15 @@
 use crate::render::RenderInstance;
 
+#[cfg(target_arch = "wasm32")]
+use core::arch::wasm32::{
+    i8x16_shuffle, u8x16_extract_lane, u32x4_min, u32x4_mul, u32x4_replace_lane, u32x4_shl,
+    u32x4_shr, u32x4_splat, v128_and, v128_load, v128_or, v128_store, v128,
+};
+
 struct RenderSlot {
     inst: RenderInstance,
     pix: crate::rast::PixBuf,
+    straight: Vec<u8>,
 }
 
 static mut SLOTS: Option<Vec<Option<RenderSlot>>> = None;
@@ -60,18 +67,18 @@ fn key_from(ptr: u32, len: u32) -> Option<String> {
     json_from(ptr, len).map(|s| s.to_string())
 }
 
-fn parse_model(json: &str, key: Option<&str>, cache: bool) -> Result<crate::types::ParsedAnimation, String> {
+fn parse_model(json: &str, key: Option<&str>, cache: bool) -> Result<std::sync::Arc<crate::types::ParsedAnimation>, String> {
     let opts = Some(crate::ParseOptions { key: key.map(|s| s.to_string()), cache });
-    crate::parse_tgs(json, opts).map_err(|e| e.0)
+    crate::parse_tgs_shared(json, opts).map_err(|e| e.0)
 }
 
-fn parse_and_render(json: &str) -> Option<RenderSlot> {
-    match parse_model(json, None, false) {
+fn parse_and_render(json: &str, key: Option<&str>) -> Option<RenderSlot> {
+    match parse_model(json, key, key.is_some()) {
         Ok(anim) => {
-            let inst = RenderInstance::new(anim);
+            let inst = RenderInstance::new_shared(anim);
             let pix = crate::rast::PixBuf::new(0, 0)?;
             crate::cov_cache::seed_commit();
-            Some(RenderSlot { inst, pix })
+            Some(RenderSlot { inst, pix, straight: Vec::new() })
         }
         Err(_) => None,
     }
@@ -104,6 +111,90 @@ const SER_FAIL: &str = "tgs serialize failed";
 const PARSE_FAIL: &str = "tgs parse failed";
 const BAD_SIZE: &str = "tgs render: bad size";
 const BAD_HANDLE: &str = "tgs render: bad handle";
+
+const fn unpremul_inv() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        table[a] = ((2 * 255u64 * 65536 + a as u64) / (2 * a as u64)) as u32;
+        a += 1;
+    }
+    table
+}
+
+static UNPREMUL_INV: [u32; 256] = unpremul_inv();
+
+fn unpremul_tail(src: &[u8], dst: &mut [u8]) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = s[3];
+        if a == 0 {
+            d[0] = 0;
+            d[1] = 0;
+            d[2] = 0;
+            d[3] = 0;
+        } else if a == 255 {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 255;
+        } else {
+            let f = UNPREMUL_INV[a as usize];
+            d[0] = (((s[0] as u32 * f) >> 16).min(255)) as u8;
+            d[1] = (((s[1] as u32 * f) >> 16).min(255)) as u8;
+            d[2] = (((s[2] as u32 * f) >> 16).min(255)) as u8;
+            d[3] = a;
+        }
+    }
+}
+
+fn unpremultiply(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let n = src.len().min(dst.len());
+        let zero = u32x4_splat(0);
+        let mut i = 0;
+        unsafe {
+            while i + 16 <= n {
+                let v = v128_load(src.as_ptr().add(i) as *const v128);
+                let a0 = u8x16_extract_lane::<3>(v) as usize;
+                let a1 = u8x16_extract_lane::<7>(v) as usize;
+                let a2 = u8x16_extract_lane::<11>(v) as usize;
+                let a3 = u8x16_extract_lane::<15>(v) as usize;
+                let binary = (a0 == 0 || a0 == 255)
+                    && (a1 == 0 || a1 == 255)
+                    && (a2 == 0 || a2 == 255)
+                    && (a3 == 0 || a3 == 255);
+                let out = if binary {
+                    let mask = i8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(v, v);
+                    v128_and(v, mask)
+                } else {
+                    let a = i8x16_shuffle::<3, 16, 16, 16, 7, 16, 16, 16, 11, 16, 16, 16, 15, 16, 16, 16>(v, zero);
+                    let mut f = zero;
+                    f = u32x4_replace_lane::<0>(f, UNPREMUL_INV[a0]);
+                    f = u32x4_replace_lane::<1>(f, UNPREMUL_INV[a1]);
+                    f = u32x4_replace_lane::<2>(f, UNPREMUL_INV[a2]);
+                    f = u32x4_replace_lane::<3>(f, UNPREMUL_INV[a3]);
+                    let r = i8x16_shuffle::<0, 16, 16, 16, 4, 16, 16, 16, 8, 16, 16, 16, 12, 16, 16, 16>(v, zero);
+                    let g = i8x16_shuffle::<1, 16, 16, 16, 5, 16, 16, 16, 9, 16, 16, 16, 13, 16, 16, 16>(v, zero);
+                    let b = i8x16_shuffle::<2, 16, 16, 16, 6, 16, 16, 16, 10, 16, 16, 16, 14, 16, 16, 16>(v, zero);
+                    let max = u32x4_splat(255);
+                    let rr = u32x4_min(u32x4_shr(u32x4_mul(r, f), 16), max);
+                    let gg = u32x4_min(u32x4_shr(u32x4_mul(g, f), 16), max);
+                    let bb = u32x4_min(u32x4_shr(u32x4_mul(b, f), 16), max);
+                    v128_or(
+                        v128_or(rr, u32x4_shl(gg, 8)),
+                        v128_or(u32x4_shl(bb, 16), u32x4_shl(a, 24)),
+                    )
+                };
+                v128_store(dst.as_mut_ptr().add(i) as *mut v128, out);
+                i += 16;
+            }
+        }
+        unpremul_tail(&src[i..n], &mut dst[i..n]);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    unpremul_tail(src, dst);
+}
 
 #[no_mangle]
 pub extern "C" fn tgs_alloc(len: u32) -> u64 {
@@ -194,7 +285,7 @@ pub extern "C" fn tgs_measure(ptr: u32, len: u32) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn tgs_render_new(ptr: u32, len: u32, w: u32, h: u32) -> u32 {
+pub extern "C" fn tgs_render_new(ptr: u32, len: u32, w: u32, h: u32, key_ptr: u32, key_len: u32) -> u32 {
     let json = match json_from(ptr, len) {
         Some(s) => s,
         None => {
@@ -202,6 +293,7 @@ pub extern "C" fn tgs_render_new(ptr: u32, len: u32, w: u32, h: u32) -> u32 {
             return 0;
         }
     };
+    let key = key_from(key_ptr, key_len);
     if w.max(1).checked_mul(h.max(1)).and_then(|x| x.checked_mul(4)).is_none() {
         set_err(BAD_SIZE);
         return 0;
@@ -215,7 +307,7 @@ pub extern "C" fn tgs_render_new(ptr: u32, len: u32, w: u32, h: u32) -> u32 {
             break;
         }
     }
-    match parse_and_render(json) {
+    match parse_and_render(json, key.as_deref()) {
         Some(slot) => match idx {
             Some(i) => {
                 slots[i] = Some(slot);
@@ -250,6 +342,41 @@ pub extern "C" fn tgs_render(handle: u32, frame: f64, w: u32, h: u32) -> u64 {
     }
     slot.inst.render_frame_into(&mut slot.pix, frame);
     pack(slot.pix.data().as_ptr() as usize, slot.pix.data().len() as u32)
+}
+
+fn render_straight_raw(handle: u32, frame: f64, w: u32, h: u32) -> u64 {
+    let Some(slot) = take_slot(handle as usize) else {
+        set_err(BAD_HANDLE);
+        return 0;
+    };
+    let w = w.max(1);
+    let h = h.max(1);
+    if slot.pix.width() != w || slot.pix.height() != h {
+        match crate::rast::PixBuf::new(w, h) {
+            Some(pix) => slot.pix = pix,
+            None => {
+                set_err(BAD_SIZE);
+                return 0;
+            }
+        }
+    }
+    slot.inst.render_frame_into(&mut slot.pix, frame);
+    let len = slot.pix.data().len();
+    if slot.straight.len() != len {
+        slot.straight.resize(len, 0);
+    }
+    unpremultiply(slot.pix.data(), &mut slot.straight);
+    pack(slot.straight.as_ptr() as usize, len as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn tgs_render_straight(handle: u32, frame: f64, w: u32, h: u32) -> u64 {
+    render_straight_raw(handle, frame, w, h)
+}
+
+#[no_mangle]
+pub extern "C" fn tgs_render_straight_ptr(handle: u32, frame: f64, w: u32, h: u32) -> u32 {
+    (render_straight_raw(handle, frame, w, h) & 0xffff_ffff) as u32
 }
 
 #[no_mangle]

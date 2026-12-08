@@ -1426,49 +1426,51 @@ function renderPrecomp(
         layerClip = intersectRect(clipRect, rectOf(bx, by, bw, bh));
     }
     if (!layerClip) return;
+    if (precompDepth >= MAX_PRECOMP_DEPTH) return;
 
     const complexContent = children.length > 1;
     const childAlpha = complexContent ? 1 : opacity;
 
-    if (!vCompare(opacity, 1) && complexContent) {
-        const w = Math.max(1, Math.ceil(layerClip.w));
-        const h = Math.max(1, Math.ceil(layerClip.h));
-        const buf = getBuffer(w, h, 'precomp#' + precompDepth);
-        const bctx = buf.getContext('2d')!;
-        bctx.setTransform(1, 0, 0, 1, 0, 0);
-        bctx.clearRect(0, 0, w, h);
-        bctx.save();
-        bctx.beginPath();
-        bctx.rect(0, 0, w, h);
-        bctx.clip();
-        precompDepth++;
-        try {
+    precompDepth++;
+    try {
+        if (!vCompare(opacity, 1) && complexContent) {
+            const w = Math.max(1, Math.ceil(layerClip.w));
+            const h = Math.max(1, Math.ceil(layerClip.h));
+            const buf = getBuffer(w, h, 'precomp#' + precompDepth);
+            const bctx = buf.getContext('2d')!;
+            bctx.setTransform(1, 0, 0, 1, 0, 0);
+            bctx.clearRect(0, 0, w, h);
+            bctx.save();
+            bctx.beginPath();
+            bctx.rect(0, 0, w, h);
+            bctx.clip();
             renderCompLayers(
                 bctx, children, mappedFrame,
                 matMul(matTranslate(-layerClip.x, -layerClip.y), m),
                 childAlpha, rectOf(0, 0, w, h), assets, anim, layerOrder, hiddenLayers,
             );
-        } finally {
-            precompDepth--;
+            bctx.restore();
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.globalAlpha = opacity;
+            ctx.drawImage(buf, layerClip.x, layerClip.y);
+            ctx.restore();
+            return;
         }
-        bctx.restore();
+
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.globalAlpha = opacity;
-        ctx.drawImage(buf, layerClip.x, layerClip.y);
+        ctx.beginPath();
+        ctx.rect(layerClip.x, layerClip.y, layerClip.w, layerClip.h);
+        ctx.clip();
+        renderCompLayers(ctx, children, mappedFrame, m, childAlpha, layerClip, assets, anim, layerOrder, hiddenLayers);
         ctx.restore();
-        return;
+    } finally {
+        precompDepth--;
     }
-
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.beginPath();
-    ctx.rect(layerClip.x, layerClip.y, layerClip.w, layerClip.h);
-    ctx.clip();
-    renderCompLayers(ctx, children, mappedFrame, m, childAlpha, layerClip, assets, anim, layerOrder, hiddenLayers);
-    ctx.restore();
 }
 
+const MAX_PRECOMP_DEPTH = 32;
 let precompDepth = 0;
 
 const imageBitmaps = new Map<string, ImageBitmap | null>();

@@ -70,6 +70,13 @@ function readResp(v) {
 }
 
 function setExports(ex) {
+    if (wasm && ex !== wasm) {
+        for (const b of inPool) {
+            if (b && b.ptr) {
+                try { wasm.tgs_free(b.ptr, b.cap); } catch { }
+            }
+        }
+    }
     wasm = ex;
     memory = ex.memory;
     decoder = new TextDecoder('utf-8');
@@ -146,13 +153,15 @@ export function measure_parse_parts(json) {
 }
 
 export class TgsRender {
-    constructor(json, w, h) {
+    constructor(json, w, h, key) {
         ensureReady();
         const j = writeString(String(json), 0);
+        const k = key ? writeString(String(key), 1) : { ptr: 0, len: 0 };
         try {
-            this._handle = wasm.tgs_render_new(j.ptr, j.len, w >>> 0, h >>> 0);
+            this._handle = wasm.tgs_render_new(j.ptr, j.len, w >>> 0, h >>> 0, k.ptr, k.len);
         } finally {
             freeString(j);
+            freeString(k);
         }
         if (!this._handle) {
             const e = unpack(wasm.tgs_err());
@@ -167,8 +176,8 @@ export class TgsRender {
         this._len = 0;
     }
 
-    render(frame, w, h) {
-        const r = wasm.tgs_render(this._handle, frame, w >>> 0, h >>> 0);
+    _renderCall(fn, frame, w, h) {
+        const r = fn(this._handle, frame, w >>> 0, h >>> 0);
         const out = unpack(r);
         if (!out) {
             const e = unpack(wasm.tgs_err());
@@ -183,8 +192,38 @@ export class TgsRender {
         this._len = out.len;
     }
 
+    render(frame, w, h) {
+        this._renderCall(wasm.tgs_render, frame, w, h);
+    }
+
+    renderStraight(frame, w, h) {
+        const wi = Math.max(1, w >>> 0);
+        const hi = Math.max(1, h >>> 0);
+        if (typeof wasm.tgs_render_straight_ptr === 'function') {
+            const ptr = wasm.tgs_render_straight_ptr(this._handle, frame, wi, hi);
+            if (!ptr) {
+                const e = unpack(wasm.tgs_err());
+                if (e) {
+                    const m = readString(e.ptr, e.len);
+                    freeString(e);
+                    fail(m);
+                }
+                fail('tgs render failed');
+            }
+            this._ptr = ptr;
+            this._len = wi * hi * 4;
+            return;
+        }
+        this._renderCall(wasm.tgs_render_straight, frame, w, h);
+    }
+
     frame_bytes(frame, w, h) {
         this.render(frame, w, h);
+        return copyBytes(this._ptr, this._len);
+    }
+
+    frame_bytes_straight(frame, w, h) {
+        this.renderStraight(frame, w, h);
         return copyBytes(this._ptr, this._len);
     }
 

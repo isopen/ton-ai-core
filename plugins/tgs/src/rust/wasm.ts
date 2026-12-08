@@ -7,7 +7,9 @@ const log = getLogger('tgs-rust');
 
 export type TgsWasmRender = {
     render: (frame: number, w: number, h: number) => void;
+    renderStraight?: (frame: number, w: number, h: number) => void;
     frame_bytes: (frame: number, w: number, h: number) => Uint8Array;
+    frame_bytes_straight?: (frame: number, w: number, h: number) => Uint8Array;
     data_ptr: () => number;
     data_len: () => number;
     in_frame: () => number;
@@ -17,7 +19,7 @@ export type TgsWasmRender = {
 };
 
 export type TgsWasmRenderClass = {
-    new (json: string, w: number, h: number): TgsWasmRender;
+    new (json: string, w: number, h: number, key?: string): TgsWasmRender;
 };
 
 type TgsWasmModule = {
@@ -51,7 +53,6 @@ export function isTgsWasmSimd(): boolean {
     return wasmModule !== null && wasmSimd;
 }
 
-// v128.load probe module per wasm SIMD proposal spec.
 const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 86, 1, 4, 127, 1, 124, 11]);
 
 export function isWasmSimdSupported(): boolean {
@@ -143,11 +144,11 @@ export function isTgsNativeRenderActive(): boolean {
     return getWasmTgsRenderClass() !== null;
 }
 
-export function wasmCreateTgsRender(json: string, w: number, h: number): TgsWasmRender | null {
+export function wasmCreateTgsRender(json: string, w: number, h: number, key?: string): TgsWasmRender | null {
     const Cls = getWasmTgsRenderClass();
     if (!Cls) return null;
     try {
-        return new Cls(json, w, h);
+        return new Cls(json, w, h, key);
     } catch (e) {
         log.info('tgs-rust render create failed (' + (e instanceof Error ? e.message : String(e)).slice(0, 120) + ')');
         return null;

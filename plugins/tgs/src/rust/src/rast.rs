@@ -1134,7 +1134,7 @@ fn replay_cov(
                     }
                     unsafe {
                         let p = dst.data.as_mut_ptr().add(y * stride + x0s * 4);
-                        if len < 8 {
+                        if len < 4 {
                             crate::paint_simd::solid_span_small(p, col, u32::from(cv), len);
                         } else {
                             crate::paint_simd::solid_grad_span(p, col, u32::from(cv), len);
@@ -2211,7 +2211,7 @@ fn paint_span_fast(p: &SpanPaint, dst: &mut PixBuf, row: usize, c0: usize, c1: u
             unsafe {
                 let p = dst.data.as_mut_ptr().add(base + c0 * 4);
                 let n = c1 - c0;
-                if n < 8 {
+                if n < 4 {
                     crate::paint_simd::solid_span_small(p, *col, u32::from(cova8), n);
                 } else {
                     crate::paint_simd::solid_grad_span(p, *col, u32::from(cova8), n);
@@ -2315,7 +2315,7 @@ fn paint_rgrad_span(
     #[cfg(target_arch = "wasm32")]
     {
         let n = c1 - c0;
-        if n >= 8 {
+        if n >= 4 {
             let head = n & !3;
             let out = core::ptr::null_mut();
             let x0 = c0 as f32;
@@ -2425,7 +2425,7 @@ fn paint_grad_span_bias(
         }
     }
     #[cfg(target_arch = "wasm32")]
-    if n >= 8 {
+    if n >= 4 {
         let full = n & !3;
         let out = core::ptr::null_mut();
         unsafe {

@@ -22,6 +22,12 @@ function getSlope(t: number, a1: number, a2: number): number {
     return (3 * a * t + 2 * b) * t + c;
 }
 
+function clampHandle(v: number): number {
+    if (v < -100) return -100;
+    if (v > 100) return 100;
+    return v;
+}
+
 export class CubicBezier {
     private readonly x1: number;
     private readonly y1: number;
@@ -30,10 +36,10 @@ export class CubicBezier {
     private readonly sampleValues: Float64Array | null;
 
     constructor(x1: number, y1: number, x2: number, y2: number) {
-        this.x1 = clamp01(x1);
-        this.y1 = y1;
-        this.x2 = clamp01(x2);
-        this.y2 = y2;
+        this.x1 = clampHandle(x1);
+        this.y1 = clampHandle(y1);
+        this.x2 = clampHandle(x2);
+        this.y2 = clampHandle(y2);
         this.sampleValues =
             this.x1 === this.y1 && this.x2 === this.y2 ? null : this.calcSampleValues();
     }

@@ -22,6 +22,8 @@ const STAR_POINTS_CAP: f64 = 10000.0;
 const SQRT_2: f64 = std::f64::consts::SQRT_2;
 const MAX_PARENT_DEPTH: usize = 64;
 
+const MAX_PRECOMP_RENDER_DEPTH: usize = 32;
+
 const REPEATER_DRAW_BUDGET: usize = 200000;
 
 #[inline]
@@ -1219,7 +1221,7 @@ type GeomCache = std::collections::HashMap<usize, Option<Rc<PathCmds>>>;
 #[derive(Default)]
 struct GeomCaches {
     stat: GeomCache,
-    anim: Vec<(usize, u64, Option<Rc<PathCmds>>)>,
+    anim: std::collections::HashMap<usize, Option<Rc<PathCmds>>>,
     frame: u64,
 }
 
@@ -1263,15 +1265,13 @@ fn shape_cmds(shape: &ParsedShape, frame: f64, cache: &mut GeomCaches) -> Option
             cache.anim.clear();
             cache.frame = fb;
         }
-        if let Some((_, _, out)) = cache.anim.iter().find(|e| e.0 == key && e.1 == fb) {
+        if let Some(out) = cache.anim.get(&key) {
             return out.clone();
         }
         let t0 = prof::now();
         let out = shape_cmds_impl(shape, frame).map(Rc::new);
         prof::add(prof::SHAPE, t0);
-        if cache.anim.len() < 512 {
-            cache.anim.push((key, fb, out.clone()));
-        }
+        cache.anim.insert(key, out.clone());
         return out;
     }
     if let Some(entry) = cache.stat.get(&key) {
@@ -2158,12 +2158,19 @@ pub fn render_shapes(shape_layer: &ParsedLayer, frame: f64, mat: Mat3, pixmap: &
         for copy in copies.iter() {
             render_repeat_copies(pixmap, copy, frame, blend, &mut scratch, &mut ctx.geom);
         }
-        let mut buf = ctx.take(pixmap.width(), pixmap.height());
-        draw_paints(&mut buf, &walk.paints, &walk.paths, frame, blend, &mut scratch);
-        let t0 = prof::now();
-        rast::blit(&buf, pixmap, Blend::SrcOver, 1.0);
-        prof::add(prof::BLIT, t0);
-        ctx.give(buf);
+        let buf = ctx.take(pixmap.width(), pixmap.height());
+        match buf {
+            Some(mut buf) => {
+                draw_paints(&mut buf, &walk.paints, &walk.paths, frame, blend, &mut scratch);
+                let t0 = prof::now();
+                rast::blit(&buf, pixmap, Blend::SrcOver, 1.0);
+                prof::add(prof::BLIT, t0);
+                ctx.give(buf);
+            }
+            None => {
+                draw_paints(pixmap, &walk.paints, &walk.paths, frame, blend, &mut scratch);
+            }
+        }
         scratch.clear();
         ctx.scratch = scratch;
         return;
@@ -2187,14 +2194,26 @@ pub struct FrameCtx {
     pool: Vec<PixBuf>,
     scratch: PathCmds,
     geom: GeomCaches,
+    parent_mats: std::collections::HashMap<usize, Mat3>,
+    precomp_depth: usize,
+    root_fps: f64,
+    root_frames: f64,
 }
 
 impl FrameCtx {
     pub fn new() -> Self {
-        FrameCtx { pool: Vec::new(), scratch: Vec::new(), geom: GeomCaches::default() }
+        FrameCtx {
+            pool: Vec::new(),
+            scratch: Vec::new(),
+            geom: GeomCaches::default(),
+            parent_mats: std::collections::HashMap::new(),
+            precomp_depth: 0,
+            root_fps: 30.0,
+            root_frames: 0.0,
+        }
     }
 
-    fn take(&mut self, w: u32, h: u32) -> PixBuf {
+    fn take(&mut self, w: u32, h: u32) -> Option<PixBuf> {
         let t0p = prof::now();
         for i in (0..self.pool.len()).rev() {
             let p = &mut self.pool[i];
@@ -2202,10 +2221,10 @@ impl FrameCtx {
                 let mut p = self.pool.swap_remove(i);
                 p.clear();
                 prof::add(prof::PREP, t0p);
-                return p;
+                return Some(p);
             }
         }
-        let p = PixBuf::new(w, h).unwrap();
+        let p = PixBuf::new(w, h);
         prof::add(prof::PREP, t0p);
         p
     }
@@ -2233,7 +2252,7 @@ fn lookup_layer(layers: &[ParsedLayer], index: f64) -> Option<&ParsedLayer> {
     layers.iter().find(|l| l.index == Some(index))
 }
 
-fn layer_combined_matrix(layer: &ParsedLayer, frame: f64, layers: &[ParsedLayer], base: Mat3) -> Mat3 {
+fn layer_combined_matrix(layer: &ParsedLayer, frame: f64, layers: &[ParsedLayer], base: Mat3, cache: &mut std::collections::HashMap<usize, Mat3>) -> Mat3 {
     let mut chain = [mat_identity(); MAX_PARENT_DEPTH];
     let mut n = 0usize;
     let mut parent = layer.parent_index.and_then(|idx| lookup_layer(layers, idx));
@@ -2241,7 +2260,15 @@ fn layer_combined_matrix(layer: &ParsedLayer, frame: f64, layers: &[ParsedLayer]
         if n >= MAX_PARENT_DEPTH {
             break;
         }
-        chain[n] = mat_from_transform(Some(&p.transform), frame, false);
+        let key = p as *const ParsedLayer as usize;
+        chain[n] = match cache.get(&key) {
+            Some(&m) => m,
+            None => {
+                let m = mat_from_transform(Some(&p.transform), frame, false);
+                cache.insert(key, m);
+                m
+            }
+        };
         n += 1;
         parent = p.parent_index.and_then(|idx| lookup_layer(layers, idx));
     }
@@ -2253,8 +2280,18 @@ fn layer_combined_matrix(layer: &ParsedLayer, frame: f64, layers: &[ParsedLayer]
     mat_mul(m, mat_from_transform(Some(&layer.transform), frame, layer.auto_orient == Some(1.0)))
 }
 
+struct FrameEntry {
+    sig: u128,
+    w: u32,
+    h: u32,
+    used: u64,
+    data: Vec<u8>,
+}
+
+const FRAME_CACHE_BUDGET: usize = 2 << 20;
+
 pub struct RenderInstance {
-    pub anim: ParsedAnimation,
+    pub anim: std::sync::Arc<ParsedAnimation>,
     asset_layers: std::collections::HashMap<String, std::sync::Arc<Vec<ParsedLayer>>>,
     
     ctx: FrameCtx,
@@ -2263,37 +2300,42 @@ pub struct RenderInstance {
     static_dst: (usize, usize),
     frame_cache: Option<bool>,
     frame_plan: Option<crate::framesig::SigPlan>,
-    frame_sig: Option<u128>,
-    frame_bmp: Option<(u32, u32, Vec<u8>)>,
-    frame_dst: (usize, usize),
+    frame_entries: Vec<FrameEntry>,
+    frame_bytes: usize,
+    frame_clock: u64,
     frame_hits: u32,
     frame_misses: u32,
-    frame_streak: u32,
 }
 
 impl RenderInstance {
     pub fn new(anim: ParsedAnimation) -> Self {
+        Self::new_shared(std::sync::Arc::new(anim))
+    }
+
+    pub fn new_shared(anim: std::sync::Arc<ParsedAnimation>) -> Self {
         let mut asset_layers = std::collections::HashMap::new();
         for a in &anim.assets {
             if let (Some(id), Some(layers)) = (&a.id, &a.layers) {
                 asset_layers.insert(id.to_string(), std::sync::Arc::clone(layers));
             }
         }
+        let mut ctx = FrameCtx::new();
+        ctx.root_fps = anim.fps;
+        ctx.root_frames = (anim.out_frame - anim.in_frame).max(0.0);
         RenderInstance {
             anim,
             asset_layers,
-            ctx: FrameCtx::new(),
+            ctx,
             static_flag: None,
             static_bmp: None,
             static_dst: (0, 0),
             frame_cache: None,
             frame_plan: None,
-            frame_sig: None,
-            frame_bmp: None,
-            frame_dst: (0, 0),
+            frame_entries: Vec::new(),
+            frame_bytes: 0,
+            frame_clock: 0,
             frame_hits: 0,
             frame_misses: 0,
-            frame_streak: 0,
         }
     }
 
@@ -2317,12 +2359,11 @@ impl RenderInstance {
             static_dst,
             frame_cache,
             frame_plan,
-            frame_sig,
-            frame_bmp,
-            frame_dst,
+            frame_entries,
+            frame_bytes,
+            frame_clock,
             frame_hits,
             frame_misses,
-            frame_streak,
         } = self;
         let w = dst.width();
         let h = dst.height();
@@ -2352,7 +2393,9 @@ impl RenderInstance {
             Some(v) => v,
             None => {
                 let tb = prof::now();
-                let built = crate::framesig::SigPlan::build(anim, 64);
+                let frame_sz = (w as usize) * (h as usize) * 4;
+                let max_props = if frame_sz * 12 <= FRAME_CACHE_BUDGET { 256 } else { 64 };
+                let built = crate::framesig::SigPlan::build(anim, max_props);
                 prof::add(prof::SIGB, tb);
                 let v = (w as usize) * (h as usize) <= 640 * 640
                     && match built {
@@ -2375,19 +2418,16 @@ impl RenderInstance {
             None
         };
         if let Some(sig) = sig {
-            let reuse = *frame_sig == Some(sig)
-                && frame_bmp
-                    .as_ref()
-                    .is_some_and(|(cw, ch, data)| *cw == w && *ch == h && data.len() == dst.data().len());
-            if reuse {
-                if *frame_dst != dst_key {
-                    let data = &frame_bmp.as_ref().unwrap().2;
-                    dst.data_mut().copy_from_slice(data);
-                    dst.mark_all();
-                    *frame_dst = dst_key;
-                }
+            if let Some(i) = frame_entries.iter().position(|e| {
+                e.sig == sig && e.w == w && e.h == h && e.data.len() == dst.data().len()
+            }) {
+                *frame_clock = frame_clock.wrapping_add(1);
+                let clock = *frame_clock;
+                let entry = &mut frame_entries[i];
+                entry.used = clock;
+                dst.data_mut().copy_from_slice(&entry.data);
+                dst.mark_all();
                 *frame_hits = frame_hits.saturating_add(1);
-                *frame_streak = 0;
                 prof::count(prof::SIGHIT, 1);
                 return;
             }
@@ -2399,21 +2439,32 @@ impl RenderInstance {
             XPROBE_SEEN.with(|c| c.set(false));
         }
         dst.fill(0);
+        ctx.parent_mats.clear();
         render_comp(ctx, asset_layers, dst, &anim.layers, frame, composition_matrix(anim, w, h), 1.0, w, h);
         if let Some(sig) = sig {
-            *frame_sig = Some(sig);
-            match frame_bmp.as_mut() {
-                Some((cw, ch, data)) if *cw == w && *ch == h && data.len() == dst.data().len() => {
-                    data.copy_from_slice(dst.data());
+            let sz = dst.data().len();
+            if sz <= FRAME_CACHE_BUDGET {
+                *frame_clock = frame_clock.wrapping_add(1);
+                let clock = *frame_clock;
+                while *frame_bytes + sz > FRAME_CACHE_BUDGET && !frame_entries.is_empty() {
+                    let i = frame_entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.used)
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    *frame_bytes -= frame_entries[i].data.len();
+                    frame_entries.swap_remove(i);
                 }
-                _ => *frame_bmp = Some((w, h, dst.data().to_vec())),
+                *frame_bytes += sz;
+                frame_entries.push(FrameEntry { sig, w, h, used: clock, data: dst.data().to_vec() });
             }
-            *frame_dst = dst_key;
             *frame_misses = frame_misses.saturating_add(1);
-            *frame_streak = frame_streak.saturating_add(1);
-            if *frame_streak >= 6 && (*frame_hits as u64) * 4 < u64::from(*frame_misses) {
+            if *frame_misses >= 32 && (*frame_hits as u64) * 8 < u64::from(*frame_misses) {
                 *frame_cache = Some(false);
                 *frame_plan = None;
+                frame_entries.clear();
+                *frame_bytes = 0;
             }
         }
         if is_static {
@@ -2429,6 +2480,7 @@ fn assets_of<'a>(
 ) -> Option<&'a Vec<ParsedLayer>> {
     asset_layers.get(ref_id?).map(|v| v.as_ref())
 }
+
 
 pub fn composition_matrix(anim: &ParsedAnimation, w: u32, h: u32) -> Mat3 {
     let sx = w as f64 / anim.width;
@@ -2491,8 +2543,19 @@ fn render_matte_pair(
     canvas_w: u32,
     canvas_h: u32,
 ) {
-    let mut src_buf = ctx.take(canvas_w, canvas_h);
-    let mut matte_buf = ctx.take(canvas_w, canvas_h);
+    let (src_buf, matte_buf) = (ctx.take(canvas_w, canvas_h), ctx.take(canvas_w, canvas_h));
+    let (mut src_buf, mut matte_buf) = match (src_buf, matte_buf) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => {
+            if let Some(x) = a {
+                ctx.give(x);
+            }
+            if let Some(x) = b {
+                ctx.give(x);
+            }
+            return;
+        }
+    };
     render_layer(
         assets,
         ctx,
@@ -2575,10 +2638,13 @@ fn render_layer_with_masks(
     canvas_h: u32,
 ) {
     let _g = crate::prof::aprobe::enter(crate::prof::aprobe::RESERVE);
-    let mut content = ctx.take(canvas_w, canvas_h);
+    let mut content = match ctx.take(canvas_w, canvas_h) {
+        Some(c) => c,
+        None => return,
+    };
     render_layer_inner(assets, ctx, &mut content, layer, layers, frame, base, parent_alpha, canvas_w, canvas_h);
 
-    let layer_mat = layer_combined_matrix(layer, frame, layers, base);
+    let layer_mat = layer_combined_matrix(layer, frame, layers, base, &mut ctx.parent_mats);
     if masks.len() == 1 {
         let mk = &masks[0];
         let raw = prop_json_ref(Some(&mk.path), frame);
@@ -2639,7 +2705,16 @@ fn render_layer_with_masks(
         ctx.give(content);
         return;
     }
-    let mut mask_buf = ctx.take(canvas_w, canvas_h);
+    let mut mask_buf = match ctx.take(canvas_w, canvas_h) {
+        Some(b) => b,
+        None => {
+            let t0 = prof::now();
+            rast::blit(&content, dst, Blend::SrcOver, 1.0);
+            prof::add(prof::BLIT, t0);
+            ctx.give(content);
+            return;
+        }
+    };
     let mut seeded = false;
     for (op_mode, inv, alpha_bits, cmds) in ops.iter() {
         let mk_mode = *op_mode;
@@ -2736,7 +2811,7 @@ fn render_layer_inner(
     if !layer_visible(layer, frame) {
         return;
     }
-    let m = layer_combined_matrix(layer, frame, layers, base);
+    let m = layer_combined_matrix(layer, frame, layers, base, &mut ctx.parent_mats);
     let opacity = parent_alpha * (prop_num(layer.transform.opacity.as_ref(), frame, 100.0) / 100.0);
     if vzero(opacity) {
         return;
@@ -2799,7 +2874,20 @@ fn render_precomp(
         None => return,
     };
     prof::add(prof::CLONE, t0c);
-    let mut mapped_frame = frame - layer.start_time.unwrap_or(0.0);
+    if ctx.precomp_depth >= MAX_PRECOMP_RENDER_DEPTH {
+        return;
+    }
+    let mut mapped_frame = match layer.time_remap.as_ref() {
+        Some(tm) => {
+            if ctx.root_frames > 0.0 {
+                let t = prop_num(Some(tm), frame, 0.0);
+                (t * ctx.root_fps).clamp(0.0, ctx.root_frames).round()
+            } else {
+                0.0
+            }
+        }
+        None => frame - layer.start_time.unwrap_or(0.0),
+    };
     mapped_frame = if let Some(stretch) = layer.stretch {
         (mapped_frame / stretch).trunc()
     } else {
@@ -2825,6 +2913,7 @@ fn render_precomp(
         }
         _ => None,
     };
+    ctx.precomp_depth += 1;
     if let Some(q) = clip {
         crate::rast::clip_push(q);
     }
@@ -2833,17 +2922,28 @@ fn render_precomp(
         if clip.is_some() {
             crate::rast::clip_pop();
         }
+        ctx.precomp_depth -= 1;
         return;
     }
-    let mut buf = ctx.take(canvas_w, canvas_h);
-    render_comp(ctx, assets, &mut buf, &children, mapped_frame, m, 1.0, canvas_w, canvas_h);
-    if clip.is_some() {
-        crate::rast::clip_pop();
+    let buf = ctx.take(canvas_w, canvas_h);
+    match buf {
+        Some(mut buf) => {
+            render_comp(ctx, assets, &mut buf, &children, mapped_frame, m, 1.0, canvas_w, canvas_h);
+            if clip.is_some() {
+                crate::rast::clip_pop();
+            }
+            let t0 = prof::now();
+            rast::blit(&buf, dst, blend, opacity);
+            prof::add(prof::BLIT, t0);
+            ctx.give(buf);
+        }
+        None => {
+            if clip.is_some() {
+                crate::rast::clip_pop();
+            }
+        }
     }
-    let t0 = prof::now();
-    rast::blit(&buf, dst, blend, opacity);
-    prof::add(prof::BLIT, t0);
-    ctx.give(buf);
+    ctx.precomp_depth -= 1;
 }
 
 fn mask_cmds(raw: &JsonValue) -> PathCmds {
@@ -3081,4 +3181,73 @@ pub fn debug_layers(anim: &ParsedAnimation, frame: f64) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod precomp_guard_tests {
+    use super::*;
+
+    fn parse(json: &str) -> ParsedAnimation {
+        crate::parse_tgs(json, None).unwrap()
+    }
+
+    #[test]
+    fn cyclic_precomp_renders_without_stack_overflow() {
+        let anim = parse(
+            r#"{"w":128,"h":128,"fr":30,"ip":0,"op":30,"layers":[
+                {"ty":0,"ind":1,"refId":"A","ks":{"o":{"a":0,"k":100}}}
+            ],"assets":[
+                {"id":"A","layers":[{"ty":0,"ind":1,"refId":"A"}]}
+            ]}"#,
+        );
+        let mut inst = RenderInstance::new(anim);
+        let mut dst = PixBuf::new(32, 32).unwrap();
+        inst.render_frame_into(&mut dst, 0.0);
+        inst.render_frame_into(&mut dst, 15.0);
+    }
+
+    #[test]
+    fn time_remap_maps_child_frames() {
+        let anim = parse(
+            r#"{"w":512,"h":512,"fr":30,"ip":0,"op":30,"layers":[
+                {"ty":0,"ind":1,"refId":"A","tm":{"a":1,"k":[{"t":0,"s":[0]},{"t":30,"s":[1]}]},"ks":{"o":{"a":0,"k":100}}}
+            ],"assets":[
+                {"id":"A","layers":[
+                    {"ty":4,"ind":1,"ip":0,"op":15,"ks":{"o":{"a":0,"k":100}},"shapes":[
+                        {"ty":"el","p":{"a":0,"k":[100,100]},"s":{"a":0,"k":[200,200]}},
+                        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+                    ]}
+                ]}
+            ]}"#,
+        );
+        let mut inst = RenderInstance::new(anim);
+        let mut early = PixBuf::new(64, 64).unwrap();
+        inst.render_frame_into(&mut early, 0.0);
+        let mut late = PixBuf::new(64, 64).unwrap();
+        inst.render_frame_into(&mut late, 20.0);
+        let has_alpha = |buf: &PixBuf| buf.data().iter().skip(3).step_by(4).any(|a| *a > 0);
+        assert!(has_alpha(&early), "tm frame 0 maps child into its visible range");
+        assert!(!has_alpha(&late), "tm frame 20 maps child past its out frame");
+    }
+
+    #[test]
+    fn tm_signature_tracks_mapped_frames() {
+        let anim = parse(
+            r#"{"w":512,"h":512,"fr":30,"ip":0,"op":30,"layers":[
+                {"ty":0,"ind":1,"refId":"A","tm":{"a":1,"k":[{"t":0,"s":[0]},{"t":30,"s":[1]}]},"ks":{"o":{"a":0,"k":100}}}
+            ],"assets":[
+                {"id":"A","layers":[
+                    {"ty":4,"ind":1,"ip":0,"op":15,"ks":{"o":{"a":0,"k":100}},"shapes":[
+                        {"ty":"el","p":{"a":0,"k":[100,100]},"s":{"a":0,"k":[200,200]}},
+                        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+                    ]}
+                ]}
+            ]}"#,
+        );
+        let plan = crate::framesig::SigPlan::build(&anim, 64);
+        assert!(plan.is_some());
+        let s0 = plan.as_ref().unwrap().signature(0.0);
+        let s10 = plan.as_ref().unwrap().signature(10.0);
+        assert_ne!(s0, s10, "tm changes the mapped child frame so the signature must change");
+    }
 }

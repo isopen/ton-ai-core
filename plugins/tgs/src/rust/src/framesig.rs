@@ -59,6 +59,9 @@ fn prop_variable(p: &ParsedProperty) -> bool {
 struct FrameMap {
     start: f64,
     stretch: Option<f64>,
+    tm: Option<*const ParsedProperty>,
+    fps: f64,
+    frames: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +240,9 @@ impl SigPlan {
             stack.push(FrameMap {
                 start: layer.start_time.unwrap_or(0.0),
                 stretch: layer.stretch,
+                tm: layer.time_remap.as_ref().map(|p| p as *const ParsedProperty),
+                fps: anim.fps,
+                frames: (anim.out_frame - anim.in_frame).max(0.0),
             });
             self.collect_layers(anim, children, max_props, depth + 1, stack);
             stack.pop();
@@ -251,7 +257,16 @@ impl SigPlan {
         let mut f = frame;
         let start = off as usize;
         for m in self.maps[start..start + len as usize].iter() {
-            f -= m.start;
+            if let Some(tmp) = m.tm {
+                if m.frames > 0.0 {
+                    let t = crate::render::prop_num(unsafe { Some(&*tmp) }, f, 0.0);
+                    f = (t * m.fps).clamp(0.0, m.frames).round();
+                } else {
+                    f = 0.0;
+                }
+            } else {
+                f -= m.start;
+            }
             if let Some(stretch) = m.stretch {
                 f = (f / stretch).trunc();
             }

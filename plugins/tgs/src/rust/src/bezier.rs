@@ -21,10 +21,18 @@ fn dist(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     }
 }
 
+const BEZIER_COORD_LIMIT: f64 = 1e9;
+
 pub fn bezier_length(seg: &CubicBezierSeg) -> f64 {
     let len = dist(seg.p0[0], seg.p0[1], seg.p1[0], seg.p1[1])
         + dist(seg.p1[0], seg.p1[1], seg.p2[0], seg.p2[1])
         + dist(seg.p2[0], seg.p2[1], seg.p3[0], seg.p3[1]);
+    let extreme = [seg.p0, seg.p1, seg.p2, seg.p3]
+        .iter()
+        .any(|p| !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > BEZIER_COORD_LIMIT || p[1].abs() > BEZIER_COORD_LIMIT);
+    if extreme {
+        return len;
+    }
     let chord = dist(seg.p0[0], seg.p0[1], seg.p3[0], seg.p3[1]);
     if len - chord > 0.01 {
         let (left, _right) = bezier_split(seg, 0.5);
@@ -149,4 +157,35 @@ pub fn bezier_t_at_length(seg: &CubicBezierSeg, l: f64, total_length: f64) -> f6
         }
     }
     t
+}
+
+#[cfg(test)]
+mod extreme_tests {
+    use super::{bezier_length, bezier_t_at_length, CubicBezierSeg};
+
+    #[test]
+    fn huge_coordinates_terminate_without_deep_recursion() {
+        let seg = CubicBezierSeg {
+            p0: [1e300, 1e300],
+            p1: [2e300, -1e300],
+            p2: [-3e300, 4e300],
+            p3: [5e300, 5e300],
+        };
+        let len = bezier_length(&seg);
+        assert!(len.is_finite());
+        let t = bezier_t_at_length(&seg, len * 0.5, len);
+        assert!((0.0..=1.0).contains(&t));
+    }
+
+    #[test]
+    fn normal_coordinates_still_refine() {
+        let seg = CubicBezierSeg {
+            p0: [0.0, 0.0],
+            p1: [0.0, 100.0],
+            p2: [100.0, 100.0],
+            p3: [100.0, 0.0],
+        };
+        let len = bezier_length(&seg);
+        assert!(len > 200.0 && len < 400.0, "len={}", len);
+    }
 }
