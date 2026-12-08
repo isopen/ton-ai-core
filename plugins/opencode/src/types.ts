@@ -1,4 +1,7 @@
 import type { BasePluginConfig } from "@ton-ai/core";
+
+export const OPENCODE_SERVER_DEFAULT_URL = 'http://127.0.0.1:4096';
+
 export interface OpencodeConfig extends BasePluginConfig {
     baseUrl: string;
     timeoutMs: number;
@@ -25,6 +28,7 @@ export interface SessionRow {
     tokens_input: number;
     tokens_output: number;
     tokens_reasoning: number;
+    external?: boolean;
 }
 
 export interface PartRow {
@@ -57,9 +61,9 @@ export type RadarEvent =
     | { kind: 'text'; text: string; time: number }
     | { kind: 'user'; text: string; time: number }
     | { kind: 'tool'; tool: string; status: string; summary: string; output: string; time: number; durationSec?: number }
-    | { kind: 'step'; tokens: number; cost: number; finish: string; time: number }
+    | { kind: 'step'; tokens: number; tokensIn?: number; tokensOut?: number; cost: number; finish: string; time: number }
     | { kind: 'files'; files: string[]; time: number }
-    | { kind: 'reasoning'; text: string; time: number };
+    | { kind: 'reasoning'; text: string; delta?: boolean; time: number };
 
 export interface SessionEvent {
     key: string;
@@ -176,6 +180,7 @@ export interface ModelApiInfo {
     providerID?: string;
     name?: string;
     status?: string;
+    enabled?: boolean;
     variants?: ModelVariantInfo[];
     capabilities?: {
         tools?: boolean;
@@ -189,6 +194,15 @@ export interface ModelApiInfo {
     attachment?: boolean;
     reasoning?: boolean;
     tool_call?: boolean;
+    cost?: Array<{
+        input?: number;
+        output?: number;
+        cache?: { read?: number; write?: number };
+    }> | {
+        input?: number;
+        output?: number;
+        cache?: { read?: number; write?: number };
+    };
     limit?: {
         context?: number;
         input?: number;
@@ -198,6 +212,51 @@ export interface ModelApiInfo {
 
 export interface ModelApiList {
     data: ModelApiInfo[];
+}
+
+export interface SkillApiInfo {
+    id: string;
+    name?: string;
+    description?: string;
+    path?: string;
+    content?: string;
+}
+
+export interface UsageMeter {
+    percent: number;
+    limited: boolean;
+    resetsAt: number;
+}
+
+export interface UsageLimitsInfo {
+    workspace: {
+        id: string;
+        name?: string;
+        usageURL?: string;
+    };
+    go?: {
+        rolling: UsageMeter;
+        weekly: UsageMeter;
+        monthly: UsageMeter;
+    };
+    budgets: unknown[];
+}
+
+export interface ProviderApiInfo {
+    id: string;
+    name?: string;
+    activation?: string;
+    package?: string;
+    integrationID?: string;
+}
+
+export interface IntegrationApiInfo {
+    id: string;
+    name?: string;
+}
+
+export interface IntegrationApiList {
+    data: IntegrationApiInfo[];
 }
 
 export interface ContextSnapshot {

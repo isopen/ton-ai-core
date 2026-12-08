@@ -104,6 +104,11 @@ export class GigaChatPlugin extends BasePlugin<GigaChatConfig> {
         return this.skills.getModels();
     }
 
+    getDefaultModel(): string {
+        this.checkInitialized();
+        return this.skills.getDefaultModel();
+    }
+
     getMetrics() {
         this.checkInitialized();
         return this.skills.getMetrics();

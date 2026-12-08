@@ -93,6 +93,25 @@ describe('opencode projector', () => {
         });
     });
 
+    test('tool part reads the V2 name field and prefers it over legacy tool', () => {
+        const event = mapPart(
+            row({
+                type: 'tool',
+                name: 'edit',
+                tool: 'legacy',
+                state: { status: 'completed', input: { filePath: '/repo/a.ts', oldString: 'a', newString: 'b' } },
+            }),
+        );
+        assert.deepEqual(event, {
+            kind: 'tool',
+            tool: 'edit',
+            status: 'completed',
+            summary: 'edit /repo/a.ts',
+            output: '- a\n+ b',
+            time: 1000,
+        });
+    });
+
     test('tool part without state defaults to running', () => {
         const event = mapPart(row({ type: 'tool', tool: 'bash' }));
         assert.deepEqual(event, { kind: 'tool', tool: 'bash', status: 'running', summary: 'bash', output: '', time: 1000 });
@@ -253,6 +272,35 @@ describe('opencode projector', () => {
         ]);
         assert.deepEqual(mapSessionMessage(sessionMessage('idle', { outcome: 'interrupted' })), []);
         assert.deepEqual(mapSessionMessage(sessionMessage('idle', {})), []);
+    });
+
+    test('mapSessionMessage exposes a tool-only assistant finish as a step', () => {
+        const message = sessionMessage('assistant', {
+            content: [],
+            finish: 'tool-calls',
+            rawFinish: 'tool_calls',
+            tokens: { input: 20, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+            cost: 0.01,
+        });
+        assert.deepEqual(mapSessionMessage(message), [
+            {
+                index: 0,
+                key: 'm1000:finish',
+                event: { kind: 'step', tokens: 23, cost: 0.01, finish: 'tool-calls', time: 1000 },
+            },
+        ]);
+    });
+
+    test('mapSessionMessage does not duplicate a step for an assistant row with visible content', () => {
+        const message = sessionMessage('assistant', {
+            content: [{ type: 'text', id: 'msg_1', text: 'answer' }],
+            finish: 'stop',
+            tokens: { input: 20, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+            cost: 0.01,
+        });
+        assert.deepEqual(mapSessionMessage(message), [
+            { index: 0, key: 'msg_1', event: { kind: 'text', text: 'answer', time: 1000 } },
+        ]);
     });
 
     test('parseSessionMessageTokens reads top-level tokens of assistant rows', () => {

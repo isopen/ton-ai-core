@@ -190,11 +190,12 @@ describe('opencode single source', () => {
         }
     });
 
-    test('listModels drops deprecated entries', async () => {
+    test('listModels drops deprecated and disabled entries', async () => {
         const body = JSON.stringify({
             data: [
-                { id: 'm-new', providerID: 'p', status: 'active' },
+                { id: 'm-new', providerID: 'p', status: 'active', enabled: true },
                 { id: 'm-old', providerID: 'p', status: 'deprecated' },
+                { id: 'm-off', providerID: 'p', status: 'active', enabled: false },
                 { id: 'm-mystery', providerID: 'p' },
             ],
         });

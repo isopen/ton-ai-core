@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { PluginContext } from '@ton-ai/core';
 import { OpencodeStore } from './store';
+import { OPENCODE_SERVER_DEFAULT_URL } from './types';
 import { parseServeTarget, serveArgs, ServeTarget, SpawnedProcess, SpawnFn } from './serve';
 import { mapPart, mapSessionMessage, normalizeSessionApi } from './projector';
 import {
@@ -24,7 +25,9 @@ import {
     SessionApiList,
     SessionEvent,
     SessionRow,
+    SkillApiInfo,
     TodoRow,
+    UsageLimitsInfo,
 } from './types';
 
 export class OpencodeApiError extends Error {
@@ -125,10 +128,11 @@ export class OpencodeSkills {
     private eventSources: Set<AbortController> = new Set();
     private ensureInFlight: Promise<boolean> | null = null;
     private ready: boolean = false;
+    private suspended: boolean = false;
 
     constructor(context: PluginContext, config: OpencodeConfig, spawnFn?: SpawnFn) {
         this.context = context;
-        this.baseUrl = (config.baseUrl || '').replace(/\/+$/, '');
+        this.baseUrl = (config.baseUrl || process.env.OPENCODE_SERVER_URL || OPENCODE_SERVER_DEFAULT_URL).replace(/\/+$/, '');
         this.timeoutMs = config.timeoutMs || 10000;
         this.maxRetries = config.maxRetries ?? 2;
         this.dbPath = config.dbPath || '';
@@ -723,7 +727,102 @@ async listAgents(): Promise<SessionAgentInfo[]> {
     async listModels(): Promise<ModelApiInfo[]> {
         const list = await this.request<ModelApiList>('/api/model', 'opencode listModels');
         if (!Array.isArray(list.data)) return [];
-        return list.data.filter((m) => m && typeof m.id === 'string' && m.id.length > 0 && m.status !== 'deprecated');
+        return list.data.filter((m) =>
+            m && typeof m.id === 'string' && m.id.length > 0 && m.status !== 'deprecated' && m.enabled !== false);
+    }
+
+    async listSkills(): Promise<SkillApiInfo[]> {
+        try {
+            const payload = await this.request<{ data?: SkillApiInfo[] }>('/api/skill', 'opencode listSkills');
+            if (!Array.isArray(payload.data)) return [];
+            return payload.data
+                .filter((skill) => skill && typeof skill.id === 'string' && skill.id.length > 0)
+                .map((skill) => ({
+                    id: skill.id,
+                    ...(typeof skill.name === 'string' ? { name: skill.name } : {}),
+                    ...(typeof skill.description === 'string' ? { description: skill.description } : {}),
+                    ...(typeof skill.path === 'string' ? { path: skill.path } : {}),
+                }));
+        } catch (error) {
+            if (error instanceof OpencodeApiError && (error.status === 404 || error.status === 403)) return [];
+            throw error;
+        }
+    }
+
+    async getUsageLimits(): Promise<UsageLimitsInfo | null> {
+        try {
+            const payload = await this.request<{ data?: UsageLimitsInfo } | UsageLimitsInfo>(
+                '/api/experimental/usage/limits',
+                'opencode getUsageLimits',
+            );
+            const info = payload && typeof payload === 'object' && 'data' in payload
+                ? (payload as { data?: UsageLimitsInfo }).data
+                : payload as UsageLimitsInfo;
+            if (!info || typeof info !== 'object' || !info.workspace || typeof info.workspace.id !== 'string') return null;
+            return info;
+        } catch (error) {
+            if (error instanceof OpencodeApiError && (error.status === 404 || error.status === 403)) return null;
+            throw error;
+        }
+    }
+
+    async listProviders(): Promise<import('./types').ProviderApiInfo[]> {
+        const normalize = (data: any[]): import('./types').ProviderApiInfo[] =>
+            data
+                .filter((p: any) => p && typeof p.id === 'string' && p.id.length > 0)
+                .map((p: any) => ({
+                    id: String(p.id),
+                    name: typeof p.name === 'string' ? p.name : undefined,
+                    activation: typeof p.activation === 'string' ? p.activation : undefined,
+                    package: typeof p.package === 'string' ? p.package : undefined,
+                    integrationID: typeof p.integrationID === 'string' ? p.integrationID : undefined,
+                }));
+        let active: import('./types').ProviderApiInfo[] = [];
+        for (const endpoint of ['/api/provider', '/provider']) {
+            try {
+                const res = await this.request<any>(endpoint, `opencode listProviders ${endpoint}`);
+                const data = Array.isArray(res?.data) ? res.data : Array.isArray(res?.all) ? res.all : [];
+                const out = normalize(data);
+                if (out.length > 0) {
+                    active = out;
+                    break;
+                }
+            } catch {
+            }
+        }
+
+        try {
+            const res = await this.request<import('./types').IntegrationApiList>(
+                '/api/integration',
+                'opencode listIntegrations',
+            );
+            const rows = Array.isArray(res?.data) ? res.data : [];
+            const byId = new Map<string, import('./types').ProviderApiInfo>();
+            for (const provider of active) byId.set(provider.id, provider);
+            for (const row of rows) {
+                if (!row || typeof row.id !== 'string' || !row.id || byId.has(row.id)) continue;
+                byId.set(row.id, {
+                    id: row.id,
+                    name: typeof row.name === 'string' && row.name.length > 0 ? row.name : row.id,
+                    activation: 'available',
+                });
+            }
+            if (byId.size > 0) return [...byId.values()];
+        } catch {
+        }
+        if (active.length > 0) return active;
+        try {
+            const models = await this.listModels();
+            const seen = new Map<string, import('./types').ProviderApiInfo>();
+            for (const m of models) {
+                const id = (m as any).providerID;
+                if (typeof id !== 'string' || !id || seen.has(id)) continue;
+                seen.set(id, { id, name: id });
+            }
+            return [...seen.values()];
+        } catch {
+            return [];
+        }
     }
 
     async setSessionPermissions(sessionId: string, rules: SessionPermissionRule[]): Promise<boolean> {
@@ -738,6 +837,51 @@ async listAgents(): Promise<SessionAgentInfo[]> {
         } catch (error) {
             if (error instanceof OpencodeApiError && error.status === 404) return false;
             throw error;
+        }
+    }
+
+    async getSessionPermissions(sessionId: string): Promise<SessionPermissionRule[] | null> {
+        try {
+            const info = await this.request<{ data?: { permission?: unknown; permissions?: unknown } }>(
+                `/api/session/${encodeURIComponent(sessionId)}`,
+                'opencode getSessionPermissions',
+            );
+            const raw = info?.data?.permission ?? info?.data?.permissions;
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                const rules: SessionPermissionRule[] = [];
+                for (const [permission, value] of Object.entries(raw as Record<string, unknown>)) {
+                    if (value !== 'ask' && value !== 'allow' && value !== 'deny') continue;
+                    rules.push({ permission, pattern: '*', action: value });
+                }
+                return rules;
+            }
+            if (!Array.isArray(raw)) return null;
+            const rules: SessionPermissionRule[] = [];
+            for (const item of raw) {
+                if (!item || typeof item !== 'object') continue;
+                const rule = item as Record<string, unknown>;
+                const permission = typeof rule.permission === 'string'
+                    ? rule.permission
+                    : typeof rule.action === 'string' && typeof rule.pattern === 'string'
+                        ? rule.action
+                        : '';
+                const pattern = typeof rule.pattern === 'string'
+                    ? rule.pattern
+                    : typeof rule.resource === 'string'
+                        ? rule.resource
+                        : '';
+                const action = rule.action === 'ask' || rule.action === 'allow' || rule.action === 'deny'
+                    ? rule.action
+                    : rule.effect === 'ask' || rule.effect === 'allow' || rule.effect === 'deny'
+                        ? rule.effect
+                        : '';
+                if (!permission || !pattern || !action) continue;
+                rules.push({ permission, pattern, action });
+            }
+            return rules;
+        } catch (error) {
+            if (error instanceof OpencodeApiError && error.status === 404) return [];
+            return null;
         }
     }
 
@@ -779,7 +923,34 @@ async listAgents(): Promise<SessionAgentInfo[]> {
         }
     }
 
+    isSuspended(): boolean {
+        return this.suspended;
+    }
+
+    suspend(): void {
+        if (this.suspended) return;
+        this.suspended = true;
+        this.abortEventSources();
+        this.stopCliRuns();
+        this.closeStore();
+        this.ready = false;
+    }
+
+    async resume(startTimeoutMs = 20000): Promise<boolean> {
+        this.suspended = false;
+        return this.ensureServer(startTimeoutMs);
+    }
+
     close(): void {
+        this.abortEventSources();
+        this.stopCliRuns();
+        this.stopServer();
+        this.closeStore();
+        this.ready = false;
+        this.suspended = false;
+    }
+
+    private abortEventSources(): void {
         for (const controller of this.eventSources) {
             try {
                 controller.abort();
@@ -788,10 +959,6 @@ async listAgents(): Promise<SessionAgentInfo[]> {
             }
         }
         this.eventSources.clear();
-        this.stopCliRuns();
-        this.stopServer();
-        this.closeStore();
-        this.ready = false;
     }
 
     storeError(): string | null {
@@ -858,7 +1025,7 @@ async listAgents(): Promise<SessionAgentInfo[]> {
                     `${label} failed: HTTP ${response.status}${detail ? ` ${detail}` : ''}`,
                     response.status,
                 );
-                if (isPermanentStatus(response.status) || response.status === 409) throw apiError;
+                if (!retriable || isPermanentStatus(response.status) || response.status === 409) throw apiError;
                 if (attempt === this.maxRetries) throw apiError;
                 await sleep(1000 * (attempt + 1));
                 continue;

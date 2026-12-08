@@ -4,12 +4,12 @@ import * as crypto from 'crypto';
 export class TokenCache {
     private accessToken: string | null = null;
     private expiresAt: number = 0;
-    private readonly bufferTime: number = 60;
+    private readonly bufferMs: number = 60_000;
 
-    setToken(token: string, expiresIn: number): void {
+    setToken(token: string, lifetimeMs: number): void {
         this.accessToken = token;
-        const safeExpiry = Math.max(expiresIn - this.bufferTime, 10);
-        this.expiresAt = Date.now() + safeExpiry * 1000;
+        const safeLifetime = Number.isFinite(lifetimeMs) && lifetimeMs > 0 ? lifetimeMs : 1_800_000;
+        this.expiresAt = Date.now() + Math.max(safeLifetime - this.bufferMs, 10_000);
     }
 
     getToken(): string | null {

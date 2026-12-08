@@ -1,0 +1,21 @@
+{
+  "name": "@ton-ai/huggingface",
+  "version": "0.1.0",
+  "description": "Hugging Face local/endpoint inference plugin for TON AI Framework",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "author": "TON AI Core Team",
+  "license": "Boost Software License 1.0",
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^3.8.1"
+  },
+  "devDependencies": {
+    "@ton-ai/core": "*",
+    "@types/node": "^20.19.33",
+    "typescript": "^5.3.3"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "@ton-ai/durevengine",
+  "version": "0.1.0",
+  "description": "durevengine plugin for TON AI Framework (durev-core engine)",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "author": "TON AI Core Team",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "README.md",
+    "rust/target/release/durev",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "build:all": "npm run build:ts && npm run build:rust && npm run build:wasm && npm run check:artifacts",
+    "build:ts": "tsc",
+    "build:rust": "bash ./rust/build.sh",
+    "build:wasm": "wasm-pack build rust --target web --out-dir ../wasm --out-name durev_wasm -- --no-default-features --features wasm",
+    "check:artifacts": "node ./scripts/check-artifacts.cjs",
+    "prepack": "node ./scripts/check-artifacts.cjs",
+    "clean": "rm -rf dist",
+    "test": "jest"
+  },
+  "peerDependencies": {
+    "@ton-ai/core": "*"
+  },
+  "devDependencies": {
+    "@ton-ai/core": "*",
+    "@types/node": "^20.19.33",
+    "typescript": "^5.3.3"
+  }
+}

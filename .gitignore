@@ -11,6 +11,10 @@ lib/
 target/
 pkg/
 wasm/
+!plugins/durevengine/wasm/
+!plugins/durevengine/wasm/*.js
+!plugins/durevengine/wasm/*.d.ts
+!plugins/durevengine/wasm/package.json
 
 *.log
 npm-debug.log*

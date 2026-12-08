@@ -19,6 +19,7 @@
     "test:tl-language": "npx jest plugins/tl-language/tests/",
     "test:agent-transport": "npx jest plugins/agent-transport/tests/",
     "test:all": "npx jest",
+    "bench:tgs": "npm run bench --prefix agents/tgs-gallary --",
     "version:core": "node scripts/set-version.mjs core",
     "version:plugins": "node scripts/set-version.mjs plugins",
     "version:plugin": "node scripts/set-version.mjs plugin",

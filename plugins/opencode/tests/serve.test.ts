@@ -130,6 +130,34 @@ describe('opencode serve lifecycle', () => {
         assert.equal(skills.ownsManagedServer(), false);
     });
 
+    test('suspend keeps the owned server alive and resume reuses it', async () => {
+        let healthy = false;
+        globalThis.fetch = (async () => {
+            if (!healthy) throw new Error('refused');
+            return jsonResponse({ healthy: true });
+        }) as typeof fetch;
+        const spawner = fakeSpawn();
+        const skills = new OpencodeSkills(stubContext(), config(), spawner.fn);
+        const pending = skills.ensureServer(5000);
+        healthy = true;
+        assert.equal(await pending, true);
+        assert.equal(skills.ownsManagedServer(), true);
+
+        skills.suspend();
+        assert.equal(skills.isSuspended(), true);
+        assert.equal(spawner.killed.length, 0, 'suspend must not kill the managed server');
+        assert.equal(skills.ownsManagedServer(), true, 'suspend must keep server ownership');
+
+        const spawnCount = spawner.calls.length;
+        assert.equal(await skills.resume(1000), true);
+        assert.equal(spawner.calls.length, spawnCount, 'resume must reuse the warm server');
+        assert.equal(skills.isSuspended(), false);
+        assert.equal(spawner.killed.length, 0);
+
+        skills.close();
+        assert.deepEqual(spawner.killed, ['SIGTERM'], 'final close still stops the server');
+    });
+
     test('spawn is skipped when autoServe is off', async () => {
         globalThis.fetch = (async () => {
             throw new Error('refused');

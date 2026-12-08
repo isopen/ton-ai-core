@@ -1,5 +1,6 @@
 import { BasePlugin } from '@ton-ai/core';
 import { OpencodeSkills } from './skills';
+import { OPENCODE_SERVER_DEFAULT_URL } from './types';
 import { SpawnedProcess } from './serve';
 import { ContextSnapshot, ModelApiInfo, OpencodeConfig, OpencodeServerEvent, PermissionDecision, PermissionRequest, PromptReceipt, QuestionRequest, RadarEvent, SessionAgentInfo, SessionEvent, SessionPermissionRule, SessionRow, TodoRow } from './types';
 
@@ -22,7 +23,7 @@ export class OpencodePlugin extends BasePlugin<OpencodeConfig> {
 
     protected defaults(): Partial<OpencodeConfig> {
         return {
-            baseUrl: process.env.OPENCODE_SERVER_URL || 'http://127.0.0.1:4096',
+            baseUrl: process.env.OPENCODE_SERVER_URL || OPENCODE_SERVER_DEFAULT_URL,
             timeoutMs: 10000,
             maxRetries: 2,
             dbPath: process.env.OPENCODE_DB_PATH || '',
@@ -54,6 +55,23 @@ export class OpencodePlugin extends BasePlugin<OpencodeConfig> {
         this.logger.info('opencode plugin deactivated');
         this.skills.close();
         this.events.emit('opencode:deactivated');
+    }
+
+    async suspend(): Promise<void> {
+        this.skills.suspend();
+        this.logger.info('opencode plugin suspended, server kept warm');
+        this.events.emit('opencode:suspended');
+    }
+
+    async resume(): Promise<boolean> {
+        const reachable = await this.skills.resume();
+        this.logger.info(`opencode plugin resumed, server ${reachable ? 'reachable' : 'unavailable'}`);
+        this.events.emit('opencode:resumed', { reachable, managed: this.skills.ownsManagedServer() });
+        return reachable;
+    }
+
+    isSuspended(): boolean {
+        return this.skills.isSuspended();
     }
 
     async shutdown() {
@@ -141,6 +159,21 @@ export class OpencodePlugin extends BasePlugin<OpencodeConfig> {
         return this.skills.listModels();
     }
 
+    async listProviders(): Promise<import('./types').ProviderApiInfo[]> {
+        this.checkInitialized();
+        return this.skills.listProviders();
+    }
+
+    async getUsageLimits(): Promise<import('./types').UsageLimitsInfo | null> {
+        this.checkInitialized();
+        return this.skills.getUsageLimits();
+    }
+
+    async listSkills(): Promise<import('./types').SkillApiInfo[]> {
+        this.checkInitialized();
+        return this.skills.listSkills();
+    }
+
     async deleteSession(sessionId: string): Promise<boolean> {
         this.checkInitialized();
         return this.skills.deleteSession(sessionId);
@@ -164,6 +197,11 @@ export class OpencodePlugin extends BasePlugin<OpencodeConfig> {
     async setSessionPermissions(sessionId: string, rules: SessionPermissionRule[]): Promise<boolean> {
         this.checkInitialized();
         return this.skills.setSessionPermissions(sessionId, rules);
+    }
+
+    async getSessionPermissions(sessionId: string): Promise<SessionPermissionRule[] | null> {
+        this.checkInitialized();
+        return this.skills.getSessionPermissions(sessionId);
     }
 
     async sendPrompt(sessionId: string, text: string): Promise<PromptReceipt> {

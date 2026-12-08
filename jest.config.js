@@ -1,4 +1,3 @@
-/** @type {import('ts-jest').JestConfigWithTsJest} */
 
 const path = require('path');
 const stubPath = path.resolve(__dirname, 'plugins/mtproto/tests/__mocks__');
@@ -69,8 +68,13 @@ module.exports = {
     '<rootDir>/agents/gram-browser/tests',
     '<rootDir>/agents/durevcode/tests',
     '<rootDir>/plugins/opencode/tests',
+    '<rootDir>/plugins/claudecode/tests',
+    '<rootDir>/plugins/modelsdev/tests',
     '<rootDir>/plugins/telegram-bot-api/tests',
-    '<rootDir>/plugins/durevcode/tests',
+    '<rootDir>/plugins/durevengine/tests',
+    '<rootDir>/plugins/gigachat/tests',
+    '<rootDir>/plugins/cloudru/tests',
+    '<rootDir>/plugins/huggingface/tests',
     '<rootDir>/plugins/tgcloud-hello/tests',
     '<rootDir>/agents/tgcloud-agent/tests',
     '<rootDir>/agents/tgs-gallary/tests'
@@ -106,7 +110,11 @@ module.exports = {
     '^@ton-ai/gram-media$': '<rootDir>/plugins/gram-media/src/index.ts',
     '^@ton-ai/gram-db$': '<rootDir>/plugins/gram-db/src/index.ts',
     '^@ton-ai/gram-lang$': '<rootDir>/plugins/gram-lang/src/index.ts',
-    '^@ton-ai/durevcode$': '<rootDir>/plugins/durevcode/src/index.ts',
+    '^@ton-ai/durevengine$': '<rootDir>/plugins/durevengine/src/index.ts',
+    '^@ton-ai/claudecode$': '<rootDir>/plugins/claudecode/src/index.ts',
+    '^@ton-ai/modelsdev$': '<rootDir>/plugins/modelsdev/src/index.ts',
+    '^@ton-ai/gigachat$': '<rootDir>/plugins/gigachat/src/index.ts',
+    '^@ton-ai/cloudru$': '<rootDir>/plugins/cloudru/src/index.ts',
     '^@ton-ai/durevcode-agent$': '<rootDir>/agents/durevcode/index.ts',
     '^@ton-ai/durevcode-agent/(.*)$': '<rootDir>/agents/durevcode/$1',
     '^@ton-ai/crypton$': '<rootDir>/plugins/crypton/src/index.ts',
