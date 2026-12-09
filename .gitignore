@@ -1,5 +1,4 @@
-.opencode/
-opencode.json
+.opencode/rag-memory.md
 node_modules/
 
 .zcodeignore
@@ -64,6 +63,7 @@ libtdjson.*
 # durevcode harness: local task set and run output stay out of git
 agents/durevcode/harness/.tasks.json
 agents/durevcode/harness/out/
+agents/durevcode/.opencode/
 
 # Track C wasm JS glue (source), ignore generated wasm binaries
 !plugins/crypton/src/c/wasm/

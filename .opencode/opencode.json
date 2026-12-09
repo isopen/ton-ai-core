@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "rag-memory": {
+      "type": "local",
+      "command": [
+        "/bin/sh",
+        "-lc",
+        "exec node \"$(git rev-parse --show-toplevel)/.opencode/mcp/rag-memory/server.mjs\""
+      ],
+      "enabled": true
+    }
+  },
+  "instructions": [
+    ".opencode/skills/SKILLS_INDEX.md",
+    ".opencode/skills/fable-skill/COMPACT.md",
+    ".opencode/skills/expert-engineer/COMPACT.md",
+    ".opencode/skills/telegram-web-engineering/COMPACT.md",
+    ".opencode/skills/tgs-animation-expert/COMPACT.md",
+    ".opencode/skills/senior-telegram-product-designer/COMPACT.md",
+    ".opencode/skills/telegram-ui-ux-design-system/COMPACT.md",
+    ".opencode/skills/mcp-protocol-builder/COMPACT.md"
+  ]
+}
