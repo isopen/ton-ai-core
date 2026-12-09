@@ -46,6 +46,12 @@ describe('crypton WASM routing lifecycle', () => {
     deinitWasmCrypton();
     assert.ok(!isCryptonWasmActive(), 'WASM must not report active after deinit');
     assert.ok((globalThis as any).__CRYPTON_RS__ === undefined, 'debug handle must be removed');
+    assert.throws(() => crypton.mlkem768Keygen(), /mlkem768_keygen unavailable/);
+    assert.throws(() => crypton.mlkem768Encaps(Buffer.alloc(0), Buffer.alloc(0)), /mlkem768_encaps unavailable/);
+    assert.throws(() => crypton.mlkem768Decaps(Buffer.alloc(0), Buffer.alloc(0)), /mlkem768_decaps unavailable/);
+    assert.throws(() => crypton.mldsa65KeygenFromSeed(Buffer.alloc(32)), /mldsa65_keygen_from_seed unavailable/);
+    assert.throws(() => crypton.mldsa65Sign(Buffer.alloc(0), Buffer.alloc(0), Buffer.alloc(0)), /mldsa65_sign unavailable/);
+    assert.throws(() => crypton.mldsa65Verify(Buffer.alloc(0), Buffer.alloc(0), Buffer.alloc(0)), /mldsa65_verify unavailable/);
 
     assert.ok(AES256CBC.encrypt(data, key, iv16).equals(wasmCbc), 'CBC differs after deinit');
     assert.ok(AES256CTR.process(plaintext, key, iv16, 3).equals(wasmCtr), 'CTR differs after deinit');

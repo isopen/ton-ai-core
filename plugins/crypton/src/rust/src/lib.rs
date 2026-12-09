@@ -136,9 +136,23 @@ fn random_bytes(n: usize) -> Result<Vec<u8>, CryptoError> {
     Ok(v)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RANDOM_BYTE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_random_byte(byte: Option<u8>) {
+    TEST_RANDOM_BYTE.with(|c| c.set(byte));
+}
+
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 fn random_bytes(n: usize) -> Result<Vec<u8>, CryptoError> {
     use std::io::Read;
+    #[cfg(test)]
+    if let Some(byte) = TEST_RANDOM_BYTE.with(|c| c.get()) {
+        return Ok(vec![byte; n]);
+    }
     let mut v = vec![0u8; n];
     if n == 0 { return Ok(v); }
     let mut f = std::fs::File::open("/dev/urandom").map_err(|_| CryptoError::EntropyFailure)?;
@@ -706,4 +720,118 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: usize, dk_len: us
 
 pub fn mod_pow(base_hex: &str, exp_hex: &str, mod_hex: &str) -> Result<String, CryptoError> {
     mod_pow_hex_checked(base_hex, exp_hex, mod_hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_error_display_covers_all_variants() {
+        let variants = [
+            CryptoError::InvalidKeyLength,
+            CryptoError::InvalidIvLength,
+            CryptoError::InputNotAligned,
+            CryptoError::EmptyHex,
+            CryptoError::InvalidHexChar,
+            CryptoError::DivisionByZero,
+            CryptoError::ModulusIsZero,
+            CryptoError::ZeroIterations,
+            CryptoError::TooManyIterations,
+            CryptoError::DerivedKeyTooLong,
+            CryptoError::RandomTooLarge,
+            CryptoError::AuthenticationFailure,
+            CryptoError::NoModularInverse,
+            CryptoError::BlindingExhausted,
+            CryptoError::OperandTooLarge,
+            CryptoError::EntropyFailure,
+            CryptoError::InvalidRounds,
+            CryptoError::ArithmeticViolation,
+            CryptoError::InvalidKeyMaterial,
+        ];
+        for e in variants {
+            let s = e.to_string();
+            assert!(!s.is_empty());
+            assert_ne!(s, format!("{:?}", e));
+        }
+    }
+
+    #[test]
+    fn private_helpers_cover_edge_branches() {
+        assert!(eq_limb(&[], 0));
+        assert!(!eq_limb(&[], 1));
+        assert!(eq_limb(&[0, 0], 0));
+        assert!(eq_limb(&[5], 5));
+        assert!(!eq_limb(&[5], 6));
+        assert!(!eq_limb(&[0, 5], 5));
+        assert_eq!(sub_one(&[0, 2]), vec![Limb::MAX, 1]);
+    }
+
+    #[test]
+    fn get_random_bytes_native_path() {
+        assert_eq!(get_random_bytes(0).unwrap(), Vec::<u8>::new());
+        assert_eq!(get_random_bytes(32).unwrap().len(), 32);
+        assert_eq!(get_random_bytes(MAX_RANDOM_BYTES + 1).unwrap_err(), CryptoError::RandomTooLarge);
+    }
+
+    #[test]
+    fn blinding_retry_and_exhaustion_paths() {
+        let base = [5u64];
+        let exp = [3u64, 1u64];
+        let modulus = [15u64];
+        set_test_random_byte(Some(5));
+        let r = mod_pow_auto(&base, &exp, &modulus);
+        set_test_random_byte(None);
+        assert_eq!(r.unwrap_err(), CryptoError::BlindingExhausted);
+    }
+
+    #[test]
+    fn blinding_skips_non_coprime_candidates() {
+        let base = [5u64];
+        let exp = [3u64, 1u64];
+        let modulus = [15u64];
+        set_test_random_byte(Some(0));
+        let r = mod_pow_auto(&base, &exp, &modulus);
+        set_test_random_byte(None);
+        assert_eq!(r.unwrap_err(), CryptoError::BlindingExhausted);
+    }
+
+    #[test]
+    fn random_range_exhaustion_path() {
+        let n = bigint::hex_to_limbs("7fffffffffffffffffffffffffffffff").unwrap();
+        set_test_random_byte(Some(0xff));
+        let r = miller_rabin(&n, 1);
+        set_test_random_byte(None);
+        assert_eq!(r.unwrap_err(), CryptoError::EntropyFailure);
+    }
+
+    #[test]
+    fn cbc_open_rejects_short_sealed() {
+        let key = [1u8; 32];
+        assert_eq!(cbc_open_checked(&key, &key, &[0u8; 47]).unwrap_err(), CryptoError::AuthenticationFailure);
+    }
+
+    #[test]
+    fn public_wrappers_route_to_checked_implementations() {
+        let key = [3u8; 32];
+        let iv16 = [4u8; 16];
+        let iv32 = [5u8; 32];
+        let data = [6u8; 32];
+        let mac = [7u8; 32];
+        let ecb = aes256_ecb_encrypt(&key, &data).unwrap();
+        assert_eq!(aes256_ecb_decrypt(&key, &ecb).unwrap(), data.to_vec());
+        let cbc = aes256_cbc_encrypt(&key, &iv16, &data).unwrap();
+        assert_eq!(aes256_cbc_decrypt(&key, &iv16, &cbc).unwrap(), data.to_vec());
+        let etm = aes256_cbc_encrypt_etm(&mac, &key, &iv16, &data).unwrap();
+        assert_eq!(aes256_cbc_decrypt_etm(&mac, &key, &iv16, &etm).unwrap(), data.to_vec());
+        let sealed = aes256_cbc_seal(&mac, &key, &data).unwrap();
+        assert_eq!(aes256_cbc_open(&mac, &key, &sealed).unwrap(), data.to_vec());
+        let ige = aes256_ige_encrypt(&data, &key, &iv32).unwrap();
+        assert_eq!(aes256_ige_decrypt(&ige, &key, &iv32).unwrap(), data.to_vec());
+        let ctr = aes256_ctr_process(&data, &key, &iv16, 3).unwrap();
+        assert_eq!(aes256_ctr_process(&ctr, &key, &iv16, 3).unwrap(), data.to_vec());
+        assert_eq!(hkdf_sha512_expand(&[9u8; 64], b"info", 64).unwrap().len(), 64);
+        assert_eq!(pbkdf2_sha256(b"pw", b"salt", 2, 32).unwrap().len(), 32);
+        assert_eq!(mod_pow("02", "0a", "03e8").unwrap(), "18");
+    }
 }

@@ -499,7 +499,7 @@ void crypton_mldsa65_keygen_from_seed(uint8_t *pk, uint8_t *sk, const uint8_t xi
     crypton_wipe(expanded, sizeof(expanded));
 }
 
-void crypton_mldsa65_sign(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len)
+void crypton_mldsa65_sign_rnd(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len, const uint8_t rnd[32])
 {
     uint8_t rho[32];
     uint8_t key[32];
@@ -531,7 +531,7 @@ void crypton_mldsa65_sign(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, s
 
     uint8_t rho_input[128];
     cr_memcpy(rho_input, key, 32);
-    cr_memset(rho_input + 32, 0, 32);
+    cr_memcpy(rho_input + 32, rnd, 32);
     cr_memcpy(rho_input + 64, mu, 64);
     uint8_t rho_pp[64];
     crypton_shake256(rho_input, sizeof(rho_input), rho_pp, sizeof(rho_pp));
@@ -631,6 +631,13 @@ void crypton_mldsa65_sign(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, s
         crypton_wipe(key, sizeof(key));
         return;
     }
+}
+
+void crypton_mldsa65_sign(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len)
+{
+    uint8_t rnd[32];
+    cr_memset(rnd, 0, sizeof(rnd));
+    crypton_mldsa65_sign_rnd(sig, sk, msg, msg_len, rnd);
 }
 
 bool crypton_mldsa65_verify(const uint8_t *pk, const uint8_t *msg, size_t msg_len, const uint8_t *sig)

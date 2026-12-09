@@ -7,6 +7,22 @@
 
 #include "crypton.h"
 
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+static long cr_fail_after = -1;
+static int cr_fixed_random = -1;
+static int cr_read_fault = 0;
+void crypton_kat_fail_after(long n) { cr_fail_after = n; }
+void crypton_kat_fixed_random(int byte) { cr_fixed_random = byte; }
+void crypton_kat_read_fault(int mode) { cr_read_fault = mode; }
+bool crypton_kat_should_fail(void)
+{
+    if (cr_fail_after < 0) return false;
+    if (cr_fail_after == 0) return true;
+    cr_fail_after--;
+    return false;
+}
+#endif
+
 const char *crypton_status_string(crypton_status status)
 {
     switch (status) {
@@ -81,6 +97,9 @@ void crypton_buf_init(crypton_buf *buf)
 crypton_status crypton_buf_reserve(crypton_buf *buf, size_t need)
 {
     if (need <= buf->cap) return CRYPTON_OK;
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+    if (crypton_kat_should_fail()) return CRYPTON_ARITHMETIC_VIOLATION;
+#endif
     if (need > (size_t)1 << 30) return CRYPTON_OPERAND_TOO_LARGE;
     size_t want = buf->cap ? buf->cap * 2 : 16;
     while (want < need) {
@@ -126,6 +145,9 @@ void crypton_limbs_init(crypton_limbs *v)
 crypton_status crypton_limbs_reserve(crypton_limbs *v, size_t need)
 {
     if (need <= v->cap) return CRYPTON_OK;
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+    if (crypton_kat_should_fail()) return CRYPTON_ARITHMETIC_VIOLATION;
+#endif
     if (need > (size_t)1 << 28) return CRYPTON_OPERAND_TOO_LARGE;
     size_t want = v->cap ? v->cap * 2 : 4;
     while (want < need) {
@@ -460,11 +482,32 @@ void *cr_realloc(void *ptr, size_t old_size, size_t new_size)
 crypton_status crypton_random_fill(uint8_t *dst, size_t n)
 {
     if (n == 0) return CRYPTON_OK;
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+    if (crypton_kat_should_fail()) return CRYPTON_ENTROPY_FAILURE;
+    if (cr_fixed_random >= 0) {
+        cr_memset(dst, (uint8_t)cr_fixed_random, n);
+        return CRYPTON_OK;
+    }
+#endif
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0) return CRYPTON_ENTROPY_FAILURE;
     size_t done = 0;
     while (done < n) {
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+        ssize_t r;
+        if (cr_read_fault == 1) {
+            r = -1;
+            errno = EIO;
+        } else if (cr_read_fault == 2) {
+            cr_read_fault = 0;
+            r = -1;
+            errno = EINTR;
+        } else {
+            r = read(fd, dst + done, n - done);
+        }
+#else
         ssize_t r = read(fd, dst + done, n - done);
+#endif
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
             close(fd);

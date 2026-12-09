@@ -175,3 +175,63 @@ export function wasmModPow(baseHex: string, expHex: string, modHex: string): str
   count('mod_pow');
   return w().mod_pow(clean(baseHex), clean(expHex), clean(modHex));
 }
+
+export interface MlKem768KeyPair {
+  ek: Buffer;
+  dk: Buffer;
+}
+
+export interface MlKem768Encapsulation {
+  ct: Buffer;
+  ss: Buffer;
+}
+
+export interface MlDsa65KeyPair {
+  pk: Buffer;
+  sk: Buffer;
+}
+
+export function wasmMlkem768Keygen(): MlKem768KeyPair | null {
+  if (!wasmInstance) return null;
+  log('mlkem768_keygen');
+  count('mlkem768_keygen');
+  const out = w().mlkem768_keygen();
+  return { ek: Buffer.from(out.ek), dk: Buffer.from(out.dk) };
+}
+
+export function wasmMlkem768Encaps(ek: Buffer, m: Buffer): MlKem768Encapsulation | null {
+  if (!wasmInstance) return null;
+  log('mlkem768_encaps', `ek=${ek.length}B m=${m.length}B`);
+  count('mlkem768_encaps');
+  const out = w().mlkem768_encaps(ek, m);
+  return { ct: Buffer.from(out.ct), ss: Buffer.from(out.ss) };
+}
+
+export function wasmMlkem768Decaps(dk: Buffer, ct: Buffer): Buffer | null {
+  if (!wasmInstance) return null;
+  log('mlkem768_decaps', `dk=${dk.length}B ct=${ct.length}B`);
+  count('mlkem768_decaps');
+  return Buffer.from(w().mlkem768_decaps(dk, ct));
+}
+
+export function wasmMldsa65KeygenFromSeed(xi: Buffer): MlDsa65KeyPair | null {
+  if (!wasmInstance) return null;
+  log('mldsa65_keygen_from_seed', `xi=${xi.length}B`);
+  count('mldsa65_keygen_from_seed');
+  const out = w().mldsa65_keygen_from_seed(xi);
+  return { pk: Buffer.from(out.pk), sk: Buffer.from(out.sk) };
+}
+
+export function wasmMldsa65Sign(sk: Buffer, message: Buffer, rnd: Buffer): Buffer | null {
+  if (!wasmInstance) return null;
+  log('mldsa65_sign', `sk=${sk.length}B message=${message.length}B rnd=${rnd.length}B`);
+  count('mldsa65_sign');
+  return Buffer.from(w().mldsa65_sign(sk, message, rnd));
+}
+
+export function wasmMldsa65Verify(pk: Buffer, message: Buffer, sig: Buffer): boolean | null {
+  if (!wasmInstance) return null;
+  log('mldsa65_verify', `pk=${pk.length}B message=${message.length}B sig=${sig.length}B`);
+  count('mldsa65_verify');
+  return w().mldsa65_verify(pk, message, sig);
+}

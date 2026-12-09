@@ -820,10 +820,6 @@ static crypton_status crl_random_in_range(const crypton_limb *n, size_t nn, cryp
     if (st != CRYPTON_OK) goto done;
     st = crl_sub_one(t2.v, t2.len, &span);
     if (st != CRYPTON_OK) goto done;
-    if (crypton_bigint_is_zero(span.v, span.len)) {
-        st = CRYPTON_MODULUS_IS_ZERO;
-        goto done;
-    }
     size_t l = nn;
     st = crypton_limbs_resize(&pow2, l + 1, 0);
     if (st != CRYPTON_OK) goto done;
@@ -922,10 +918,6 @@ crypton_status crypton_miller_rabin(const crypton_limb *n, size_t nn, uint32_t r
             *result = false;
             return CRYPTON_OK;
         }
-    }
-    if ((n[0] & 1u) == 0u) {
-        *result = false;
-        return CRYPTON_OK;
     }
     crypton_limbs nm1, d, d_tmp, a, x, x2;
     crypton_mont_ctx ctx;

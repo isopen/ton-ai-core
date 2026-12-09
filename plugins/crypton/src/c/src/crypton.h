@@ -66,6 +66,13 @@ typedef struct {
 
 const char *crypton_status_string(crypton_status status);
 
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+void crypton_kat_fail_after(long n);
+bool crypton_kat_should_fail(void);
+void crypton_kat_fixed_random(int byte);
+void crypton_kat_read_fault(int mode);
+#endif
+
 void crypton_wipe(void *ptr, size_t len);
 bool crypton_ct_eq(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen);
 
@@ -142,6 +149,7 @@ enum {
 
 void crypton_mldsa65_keygen_from_seed(uint8_t *pk, uint8_t *sk, const uint8_t xi[32]);
 void crypton_mldsa65_sign(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len);
+void crypton_mldsa65_sign_rnd(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len, const uint8_t rnd[32]);
 bool crypton_mldsa65_verify(const uint8_t *pk, const uint8_t *msg, size_t msg_len, const uint8_t *sig);
 
 bool crypton_bigint_is_zero(const crypton_limb *a, size_t an);

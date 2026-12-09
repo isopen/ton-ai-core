@@ -294,3 +294,29 @@ pub fn shake256(data: &[u8], out: &mut [u8]) {
     st.pad(0x1f);
     st.squeeze(out);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        const D: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::new();
+        for &b in bytes {
+            s.push(D[(b >> 4) as usize] as char);
+            s.push(D[(b & 15) as usize] as char);
+        }
+        s
+    }
+
+    #[test]
+    fn sha1_multi_block() {
+        assert_eq!(hex(&sha1(&[0x61u8; 1000])), "291e9a6c66994949b57ba5e650361e98fc36b1ba");
+    }
+
+    #[test]
+    fn sha256_two_block_tail() {
+        assert_eq!(hex(&sha256(&[0x61u8; 56])), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+        assert_eq!(hex(&sha256(&[0x62u8; 63])), "94e419fabac7f930810f9636354042f8c1426d2f834d4ab65c93dc1e69326b13");
+    }
+}

@@ -81,7 +81,12 @@ export { AesCtrCipher } from './typescript/src/aes-256-ctr';
 import { initWasm, isWasmAvailable, isWasmLoggingEnabled,
          enableWasmLogging, getWasmCallStats, resetWasmCallStats,
          wasmGetRandomBytes, wasmSha1, wasmSha256, wasmIsProbablyPrime,
-         wasmHmacSha256, wasmHmacSha512, wasmModPow, deinitWasm } from './wasm-adapter';
+         wasmHmacSha256, wasmHmacSha512, wasmModPow, deinitWasm,
+         wasmMlkem768Keygen, wasmMlkem768Encaps, wasmMlkem768Decaps,
+         wasmMldsa65KeygenFromSeed, wasmMldsa65Sign, wasmMldsa65Verify } from './wasm-adapter';
+import type { MlKem768KeyPair, MlKem768Encapsulation, MlDsa65KeyPair } from './wasm-adapter';
+
+export type { MlKem768KeyPair, MlKem768Encapsulation, MlDsa65KeyPair } from './wasm-adapter';
 
 let _wasmReady = false;
 let _wasmInitPromise: Promise<void> | null = null;
@@ -250,6 +255,30 @@ export function isCryptonWasmActive(): boolean {
   return _wasmReady && isWasmAvailable();
 }
 
+export function mlkem768Keygen(): MlKem768KeyPair {
+  return must(wasmMlkem768Keygen(), 'mlkem768_keygen');
+}
+
+export function mlkem768Encaps(ek: Buffer, m: Buffer): MlKem768Encapsulation {
+  return must(wasmMlkem768Encaps(ek, m), 'mlkem768_encaps');
+}
+
+export function mlkem768Decaps(dk: Buffer, ct: Buffer): Buffer {
+  return must(wasmMlkem768Decaps(dk, ct), 'mlkem768_decaps');
+}
+
+export function mldsa65KeygenFromSeed(xi: Buffer): MlDsa65KeyPair {
+  return must(wasmMldsa65KeygenFromSeed(xi), 'mldsa65_keygen_from_seed');
+}
+
+export function mldsa65Sign(sk: Buffer, message: Buffer, rnd: Buffer): Buffer {
+  return must(wasmMldsa65Sign(sk, message, rnd), 'mldsa65_sign');
+}
+
+export function mldsa65Verify(pk: Buffer, message: Buffer, sig: Buffer): boolean {
+  return must(wasmMldsa65Verify(pk, message, sig), 'mldsa65_verify');
+}
+
 export { enableWasmLogging, isWasmLoggingEnabled, getWasmCallStats, resetWasmCallStats };
 
 export const crypton = {
@@ -294,6 +323,12 @@ export const crypton = {
   pemToBigInts,
   rsaFingerprint,
   rsaEncryptRaw,
+  mlkem768Keygen,
+  mlkem768Encaps,
+  mlkem768Decaps,
+  mldsa65KeygenFromSeed,
+  mldsa65Sign,
+  mldsa65Verify,
   modPow,
   modPowBranchless,
   modPowConstantTime,

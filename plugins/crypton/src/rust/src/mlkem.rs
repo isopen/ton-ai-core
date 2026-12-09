@@ -3,8 +3,6 @@ use crate::hashes::{sha3_256, sha3_512, shake256, KeccakState};
 pub const Q: i32 = 3329;
 pub const N: usize = 256;
 pub const K: usize = 3;
-const ETA1: usize = 2;
-const ETA2: usize = 2;
 const DU: usize = 10;
 const DV: usize = 4;
 
@@ -117,6 +115,7 @@ fn poly_mul_ntt(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
+#[cfg(test)]
 fn poly_mul(a: &Poly, b: &Poly) -> Poly {
     let mut ah = *a;
     let mut bh = *b;
@@ -143,29 +142,14 @@ fn poly_sub(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
-fn cbd(buf: &[u8], eta: usize) -> Poly {
+fn cbd(buf: &[u8]) -> Poly {
     let mut r = [0i16; N];
-    if eta == 2 {
-        for i in 0..N / 8 {
-            let t = u32::from_le_bytes([buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]]);
-            for j in 0..8 {
-                let a = ((t >> (4 * j)) & 1) as i32 + ((t >> (4 * j + 1)) & 1) as i32;
-                let b = ((t >> (4 * j + 2)) & 1) as i32 + ((t >> (4 * j + 3)) & 1) as i32;
-                r[8 * i + j] = ((a - b + Q) % Q) as i16;
-            }
-        }
-    } else {
-        for i in 0..N / 4 {
-            let t = (buf[3 * i] as u32) | ((buf[3 * i + 1] as u32) << 8) | ((buf[3 * i + 2] as u32) << 16);
-            for j in 0..4 {
-                let a = ((t >> (6 * j)) & 1) as i32
-                    + ((t >> (6 * j + 1)) & 1) as i32
-                    + ((t >> (6 * j + 2)) & 1) as i32;
-                let b = ((t >> (6 * j + 3)) & 1) as i32
-                    + ((t >> (6 * j + 4)) & 1) as i32
-                    + ((t >> (6 * j + 5)) & 1) as i32;
-                r[4 * i + j] = ((a - b + Q) % Q) as i16;
-            }
+    for i in 0..N / 8 {
+        let t = u32::from_le_bytes([buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]]);
+        for j in 0..8 {
+            let a = ((t >> (4 * j)) & 1) as i32 + ((t >> (4 * j + 1)) & 1) as i32;
+            let b = ((t >> (4 * j + 2)) & 1) as i32 + ((t >> (4 * j + 3)) & 1) as i32;
+            r[8 * i + j] = ((a - b + Q) % Q) as i16;
         }
     }
     r
@@ -208,13 +192,13 @@ fn sample_ntt(seed: &[u8], x: u8, y: u8) -> Poly {
     r
 }
 
-fn prf(seed: &[u8; 32], nonce: u8, eta: usize) -> Poly {
+fn prf(seed: &[u8; 32], nonce: u8) -> Poly {
     let mut input = [0u8; 33];
     input[..32].copy_from_slice(seed);
     input[32] = nonce;
-    let mut out = [0u8; 192];
-    shake256(&input, &mut out[..64 * eta]);
-    cbd(&out[..64 * eta], eta)
+    let mut out = [0u8; 128];
+    shake256(&input, &mut out);
+    cbd(&out)
 }
 
 fn encode12(p: &Poly, out: &mut [u8]) {
@@ -361,8 +345,8 @@ fn k_pke_keygen(d: &[u8; 32]) -> ([u8; EK_BYTES], [u8; 384 * K]) {
     let mut s = [[0i16; N]; K];
     let mut e = [[0i16; N]; K];
     for i in 0..K {
-        s[i] = prf(&sigma, i as u8, ETA1);
-        e[i] = prf(&sigma, (K + i) as u8, ETA1);
+        s[i] = prf(&sigma, i as u8);
+        e[i] = prf(&sigma, (K + i) as u8);
         ntt(&mut s[i]);
         ntt(&mut e[i]);
     }
@@ -400,11 +384,11 @@ fn k_pke_encrypt(ek: &[u8; EK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_BYT
     let mut r_hat = [[0i16; N]; K];
     let mut e1 = [[0i16; N]; K];
     for i in 0..K {
-        r_hat[i] = prf(r, i as u8, ETA1);
+        r_hat[i] = prf(r, i as u8);
         ntt(&mut r_hat[i]);
-        e1[i] = prf(r, (K + i) as u8, ETA2);
+        e1[i] = prf(r, (K + i) as u8);
     }
-    let e2 = prf(r, (2 * K) as u8, ETA2);
+    let e2 = prf(r, (2 * K) as u8);
 
     let mut u = [[0i16; N]; K];
     for i in 0..K {
@@ -626,5 +610,39 @@ mod tests {
         let rejected = decaps(&dk, &bad);
         assert_ne!(rejected, ss);
         assert_eq!(rejected, decaps(&dk, &bad));
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn const_helpers_run_at_runtime() {
+        assert_eq!(pow_mod(17, 0, Q), 1);
+        assert_eq!(pow_mod(17, 1, Q), 17);
+        assert_eq!(bitrev7(0), 0);
+        assert_eq!(bitrev7(1), 64);
+        let z = make_zetas();
+        assert_eq!(z[0], 1);
+        assert_eq!(z[1], pow_mod(17, 64, Q));
+    }
+
+    #[test]
+    fn keygen_encaps_decaps_roundtrip() {
+        let (ek, dk) = keygen().unwrap();
+        let (ct, ss) = encaps(&ek).unwrap();
+        assert_eq!(decaps(&dk, &ct), ss);
+    }
+
+    #[test]
+    fn encaps_rejects_invalid_ek() {
+        let mut ek = [0u8; EK_BYTES];
+        ek[0] = 0x01;
+        ek[1] = 0x0d;
+        assert!(encaps_derand(&ek, &[0u8; 32]).is_none());
+        let mut ek2 = [0u8; EK_BYTES];
+        ek2[2] = 0xd1;
+        assert!(encaps_derand(&ek2, &[0u8; 32]).is_none());
     }
 }

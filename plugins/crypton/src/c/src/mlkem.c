@@ -100,34 +100,17 @@ static void poly_sub(mlkem_poly out, const mlkem_poly a, const mlkem_poly b)
     for (size_t i = 0; i < MLKEM_N; i++) out[i] = mod_q(a[i] - b[i]);
 }
 
-static void poly_cbd(mlkem_poly r, const uint8_t *buf, size_t eta)
+static void poly_cbd(mlkem_poly r, const uint8_t *buf)
 {
-    if (eta == 2) {
-        for (size_t i = 0; i < MLKEM_N / 8; i++) {
-            uint32_t t = (uint32_t)buf[4 * i]
-                | ((uint32_t)buf[4 * i + 1] << 8)
-                | ((uint32_t)buf[4 * i + 2] << 16)
-                | ((uint32_t)buf[4 * i + 3] << 24);
-            for (size_t j = 0; j < 8; j++) {
-                int32_t a = (int32_t)((t >> (4 * j)) & 1) + (int32_t)((t >> (4 * j + 1)) & 1);
-                int32_t b = (int32_t)((t >> (4 * j + 2)) & 1) + (int32_t)((t >> (4 * j + 3)) & 1);
-                r[8 * i + j] = mod_q(a - b);
-            }
-        }
-    } else {
-        for (size_t i = 0; i < MLKEM_N / 4; i++) {
-            uint32_t t = (uint32_t)buf[3 * i]
-                | ((uint32_t)buf[3 * i + 1] << 8)
-                | ((uint32_t)buf[3 * i + 2] << 16);
-            for (size_t j = 0; j < 4; j++) {
-                int32_t a = (int32_t)((t >> (6 * j)) & 1)
-                    + (int32_t)((t >> (6 * j + 1)) & 1)
-                    + (int32_t)((t >> (6 * j + 2)) & 1);
-                int32_t b = (int32_t)((t >> (6 * j + 3)) & 1)
-                    + (int32_t)((t >> (6 * j + 4)) & 1)
-                    + (int32_t)((t >> (6 * j + 5)) & 1);
-                r[4 * i + j] = mod_q(a - b);
-            }
+    for (size_t i = 0; i < MLKEM_N / 8; i++) {
+        uint32_t t = (uint32_t)buf[4 * i]
+            | ((uint32_t)buf[4 * i + 1] << 8)
+            | ((uint32_t)buf[4 * i + 2] << 16)
+            | ((uint32_t)buf[4 * i + 3] << 24);
+        for (size_t j = 0; j < 8; j++) {
+            int32_t a = (int32_t)((t >> (4 * j)) & 1) + (int32_t)((t >> (4 * j + 1)) & 1);
+            int32_t b = (int32_t)((t >> (4 * j + 2)) & 1) + (int32_t)((t >> (4 * j + 3)) & 1);
+            r[8 * i + j] = mod_q(a - b);
         }
     }
 }
@@ -155,14 +138,14 @@ static void poly_sample_ntt(mlkem_poly r, const uint8_t rho[32], uint8_t x, uint
     }
 }
 
-static void poly_prf(mlkem_poly r, const uint8_t seed[32], uint8_t nonce, size_t eta)
+static void poly_prf(mlkem_poly r, const uint8_t seed[32], uint8_t nonce)
 {
     uint8_t input[33];
     cr_memcpy(input, seed, 32);
     input[32] = nonce;
-    uint8_t out[192];
-    crypton_shake256(input, sizeof(input), out, 64 * eta);
-    poly_cbd(r, out, eta);
+    uint8_t out[128];
+    crypton_shake256(input, sizeof(input), out, sizeof(out));
+    poly_cbd(r, out);
 }
 
 static void poly_encode12(const mlkem_poly p, uint8_t *out)
@@ -288,8 +271,8 @@ static void k_pke_keygen(uint8_t *ek, uint8_t *dk_pke, const uint8_t d[32])
     mlkem_poly e[MLKEM_K];
     mlkem_poly t[MLKEM_K];
     for (size_t i = 0; i < MLKEM_K; i++) {
-        poly_prf(s[i], sigma, (uint8_t)i, MLKEM_ETA1);
-        poly_prf(e[i], sigma, (uint8_t)(MLKEM_K + i), MLKEM_ETA1);
+        poly_prf(s[i], sigma, (uint8_t)i);
+        poly_prf(e[i], sigma, (uint8_t)(MLKEM_K + i));
         poly_ntt(s[i]);
         poly_ntt(e[i]);
     }
@@ -320,12 +303,12 @@ static void k_pke_encrypt(uint8_t *ct, const uint8_t *ek, const uint8_t m[32], c
     mlkem_poly r_hat[MLKEM_K];
     mlkem_poly e1[MLKEM_K];
     for (size_t i = 0; i < MLKEM_K; i++) {
-        poly_prf(r_hat[i], r, (uint8_t)i, MLKEM_ETA1);
+        poly_prf(r_hat[i], r, (uint8_t)i);
         poly_ntt(r_hat[i]);
-        poly_prf(e1[i], r, (uint8_t)(MLKEM_K + i), MLKEM_ETA2);
+        poly_prf(e1[i], r, (uint8_t)(MLKEM_K + i));
     }
     mlkem_poly e2;
-    poly_prf(e2, r, (uint8_t)(2 * MLKEM_K), MLKEM_ETA2);
+    poly_prf(e2, r, (uint8_t)(2 * MLKEM_K));
 
     for (size_t i = 0; i < MLKEM_K; i++) {
         mlkem_poly acc;

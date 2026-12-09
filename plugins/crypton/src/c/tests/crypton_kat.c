@@ -2315,7 +2315,414 @@ static void test_mldsa65_kat(void)
     bad[0] ^= 1;
     if (crypton_mldsa65_verify(pk, msg, sizeof(msg), bad)) kat_fail("mldsa65 tampered sig");
     if (crypton_mldsa65_verify(pk, msg, sizeof(msg) - 1, sig)) kat_fail("mldsa65 wrong message");
+
+    uint8_t rnd[32];
+    for (size_t i = 0; i < 32; i++) rnd[i] = (uint8_t)(0x80 + i);
+    crypton_mldsa65_sign_rnd(sig, sk, msg, sizeof(msg), rnd);
+    kat_expect_sha256("mldsa65 hedged sig", sig, sizeof(sig),
+        "c69dab9806e116df5aeb3a2ab507599d776bb9b0ec33a1bd6d5cbe48cdd1b583");
+    if (!crypton_mldsa65_verify(pk, msg, sizeof(msg), sig)) kat_fail("mldsa65 hedged verify");
 }
+
+static void kat_expect_status(const char *name, crypton_status got, crypton_status want)
+{
+    if (got != want) kat_fail(name);
+}
+
+static void test_status_string_table(void)
+{
+    for (int s = CRYPTON_OK; s <= CRYPTON_INVALID_KEY_MATERIAL; s++) {
+        const char *txt = crypton_status_string((crypton_status)s);
+        if (txt == NULL || txt[0] == 0) kat_fail("status string empty");
+    }
+    if (strcmp(crypton_status_string(CRYPTON_AUTHENTICATION_FAILURE), "authentication failed: MAC mismatch") != 0) kat_fail("status string text");
+}
+
+static void test_platform_edges(void)
+{
+    uint8_t ov[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    static const uint8_t want[8] = {0, 1, 0, 1, 2, 3, 4, 5};
+    cr_memcpy(ov + 2, ov, 6);
+    if (memcmp(ov, want, sizeof(want)) != 0) kat_fail("memcpy overlap");
+
+    crypton_limbs v;
+    crypton_limbs_init(&v);
+    if (crypton_limbs_resize(&v, 3, 7) != CRYPTON_OK) kat_fail("limbs resize grow");
+    if (v.len != 3 || v.v[0] != 7 || v.v[2] != 7) kat_fail("limbs resize grow value");
+    if (crypton_limbs_resize(&v, 1, 0) != CRYPTON_OK) kat_fail("limbs resize shrink");
+    if (v.len != 1 || v.v[0] != 7) kat_fail("limbs resize shrink value");
+    if (crypton_limbs_resize(&v, 0, 0) != CRYPTON_OK) kat_fail("limbs resize zero");
+    crypton_limbs_free(&v);
+
+    crypton_buf rb;
+    if (crypton_get_random_bytes(0, &rb) != CRYPTON_OK) kat_fail("random zero");
+    if (rb.len != 0 || rb.data != NULL) kat_fail("random zero value");
+    crypton_buf_free(&rb);
+}
+
+static void test_shake128(void)
+{
+    uint8_t out[32];
+    crypton_buf b;
+    b.data = out;
+    b.len = sizeof(out);
+    b.cap = sizeof(out);
+    crypton_shake128((const uint8_t *)"", 0, out, sizeof(out));
+    if (!kat_buf_hex_eq(&b, "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26")) kat_fail("shake128 empty");
+    crypton_shake128((const uint8_t *)"abc", 3, out, sizeof(out));
+    if (!kat_buf_hex_eq(&b, "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8")) kat_fail("shake128 abc");
+}
+
+static void test_hmac_sha256_long_key(void)
+{
+    uint8_t key[100];
+    for (size_t i = 0; i < sizeof(key); i++) key[i] = (uint8_t)i;
+    crypton_buf out;
+    if (crypton_hmac_sha256(key, sizeof(key), (const uint8_t *)"abc", 3, &out) != CRYPTON_OK) {
+        kat_fail("hmac256 long key st");
+        return;
+    }
+    if (!kat_buf_hex_eq(&out, "26046d5e7422f9d5acc772ba5b517d0a88b955ad808252129bca3889b5155029")) kat_fail("hmac256 long key");
+    crypton_buf_free(&out);
+}
+
+static void test_mul_mod(void)
+{
+    crypton_limbs a, b, m, r;
+    crypton_limbs_init(&a);
+    crypton_limbs_init(&b);
+    crypton_limbs_init(&m);
+    crypton_limbs_init(&r);
+    if (crypton_hex_to_limbs("deadbeefcafebabe1122334455667788", 32, &a) != CRYPTON_OK) kat_fail("mul_mod a");
+    if (crypton_hex_to_limbs("fedcba98765432100123456789abcdef", 32, &b) != CRYPTON_OK) kat_fail("mul_mod b");
+    if (crypton_hex_to_limbs("ffffffffffffffffffffffffffffff61", 32, &m) != CRYPTON_OK) kat_fail("mul_mod m");
+    if (crypton_mul_mod(a.v, a.len, b.v, b.len, m.v, m.len, &r) != CRYPTON_OK) {
+        kat_fail("mul_mod st");
+    } else {
+        crypton_buf h;
+        if (crypton_limbs_to_hex(r.v, r.len, &h) != CRYPTON_OK) {
+            kat_fail("mul_mod hex");
+        } else {
+            if (!kat_buf_str_eq(&h, "11d7265e6c60fb204093424cc0940d36")) kat_fail("mul_mod value");
+            crypton_buf_free(&h);
+        }
+    }
+    crypton_limbs_free(&r);
+    crypton_limbs_init(&r);
+
+    crypton_limbs z;
+    crypton_limbs_init(&z);
+    crypton_limbs_resize(&z, 1, 0);
+    z.v[0] = 0;
+    z.len = 1;
+    if (crypton_mul_mod(a.v, a.len, b.v, b.len, z.v, z.len, &r) != CRYPTON_DIVISION_BY_ZERO) kat_fail("mul_mod zero modulus");
+    crypton_limbs_free(&z);
+    crypton_limbs_free(&r);
+    crypton_limbs_free(&a);
+    crypton_limbs_free(&b);
+    crypton_limbs_free(&m);
+}
+
+static void test_mont_edge_paths(void)
+{
+    crypton_limb one[1] = {1};
+    crypton_mont_ctx ctx;
+    if (!crypton_mont_ctx_new(one, 1, &ctx)) {
+        kat_fail("mont ctx one");
+        return;
+    }
+    crypton_limbs out;
+    crypton_limbs_init(&out);
+    if (crypton_mont_mod_pow(one, 1, one, 1, &ctx, &out) != CRYPTON_OK) kat_fail("mont pow mod 1 st");
+    else if (out.len != 1 || out.v[0] != 0) kat_fail("mont pow mod 1 value");
+    crypton_limbs_free(&out);
+    crypton_limb two[2] = {2, 1};
+    if (crypton_mont_mul(&ctx, two, 2, one, 1, &out) != CRYPTON_OPERAND_TOO_LARGE) kat_fail("mont mul too large");
+    crypton_mont_ctx_free(&ctx);
+    crypton_limb oddmod[1] = {97};
+    crypton_mont_ctx ctx97;
+    if (!crypton_mont_ctx_new(oddmod, 1, &ctx97)) {
+        kat_fail("mont ctx 97");
+        return;
+    }
+    if (crypton_mont_mod_pow(two, 2, one, 1, &ctx97, &out) != CRYPTON_OPERAND_TOO_LARGE) kat_fail("mont pow too large");
+    crypton_mont_ctx_free(&ctx97);
+}
+
+static void test_bigint_edge_paths(void)
+{
+    crypton_limbs out;
+    crypton_limbs_init(&out);
+    if (crypton_bigint_add(NULL, 0, NULL, 0, &out) != CRYPTON_OK) kat_fail("add zero st");
+    else if (out.len != 1 || out.v[0] != 0) kat_fail("add zero value");
+    crypton_limbs_free(&out);
+    crypton_limbs_init(&out);
+
+    if (crypton_bytes_to_limbs_be(NULL, 0, &out) != CRYPTON_OK) kat_fail("bytes zero st");
+    else if (out.len != 1 || out.v[0] != 0) kat_fail("bytes zero value");
+    crypton_limbs_free(&out);
+    crypton_limbs_init(&out);
+
+    if (crypton_hex_to_limbs("abc", 3, &out) != CRYPTON_OK) kat_fail("hex odd st");
+    else if (out.len != 1 || out.v[0] != 0xabc) kat_fail("hex odd value");
+    crypton_limbs_free(&out);
+    crypton_limbs_init(&out);
+
+    crypton_limb one[1] = {1};
+    crypton_limb two[1] = {2};
+    crypton_limb even[1] = {96};
+    crypton_limb odd[1] = {97};
+    size_t huge = (size_t)1 << 30;
+
+    if (crypton_bigint_mod_pow(two, 1, one, 1, one, 1, &out) != CRYPTON_OK) kat_fail("mod pow mod 1 st");
+    else if (out.len != 1 || out.v[0] != 0) kat_fail("mod pow mod 1 value");
+    crypton_limbs_free(&out);
+    crypton_limbs_init(&out);
+
+    if (crypton_bigint_mod_pow(two, huge, one, 1, odd, 1, &out) != CRYPTON_OPERAND_TOO_LARGE) kat_fail("mod pow huge base");
+    if (crypton_bigint_legacy_mod_pow(two, huge, one, 1, even, 1, &out) != CRYPTON_OPERAND_TOO_LARGE) kat_fail("legacy mod pow huge base");
+
+    if (crypton_bigint_mod_inv(two, 1, one, 1, &out) != CRYPTON_OK) kat_fail("mod inv one st");
+    else if (out.len != 1 || out.v[0] != 0) kat_fail("mod inv one value");
+    crypton_limbs_free(&out);
+}
+
+static void test_mod_pow_blind_no_inverse(void)
+{
+    crypton_limb base[1] = {5};
+    crypton_limb exp[1] = {3};
+    crypton_limb mod[1] = {97};
+    crypton_limb blinder[1] = {97};
+    crypton_limbs out;
+    crypton_limbs_init(&out);
+    if (crypton_mod_pow_blind_with(base, 1, exp, 1, mod, 1, blinder, 1, &out) != CRYPTON_NO_MODULAR_INVERSE) kat_fail("blind no inverse");
+    crypton_limbs_free(&out);
+}
+
+static void test_mr_fermat_f6(void)
+{
+    bool res = true;
+    if (crypton_is_probably_prime("10000000000000001", 17, 16, &res) != CRYPTON_OK) kat_fail("mr fermat f6 st");
+    if (res) kat_fail("mr fermat f6 composite");
+}
+
+static void test_prime_edge_paths(void)
+{
+    bool res = true;
+    if (crypton_is_probably_prime("0", 1, 1, &res) != CRYPTON_OK || res) kat_fail("mr zero");
+    if (crypton_is_probably_prime("1", 1, 1, &res) != CRYPTON_OK || res) kat_fail("mr one");
+    if (crypton_is_probably_prime("zz", 2, 1, &res) != CRYPTON_INVALID_HEX_CHAR) kat_fail("mr bad hex");
+    char big[2049];
+    for (size_t i = 0; i < sizeof(big); i++) big[i] = '1';
+    if (crypton_is_probably_prime(big, sizeof(big), 1, &res) != CRYPTON_OPERAND_TOO_LARGE) kat_fail("mr operand too large");
+}
+
+static void test_reserve_failure_paths(void)
+{
+    uint8_t key[32], iv16[16], iv32[32], data[64], mac[32];
+    for (size_t i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(iv16); i++) iv16[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(iv32); i++) iv32[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(mac); i++) mac[i] = (uint8_t)(i + 1);
+    size_t huge = (size_t)2 << 30;
+    crypton_buf out;
+
+    kat_expect_status("ecb enc huge", crypton_ecb_encrypt(key, 32, data, huge, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("ecb dec huge", crypton_ecb_decrypt(key, 32, data, huge, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("cbc enc huge", crypton_cbc_encrypt(key, 32, iv16, 16, data, huge, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("cbc dec huge", crypton_cbc_decrypt(key, 32, iv16, 16, data, huge, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("ige enc huge", crypton_ige_encrypt(data, huge, key, 32, iv32, 32, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("ige dec huge", crypton_ige_decrypt(data, huge, key, 32, iv32, 32, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("ctr huge", crypton_ctr_process(data, huge, key, 32, iv16, 16, 0, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("etm dec huge iv", crypton_cbc_decrypt_etm(mac, 32, key, 32, iv16, huge, data, 32, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("seal bad enc key", crypton_cbc_seal(mac, 32, key, 0, data, 16, &out), CRYPTON_INVALID_KEY_LENGTH);
+    kat_expect_status("hmac256 huge data", crypton_hmac_sha256(key, 32, data, huge, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("hmac512 huge data", crypton_hmac_sha512(key, 32, data, huge, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("pbkdf2 huge salt", crypton_pbkdf2_sha256(data, 8, data, huge, 1, 32, &out), CRYPTON_OPERAND_TOO_LARGE);
+    kat_expect_status("hkdf huge info", crypton_hkdf_sha512_expand(mac, 32, data, huge, 32, &out), CRYPTON_OPERAND_TOO_LARGE);
+}
+
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+static void test_deterministic_failure_paths(void)
+{
+    crypton_limb base[1] = {5};
+    crypton_limb exp[2] = {3, 1};
+    crypton_limb mod[1] = {15};
+    crypton_limbs out;
+    crypton_limbs_init(&out);
+    crypton_kat_fixed_random(5);
+    crypton_status st = crypton_mod_pow_auto(base, 1, exp, 2, mod, 1, &out);
+    crypton_kat_fixed_random(-1);
+    if (st != CRYPTON_BLINDING_EXHAUSTED) kat_fail("blinding exhausted");
+    crypton_limbs_free(&out);
+
+    bool res = false;
+    crypton_kat_fixed_random(0xff);
+    st = crypton_is_probably_prime("7fffffffffffffffffffffffffffffff", 32, 1, &res);
+    crypton_kat_fixed_random(-1);
+    if (st != CRYPTON_ENTROPY_FAILURE) kat_fail("random range exhausted");
+    if (res) kat_fail("random range result");
+
+    for (long fa = 0; fa < 160; fa++) {
+        crypton_limbs out;
+        crypton_limbs_init(&out);
+        crypton_limb b2[1] = {5};
+        crypton_limb e2[2] = {3, 1};
+        crypton_limb m2[1] = {97};
+        crypton_kat_fixed_random(5);
+        crypton_kat_fail_after(fa);
+        (void)crypton_mod_pow_auto(b2, 1, e2, 2, m2, 1, &out);
+        crypton_kat_fail_after(-1);
+        crypton_kat_fixed_random(-1);
+        crypton_limbs_free(&out);
+    }
+    for (long fa = 0; fa < 240; fa++) {
+        bool res2 = false;
+        crypton_kat_fixed_random(0xff);
+        crypton_kat_fail_after(fa);
+        (void)crypton_is_probably_prime("7fffffffffffffffffffffffffffffff", 32, 1, &res2);
+        crypton_kat_fail_after(-1);
+        crypton_kat_fixed_random(-1);
+    }
+
+    crypton_buf rb;
+    crypton_buf_init(&rb);
+    crypton_kat_read_fault(2);
+    if (crypton_get_random_bytes(8, &rb) != CRYPTON_OK) kat_fail("read intr retry");
+    if (rb.len != 8) kat_fail("read intr len");
+    crypton_buf_free(&rb);
+    crypton_buf_init(&rb);
+    crypton_kat_read_fault(1);
+    if (crypton_get_random_bytes(8, &rb) != CRYPTON_ENTROPY_FAILURE) kat_fail("read error");
+    crypton_buf_free(&rb);
+}
+
+static void test_fault_injection_sweep(void)
+{
+    uint8_t key[32], data[64], prk[64], info[8];
+    for (size_t i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(prk); i++) prk[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(info); i++) info[i] = (uint8_t)(i + 1);
+
+    for (long fa = 0; fa < 12; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_hmac_sha256(key, 32, data, 64, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+    for (long fa = 0; fa < 12; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_hmac_sha512(key, 32, data, 64, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+    for (long fa = 0; fa < 8; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_hkdf_sha512_extract(key, 32, data, 32, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+    for (long fa = 0; fa < 24; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_hkdf_sha512_expand(prk, 64, info, 8, 256, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+    for (long fa = 0; fa < 24; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_pbkdf2_sha256(key, 32, data, 16, 2, 64, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+    for (long fa = 0; fa < 32; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_cbc_encrypt_etm(key, 32, key, 32, data, 16, data, 64, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+    for (long fa = 0; fa < 120; fa++) {
+        crypton_buf sealed;
+        crypton_buf_init(&sealed);
+        crypton_kat_fail_after(fa);
+        (void)crypton_cbc_seal(key, 32, key, 32, data, 64, &sealed);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&sealed);
+    }
+    for (long fa = 0; fa < 160; fa++) {
+        crypton_limbs out;
+        crypton_limbs_init(&out);
+        crypton_limb base[1] = {5};
+        crypton_limb exp[2] = {3, 1};
+        crypton_limb mod[1] = {97};
+        crypton_kat_fail_after(fa);
+        (void)crypton_mod_pow_auto(base, 1, exp, 2, mod, 1, &out);
+        crypton_kat_fail_after(-1);
+        crypton_limbs_free(&out);
+    }
+    for (long fa = 0; fa < 200; fa++) {
+        bool res = false;
+        crypton_kat_fail_after(fa);
+        (void)crypton_is_probably_prime("10001", 5, 1, &res);
+        crypton_kat_fail_after(-1);
+    }
+    for (long fa = 0; fa < 16; fa++) {
+        crypton_limbs out;
+        crypton_limbs_init(&out);
+        crypton_limb a[1] = {7};
+        crypton_limb m[1] = {97};
+        crypton_kat_fail_after(fa);
+        (void)crypton_bigint_mod_inv(a, 1, m, 1, &out);
+        crypton_kat_fail_after(-1);
+        crypton_limbs_free(&out);
+    }
+    {
+        crypton_limb a[32], b[32];
+        for (size_t i = 0; i < 32; i++) {
+            a[i] = (crypton_limb)(i + 1);
+            b[i] = (crypton_limb)(100 - i);
+        }
+        for (long fa = 0; fa < 400; fa++) {
+            crypton_limbs out;
+            crypton_limbs_init(&out);
+            crypton_kat_fail_after(fa);
+            (void)crypton_bigint_mul(a, 32, b, 32, &out);
+            crypton_kat_fail_after(-1);
+            crypton_limbs_free(&out);
+        }
+    }
+    for (long fa = 0; fa < 8; fa++) {
+        crypton_limbs out;
+        crypton_limbs_init(&out);
+        crypton_kat_fail_after(fa);
+        (void)crypton_bytes_to_limbs_be(data, 9, &out);
+        crypton_kat_fail_after(-1);
+        crypton_limbs_free(&out);
+    }
+    for (long fa = 0; fa < 8; fa++) {
+        crypton_buf out;
+        crypton_buf_init(&out);
+        crypton_limb v[2] = {1, 2};
+        crypton_kat_fail_after(fa);
+        (void)crypton_limbs_to_hex(v, 2, &out);
+        crypton_kat_fail_after(-1);
+        crypton_buf_free(&out);
+    }
+}
+#endif
 
 int crypton_run_kat(void)
 {
@@ -2398,6 +2805,21 @@ int crypton_run_kat(void)
     test_scratch_mul_diff();
     test_mlkem768_kat();
     test_mldsa65_kat();
+    test_status_string_table();
+    test_platform_edges();
+    test_shake128();
+    test_hmac_sha256_long_key();
+    test_mul_mod();
+    test_mont_edge_paths();
+    test_bigint_edge_paths();
+    test_mod_pow_blind_no_inverse();
+    test_mr_fermat_f6();
+    test_prime_edge_paths();
+    test_reserve_failure_paths();
+#ifdef CRYPTON_KAT_FAULT_INJECTION
+    test_deterministic_failure_paths();
+    test_fault_injection_sweep();
+#endif
     return kat_failures;
 }
 

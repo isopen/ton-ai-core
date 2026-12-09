@@ -256,9 +256,8 @@ pub fn bytes_to_limbs_be(bytes: &[u8]) -> Vec<Limb> {
     let mut acc: Limb = 0;
     let mut filled = 0usize;
     for _ in 0..pad {
-        acc = (acc << 8) | 0;
+        acc <<= 8;
         filled += 1;
-        if filled == 8 { limbs.push(acc); acc = 0; filled = 0; }
     }
     for &b in bytes {
         acc = (acc << 8) | b as Limb;
@@ -496,4 +495,25 @@ pub fn limbs_to_hex(limbs: &[Limb]) -> String {
     let h: String = trimmed.iter().rev().map(|l| format!("{:016x}", l)).collect();
     let t = h.trim_start_matches('0');
     if t.is_empty() { "0".to_string() } else { t.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_pow_covers_odd_even_and_edge_moduli() {
+        assert_eq!(mod_pow(&[2], &[10], &[1000]).unwrap(), vec![24]);
+        assert_eq!(mod_pow(&[2], &[10], &[1001]).unwrap(), vec![23]);
+        assert_eq!(mod_pow(&[2], &[10], &[1]).unwrap(), vec![0]);
+        assert_eq!(mod_pow(&[2], &[10], &[0]).unwrap_err(), crate::CryptoError::ModulusIsZero);
+    }
+
+    #[test]
+    fn bytes_to_limbs_pads_and_trims() {
+        assert_eq!(bytes_to_limbs_be(&[]), vec![0]);
+        assert_eq!(bytes_to_limbs_be(&[0x01, 0x02]), vec![0x0102]);
+        let b: Vec<u8> = (1..=17).collect();
+        assert_eq!(bytes_to_limbs_be(&b), vec![1, 0x0203040506070809, 0x0a0b0c0d0e0f1011]);
+    }
 }

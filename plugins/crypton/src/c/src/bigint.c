@@ -328,6 +328,8 @@ static crypton_status cr_sub_signed(const crypton_limb *a, size_t an, int aneg, 
 static crypton_status cr_mod_reduce_owned(crypton_limbs *a, const crypton_limb *m, size_t mn, crypton_limbs *out)
 {
     crypton_limbs q, r;
+    crypton_limbs_init(&q);
+    crypton_limbs_init(&r);
     crypton_status st = crypton_bigint_divmod(a->v, a->len, m, mn, &q, &r);
     crypton_limbs_free(a);
     crypton_limbs_free(&q);
@@ -471,45 +473,21 @@ static crypton_status bl_push(crypton_limbs *v, crypton_limb x)
 
 crypton_status crypton_bytes_to_limbs_be(const uint8_t *bytes, size_t len, crypton_limbs *out)
 {
+    size_t n = (len + 7) / 8;
+    size_t out_n = n > 0 ? n : 1;
     crypton_limbs o;
     crypton_limbs_init(&o);
-    crypton_status st = crypton_limbs_reserve(&o, len / 8 + 2);
+    crypton_status st = crypton_limbs_resize(&o, out_n, 0);
     if (st != CRYPTON_OK) return st;
-    size_t pad = (8 - len % 8) % 8;
-    uint64_t acc = 0;
-    size_t filled = 0;
-    for (size_t i = 0; i < pad; i++) {
-        acc = acc << 8;
-        filled++;
-        if (filled == 8) {
-            st = bl_push(&o, acc);
-            if (st != CRYPTON_OK) {
-                crypton_limbs_free(&o);
-                return st;
-            }
-            acc = 0;
-            filled = 0;
+    size_t skip = out_n * 8 - len;
+    for (size_t i = 0; i < out_n; i++) {
+        uint64_t acc = 0;
+        for (size_t j = 0; j < 8; j++) {
+            acc <<= 8;
+            size_t idx = i * 8 + j;
+            if (idx >= skip) acc |= bytes[idx - skip];
         }
-    }
-    for (size_t i = 0; i < len; i++) {
-        acc = (acc << 8) | (uint64_t)bytes[i];
-        filled++;
-        if (filled == 8) {
-            st = bl_push(&o, acc);
-            if (st != CRYPTON_OK) {
-                crypton_limbs_free(&o);
-                return st;
-            }
-            acc = 0;
-            filled = 0;
-        }
-    }
-    if (o.len == 0) {
-        st = bl_push(&o, 0);
-        if (st != CRYPTON_OK) {
-            crypton_limbs_free(&o);
-            return st;
-        }
+        o.v[out_n - 1 - i] = acc;
     }
     crypton_limbs_trim(&o);
     *out = o;
@@ -1012,10 +990,6 @@ crypton_status crypton_hex_to_limbs(const char *hex, size_t hex_len, crypton_lim
         crypton_limb tmp = limbs.v[i];
         limbs.v[i] = limbs.v[limbs.len - 1 - i];
         limbs.v[limbs.len - 1 - i] = tmp;
-    }
-    if (limbs.len == 0) {
-        st = bl_push(&limbs, 0);
-        if (st != CRYPTON_OK) goto done;
     }
     crypton_limbs_trim(&limbs);
     *out = limbs;

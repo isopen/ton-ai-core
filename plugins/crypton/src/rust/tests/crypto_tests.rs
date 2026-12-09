@@ -610,7 +610,7 @@ fn prop_mod_inv_random_pairs() {
         let alen = 1 + (rng.next() as usize % 2);
         let a = rng.limbs(alen);
         let mlen = 1 + (rng.next() as usize % 2);
-        let mut m = rng.limbs(mlen);
+        let m = rng.limbs(mlen);
         if bigint::is_zero(&m) || m == vec![1] { continue; }
         match bigint::mod_inv(&a, &m) {
             Ok(inv) => {

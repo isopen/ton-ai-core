@@ -1,4 +1,4 @@
-use crate::hashes::{sha3_256, shake256, KeccakState};
+use crate::hashes::{shake256, KeccakState};
 
 pub const Q: i32 = 8380417;
 pub const N: usize = 256;
@@ -151,6 +151,7 @@ fn poly_sub(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
+#[cfg(test)]
 fn poly_mul(a: &Poly, b: &Poly) -> Poly {
     let mut ah = *a;
     let mut bh = *b;
@@ -308,6 +309,7 @@ fn use_hint(hint: i32, a: i32) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn make_hint(z: i32, r: i32) -> i32 {
     if high_bits(r) != high_bits(mod_q(r as i64 + z as i64)) {
         1
@@ -838,7 +840,7 @@ mod tests {
             let mut h2 = [[0i32; N]; K];
             assert!(unpack_sig(&sig, &mut ct, &mut z2, &mut h2));
             let mut zp = [[0i32; N]; L];
-            let mut hp = [[0i32; N]; K];
+            let hp = [[0i32; N]; K];
             for i in 0..L { zp[i] = [3i32; N]; }
             pack_sig(&mut [0u8; SIG_BYTES], &ct, &zp, &hp);
         }
@@ -850,5 +852,48 @@ mod tests {
         let mut bad_hint = sig;
         bad_hint[SIG_BYTES - 1] ^= 1;
         let _ = verify(&pk, message, &bad_hint);
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn const_helpers_run_at_runtime() {
+        assert_eq!(pow_mod(1753, 0, Q as i64), 1);
+        assert_eq!(pow_mod(1753, 1, Q as i64), 1753);
+        assert_eq!(bitrev8(0), 0);
+        assert_eq!(bitrev8(1), 128);
+        let z = make_zetas();
+        assert_eq!(z[0], 1);
+        assert_eq!(z[1], pow_mod(1753, 128, Q as i64));
+    }
+
+    #[test]
+    fn sign_rejections_still_produce_valid_signatures() {
+        let (pk, sk) = keygen_from_seed(&[9u8; 32]);
+        for i in 0..64u8 {
+            let msg = [i; 17];
+            let sig = sign(&sk, &msg, &[i; 32]);
+            assert!(verify(&pk, &msg, &sig));
+        }
+    }
+
+    #[test]
+    fn verify_rejects_malformed_hint_and_z() {
+        let (pk, sk) = keygen_from_seed(&[7u8; 32]);
+        let message = b"coverage";
+        let sig = sign(&sk, message, &[0u8; 32]);
+        assert!(verify(&pk, message, &sig));
+        let hint_off = 48 + L * 640;
+        let mut bad_end = sig;
+        bad_end[hint_off + OMEGA] = (OMEGA + 1) as u8;
+        assert!(!verify(&pk, message, &bad_end));
+        let mut bad_z = sig;
+        bad_z[48] = 0;
+        bad_z[49] = 0;
+        bad_z[50] &= 0xf0;
+        assert!(!verify(&pk, message, &bad_z));
     }
 }

@@ -347,7 +347,7 @@ __attribute__((export_name("crw_mldsa65_sign"))) uint32_t crw_mldsa65_sign(uint3
         return (uint32_t)(uintptr_t)cr_block;
     }
     uint8_t sig[CRYPTON_MLDSA65_SIG_BYTES];
-    crypton_mldsa65_sign(sig, (const uint8_t *)(uintptr_t)skp, (const uint8_t *)(uintptr_t)mp, (size_t)ml);
+    crypton_mldsa65_sign_rnd(sig, (const uint8_t *)(uintptr_t)skp, (const uint8_t *)(uintptr_t)mp, (size_t)ml, (const uint8_t *)(uintptr_t)rp);
     cr_store(CRYPTON_OK, sig, sizeof(sig));
     crypton_wipe(sig, sizeof(sig));
     return (uint32_t)(uintptr_t)cr_block;
