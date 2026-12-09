@@ -29,6 +29,7 @@ const char *crypton_status_string(crypton_status status)
     case CRYPTON_ENTROPY_FAILURE: return "secure entropy source is unavailable";
     case CRYPTON_INVALID_ROUNDS: return "Miller-Rabin round count must be greater than zero";
     case CRYPTON_ARITHMETIC_VIOLATION: return "internal bignum arithmetic invariant violated";
+    case CRYPTON_INVALID_KEY_MATERIAL: return "invalid key material: coefficient exceeds the modulus";
     default: return "ok";
     }
 }

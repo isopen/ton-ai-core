@@ -282,4 +282,81 @@ __attribute__((export_name("crw_aes256_ctr_process"))) uint32_t crw_aes256_ctr_p
     return (uint32_t)(uintptr_t)cr_block;
 }
 
+__attribute__((export_name("crw_mlkem768_keygen"))) uint32_t crw_mlkem768_keygen(void)
+{
+    crypton_buf seed;
+    crypton_buf_init(&seed);
+    crypton_status st = crypton_get_random_bytes(64, &seed);
+    if (st != CRYPTON_OK) {
+        cr_store(st, 0, 0);
+        crypton_buf_free(&seed);
+        return (uint32_t)(uintptr_t)cr_block;
+    }
+    uint8_t out[CRYPTON_MLKEM768_EK_BYTES + CRYPTON_MLKEM768_DK_BYTES];
+    crypton_mlkem768_keygen_derand(out, out + CRYPTON_MLKEM768_EK_BYTES, seed.data, seed.data + 32);
+    cr_store(CRYPTON_OK, out, sizeof(out));
+    crypton_wipe(out, sizeof(out));
+    crypton_buf_free(&seed);
+    return (uint32_t)(uintptr_t)cr_block;
+}
+
+__attribute__((export_name("crw_mlkem768_encaps"))) uint32_t crw_mlkem768_encaps(uint32_t ekp, uint32_t ekl, uint32_t mp, uint32_t ml)
+{
+    if (ekl != CRYPTON_MLKEM768_EK_BYTES || ml != CRYPTON_MLKEM768_SS_BYTES) {
+        cr_store(CRYPTON_INVALID_KEY_MATERIAL, 0, 0);
+        return (uint32_t)(uintptr_t)cr_block;
+    }
+    uint8_t out[CRYPTON_MLKEM768_CT_BYTES + CRYPTON_MLKEM768_SS_BYTES];
+    crypton_status st = crypton_mlkem768_encaps_derand(out, out + CRYPTON_MLKEM768_CT_BYTES, (const uint8_t *)(uintptr_t)ekp, (const uint8_t *)(uintptr_t)mp);
+    if (st == CRYPTON_OK) cr_store(st, out, sizeof(out));
+    else cr_store(st, 0, 0);
+    crypton_wipe(out, sizeof(out));
+    return (uint32_t)(uintptr_t)cr_block;
+}
+
+__attribute__((export_name("crw_mlkem768_decaps"))) uint32_t crw_mlkem768_decaps(uint32_t dkp, uint32_t dkl, uint32_t ctp, uint32_t ctl)
+{
+    if (dkl != CRYPTON_MLKEM768_DK_BYTES || ctl != CRYPTON_MLKEM768_CT_BYTES) {
+        cr_store(CRYPTON_INVALID_KEY_MATERIAL, 0, 0);
+        return (uint32_t)(uintptr_t)cr_block;
+    }
+    uint8_t ss[CRYPTON_MLKEM768_SS_BYTES];
+    crypton_mlkem768_decaps(ss, (const uint8_t *)(uintptr_t)dkp, (const uint8_t *)(uintptr_t)ctp);
+    cr_store(CRYPTON_OK, ss, sizeof(ss));
+    crypton_wipe(ss, sizeof(ss));
+    return (uint32_t)(uintptr_t)cr_block;
+}
+
+__attribute__((export_name("crw_mldsa65_keygen_from_seed"))) uint32_t crw_mldsa65_keygen_from_seed(uint32_t xp, uint32_t xl)
+{
+    if (xl != 32) {
+        cr_store(CRYPTON_INVALID_KEY_MATERIAL, 0, 0);
+        return (uint32_t)(uintptr_t)cr_block;
+    }
+    uint8_t out[CRYPTON_MLDSA65_PK_BYTES + CRYPTON_MLDSA65_SK_BYTES];
+    crypton_mldsa65_keygen_from_seed(out, out + CRYPTON_MLDSA65_PK_BYTES, (const uint8_t *)(uintptr_t)xp);
+    cr_store(CRYPTON_OK, out, sizeof(out));
+    crypton_wipe(out, sizeof(out));
+    return (uint32_t)(uintptr_t)cr_block;
+}
+
+__attribute__((export_name("crw_mldsa65_sign"))) uint32_t crw_mldsa65_sign(uint32_t skp, uint32_t skl, uint32_t mp, uint32_t ml, uint32_t rp, uint32_t rl)
+{
+    if (skl != CRYPTON_MLDSA65_SK_BYTES || rl != 32) {
+        cr_store(CRYPTON_INVALID_KEY_MATERIAL, 0, 0);
+        return (uint32_t)(uintptr_t)cr_block;
+    }
+    uint8_t sig[CRYPTON_MLDSA65_SIG_BYTES];
+    crypton_mldsa65_sign(sig, (const uint8_t *)(uintptr_t)skp, (const uint8_t *)(uintptr_t)mp, (size_t)ml);
+    cr_store(CRYPTON_OK, sig, sizeof(sig));
+    crypton_wipe(sig, sizeof(sig));
+    return (uint32_t)(uintptr_t)cr_block;
+}
+
+__attribute__((export_name("crw_mldsa65_verify"))) int32_t crw_mldsa65_verify(uint32_t pkp, uint32_t pkl, uint32_t mp, uint32_t ml, uint32_t sp, uint32_t sl)
+{
+    if (pkl != CRYPTON_MLDSA65_PK_BYTES || sl != CRYPTON_MLDSA65_SIG_BYTES) return 2;
+    return crypton_mldsa65_verify((const uint8_t *)(uintptr_t)pkp, (const uint8_t *)(uintptr_t)mp, (size_t)ml, (const uint8_t *)(uintptr_t)sp) ? 1 : 0;
+}
+
 #endif

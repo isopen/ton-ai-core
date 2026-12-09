@@ -45,6 +45,33 @@ export function aes256_ige_decrypt(data: Uint8Array, key: Uint8Array, iv: Uint8A
 
 export function aes256_ctr_process(data: Uint8Array, key: Uint8Array, iv: Uint8Array, byte_offset: bigint): Uint8Array;
 
+export interface MlKem768KeyPair {
+    ek: Uint8Array;
+    dk: Uint8Array;
+}
+
+export interface MlKem768Encapsulation {
+    ct: Uint8Array;
+    ss: Uint8Array;
+}
+
+export interface MlDsa65KeyPair {
+    pk: Uint8Array;
+    sk: Uint8Array;
+}
+
+export function mlkem768_keygen(): MlKem768KeyPair;
+
+export function mlkem768_encaps(ek: Uint8Array, m: Uint8Array): MlKem768Encapsulation;
+
+export function mlkem768_decaps(dk: Uint8Array, ct: Uint8Array): Uint8Array;
+
+export function mldsa65_keygen_from_seed(xi: Uint8Array): MlDsa65KeyPair;
+
+export function mldsa65_sign(sk: Uint8Array, message: Uint8Array, rnd: Uint8Array): Uint8Array;
+
+export function mldsa65_verify(pk: Uint8Array, message: Uint8Array, sig: Uint8Array): boolean;
+
 export function runKat(): number;
 
 export interface InitInput { }

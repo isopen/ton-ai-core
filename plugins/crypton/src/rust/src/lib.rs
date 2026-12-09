@@ -3,6 +3,8 @@ use bigint::{Limb, MontCtx, divmod, mont_mod_pow};
 pub mod aes;
 pub mod hashes;
 pub mod bigint;
+pub mod mlkem;
+pub mod mldsa;
 
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -35,6 +37,7 @@ pub enum CryptoError {
     EntropyFailure,
     InvalidRounds,
     ArithmeticViolation,
+    InvalidKeyMaterial,
 }
 
 impl fmt::Display for CryptoError {
@@ -58,6 +61,7 @@ impl fmt::Display for CryptoError {
             CryptoError::EntropyFailure => "secure entropy source is unavailable",
             CryptoError::InvalidRounds => "Miller-Rabin round count must be greater than zero",
             CryptoError::ArithmeticViolation => "internal bignum arithmetic invariant violated",
+            CryptoError::InvalidKeyMaterial => "invalid key material: coefficient exceeds the modulus",
         };
         f.write_str(s)
     }

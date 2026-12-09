@@ -2229,6 +2229,94 @@ static void test_wasm_wrappers_return_results(void)
     if (!ok) kat_fail("wasm_wrappers_return_results");
 }
 
+static void kat_expect_sha256(const char *name, const uint8_t *data, size_t len, const char *expected)
+{
+    uint8_t digest[32];
+    char hex[65];
+    crypton_sha256(data, len, digest);
+    kat_to_hex(digest, 32, hex);
+    if (strcmp(hex, expected) != 0) kat_fail(name);
+}
+
+static void test_mlkem768_kat(void)
+{
+    uint8_t d[32];
+    uint8_t z[32];
+    uint8_t m[32];
+    for (size_t i = 0; i < 32; i++) {
+        d[i] = (uint8_t)i;
+        z[i] = (uint8_t)(0x80 + i);
+        m[i] = (uint8_t)(0x40 + i);
+    }
+    uint8_t ek[CRYPTON_MLKEM768_EK_BYTES];
+    uint8_t dk[CRYPTON_MLKEM768_DK_BYTES];
+    uint8_t ct[CRYPTON_MLKEM768_CT_BYTES];
+    uint8_t bad[CRYPTON_MLKEM768_CT_BYTES];
+    uint8_t bad_ek[CRYPTON_MLKEM768_EK_BYTES];
+    uint8_t ss[CRYPTON_MLKEM768_SS_BYTES];
+    uint8_t back[CRYPTON_MLKEM768_SS_BYTES];
+
+    crypton_mlkem768_keygen_derand(ek, dk, d, z);
+    kat_expect_sha256("mlkem768 ek", ek, sizeof(ek),
+        "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9");
+    kat_expect_sha256("mlkem768 dk", dk, sizeof(dk),
+        "9a6474f4517bdfc00dd65b10834f0ee23d60981d83a8c318b5b7de925e3e7a8f");
+
+    if (crypton_mlkem768_encaps_derand(ct, ss, ek, m) != CRYPTON_OK) kat_fail("mlkem768 encaps status");
+    kat_expect_sha256("mlkem768 ct", ct, sizeof(ct),
+        "dbf4e9aa48b078ad46ec1c9c47bda8c2d2fec9d0e7a21bd48d2238a2abedb856");
+    kat_expect_sha256("mlkem768 ss", ss, sizeof(ss),
+        "3211693eed5183e918a272986290fdf7419bcae0f2f648533dcfb290ca670c19");
+
+    crypton_mlkem768_decaps(back, dk, ct);
+    if (memcmp(back, ss, sizeof(ss)) != 0) kat_fail("mlkem768 decaps roundtrip");
+
+    cr_memcpy(bad, ct, sizeof(bad));
+    bad[0] ^= 1;
+    crypton_mlkem768_decaps(back, dk, bad);
+    kat_expect_sha256("mlkem768 rejection", back, sizeof(back),
+        "27904a199811e6d041a9084eeeaed64d96e576bdd66202de7f00778072f55c85");
+    if (memcmp(back, ss, sizeof(ss)) == 0) kat_fail("mlkem768 rejection must differ");
+
+    cr_memcpy(bad_ek, ek, sizeof(bad_ek));
+    bad_ek[0] = 0x01;
+    bad_ek[1] = (uint8_t)((bad_ek[1] & 0xf0) | 0x0d);
+    if (crypton_mlkem768_encaps_derand(ct, ss, bad_ek, m) != CRYPTON_INVALID_KEY_MATERIAL) {
+        kat_fail("mlkem768 invalid ek");
+    }
+}
+
+static void test_mldsa65_kat(void)
+{
+    uint8_t xi[32];
+    uint8_t msg[32];
+    for (size_t i = 0; i < 32; i++) {
+        xi[i] = (uint8_t)i;
+        msg[i] = (uint8_t)(0x40 + i);
+    }
+    uint8_t pk[CRYPTON_MLDSA65_PK_BYTES];
+    uint8_t sk[CRYPTON_MLDSA65_SK_BYTES];
+    uint8_t sig[CRYPTON_MLDSA65_SIG_BYTES];
+    uint8_t bad[CRYPTON_MLDSA65_SIG_BYTES];
+
+    crypton_mldsa65_keygen_from_seed(pk, sk, xi);
+    kat_expect_sha256("mldsa65 pk", pk, sizeof(pk),
+        "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9");
+    kat_expect_sha256("mldsa65 sk", sk, sizeof(sk),
+        "9f1e24f47795fe50040384e3d6183988047170fa2d866406b70fe0a3f8216063");
+
+    crypton_mldsa65_sign(sig, sk, msg, sizeof(msg));
+    kat_expect_sha256("mldsa65 sig", sig, sizeof(sig),
+        "caf99c8dfb13154dc3e917534897139f7adb5b620770152d11120621d3d45310");
+
+    if (!crypton_mldsa65_verify(pk, msg, sizeof(msg), sig)) kat_fail("mldsa65 verify");
+
+    cr_memcpy(bad, sig, sizeof(bad));
+    bad[0] ^= 1;
+    if (crypton_mldsa65_verify(pk, msg, sizeof(msg), bad)) kat_fail("mldsa65 tampered sig");
+    if (crypton_mldsa65_verify(pk, msg, sizeof(msg) - 1, sig)) kat_fail("mldsa65 wrong message");
+}
+
 int crypton_run_kat(void)
 {
     kat_failures = 0;
@@ -2308,6 +2396,8 @@ int crypton_run_kat(void)
     test_fuzz_seal_open_randomized();
     test_scratch_mont_ctx();
     test_scratch_mul_diff();
+    test_mlkem768_kat();
+    test_mldsa65_kat();
     return kat_failures;
 }
 

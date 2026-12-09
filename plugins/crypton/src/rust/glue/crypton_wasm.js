@@ -307,6 +307,71 @@ export const aes256_ige_encrypt = (data, key, iv) => aesIge('crypton_aes256_ige_
 export const aes256_ige_decrypt = (data, key, iv) => aesIge('crypton_aes256_ige_decrypt', data, key, iv);
 export const aes256_ctr_process = (data, key, iv, byte_offset) => aesCtr('crypton_aes256_ctr_process', data, key, iv, byte_offset);
 
+const MLKEM768_EK_BYTES = 1184;
+const MLKEM768_DK_BYTES = 2400;
+const MLKEM768_CT_BYTES = 1088;
+const MLDSA65_PK_BYTES = 1952;
+
+export function mlkem768_keygen() {
+    ensureReady();
+    const out = resultBytes(wasm.crypton_mlkem768_keygen());
+    return { ek: out.subarray(0, MLKEM768_EK_BYTES), dk: out.subarray(MLKEM768_EK_BYTES, MLKEM768_EK_BYTES + MLKEM768_DK_BYTES) };
+}
+
+export function mlkem768_encaps(ek, m) {
+    ensureReady();
+    const e = writeBytes(ek);
+    const s = writeBytes(m);
+    try {
+        const out = resultBytes(wasm.crypton_mlkem768_encaps(e.ptr, e.len, s.ptr, s.len));
+        return { ct: out.subarray(0, MLKEM768_CT_BYTES), ss: out.subarray(MLKEM768_CT_BYTES) };
+    } finally { freeArg(e); freeArg(s); }
+}
+
+export function mlkem768_decaps(dk, ct) {
+    ensureReady();
+    const d = writeBytes(dk);
+    const c = writeBytes(ct);
+    try { return resultBytes(wasm.crypton_mlkem768_decaps(d.ptr, d.len, c.ptr, c.len)); } finally { freeArg(d); freeArg(c); }
+}
+
+export function mldsa65_keygen_from_seed(xi) {
+    ensureReady();
+    const x = writeBytes(xi);
+    try {
+        const out = resultBytes(wasm.crypton_mldsa65_keygen_from_seed(x.ptr, x.len));
+        return { pk: out.subarray(0, MLDSA65_PK_BYTES), sk: out.subarray(MLDSA65_PK_BYTES) };
+    } finally { freeArg(x); }
+}
+
+export function mldsa65_sign(sk, message, rnd) {
+    ensureReady();
+    const s = writeBytes(sk);
+    const m = writeBytes(message);
+    const r = writeBytes(rnd);
+    try { return resultBytes(wasm.crypton_mldsa65_sign(s.ptr, s.len, m.ptr, m.len, r.ptr, r.len)); } finally { freeArg(s); freeArg(m); freeArg(r); }
+}
+
+export function mldsa65_verify(pk, message, sig) {
+    ensureReady();
+    const p = writeBytes(pk);
+    const m = writeBytes(message);
+    const s = writeBytes(sig);
+    try {
+        const r = wasm.crypton_mldsa65_verify(p.ptr, p.len, m.ptr, m.len, s.ptr, s.len);
+        if (r === 2) {
+            const e = unpack(wasm.crypton_err());
+            if (e) {
+                const msg = readString(e.ptr, e.len);
+                freeArg(e);
+                fail(msg);
+            }
+            fail('crypton ML-DSA verification failed');
+        }
+        return r === 1;
+    } finally { freeArg(p); freeArg(m); freeArg(s); }
+}
+
 export async function init(arg) {
     setExports(await loadBytes(arg));
     return true;

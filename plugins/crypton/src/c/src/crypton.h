@@ -29,7 +29,8 @@ typedef enum {
     CRYPTON_ENTROPY_FAILURE,
     CRYPTON_INVALID_ROUNDS,
     CRYPTON_ARITHMETIC_VIOLATION,
-    CRYPTON_OUTPUT_TOO_LARGE
+    CRYPTON_OUTPUT_TOO_LARGE,
+    CRYPTON_INVALID_KEY_MATERIAL
 } crypton_status;
 
 enum {
@@ -106,6 +107,42 @@ void crypton_aes256_decrypt_block(const uint8_t rk[15][16], uint8_t block[16]);
 void crypton_sha1(const uint8_t *data, size_t len, uint8_t out[20]);
 void crypton_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void crypton_sha512(const uint8_t *data, size_t len, uint8_t out[64]);
+
+typedef struct {
+    uint64_t st[25];
+    size_t rate;
+    size_t pos;
+} crypton_keccak;
+
+void crypton_keccak_init(crypton_keccak *s, size_t rate);
+void crypton_keccak_absorb(crypton_keccak *s, const uint8_t *data, size_t len);
+void crypton_keccak_pad(crypton_keccak *s, uint8_t domain);
+void crypton_keccak_squeeze(crypton_keccak *s, uint8_t *out, size_t len);
+void crypton_sha3_256(const uint8_t *data, size_t len, uint8_t out[32]);
+void crypton_sha3_512(const uint8_t *data, size_t len, uint8_t out[64]);
+void crypton_shake128(const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+void crypton_shake256(const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+
+enum {
+    CRYPTON_MLKEM768_EK_BYTES = 1184,
+    CRYPTON_MLKEM768_DK_BYTES = 2400,
+    CRYPTON_MLKEM768_CT_BYTES = 1088,
+    CRYPTON_MLKEM768_SS_BYTES = 32
+};
+
+void crypton_mlkem768_keygen_derand(uint8_t *ek, uint8_t *dk, const uint8_t d[32], const uint8_t z[32]);
+crypton_status crypton_mlkem768_encaps_derand(uint8_t *ct, uint8_t *ss, const uint8_t *ek, const uint8_t m[32]);
+void crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct);
+
+enum {
+    CRYPTON_MLDSA65_PK_BYTES = 1952,
+    CRYPTON_MLDSA65_SK_BYTES = 4032,
+    CRYPTON_MLDSA65_SIG_BYTES = 3309
+};
+
+void crypton_mldsa65_keygen_from_seed(uint8_t *pk, uint8_t *sk, const uint8_t xi[32]);
+void crypton_mldsa65_sign(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len);
+bool crypton_mldsa65_verify(const uint8_t *pk, const uint8_t *msg, size_t msg_len, const uint8_t *sig);
 
 bool crypton_bigint_is_zero(const crypton_limb *a, size_t an);
 bool crypton_bigint_cmp_lt(const crypton_limb *a, size_t an, const crypton_limb *b, size_t bn);

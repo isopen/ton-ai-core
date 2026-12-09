@@ -233,3 +233,131 @@ void crypton_sha512(const uint8_t *data, size_t len, uint8_t out[64])
     crypton_wipe(h, sizeof(h));
     crypton_wipe(tail, sizeof(tail));
 }
+
+static const uint64_t KECCAK_RC[24] = {
+    0x0000000000000001ull, 0x0000000000008082ull, 0x800000000000808aull, 0x8000000080008000ull,
+    0x000000000000808bull, 0x0000000080000001ull, 0x8000000080008081ull, 0x8000000000008009ull,
+    0x000000000000008aull, 0x0000000000000088ull, 0x0000000080008009ull, 0x000000008000000aull,
+    0x000000008000808bull, 0x800000000000008bull, 0x8000000000008089ull, 0x8000000000008003ull,
+    0x8000000000008002ull, 0x8000000000000080ull, 0x000000000000800aull, 0x800000008000000aull,
+    0x8000000080008081ull, 0x8000000000008080ull, 0x0000000080000001ull, 0x8000000080008008ull,
+};
+
+static const uint8_t KECCAK_ROT[25] = {
+    0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
+};
+
+static uint64_t rotl64(uint64_t x, uint32_t n)
+{
+    if (n == 0) return x;
+    return (x << n) | (x >> (64 - n));
+}
+
+static void keccak_f1600(uint64_t a[25])
+{
+    for (size_t round = 0; round < 24; round++) {
+        uint64_t c[5];
+        for (size_t x = 0; x < 5; x++) c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        for (size_t x = 0; x < 5; x++) {
+            uint64_t d = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1);
+            for (size_t y = 0; y < 5; y++) a[x + 5 * y] ^= d;
+        }
+        uint64_t b[25];
+        for (size_t x = 0; x < 5; x++) {
+            for (size_t y = 0; y < 5; y++) {
+                size_t idx = x + 5 * y;
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(a[idx], KECCAK_ROT[idx]);
+            }
+        }
+        for (size_t y = 0; y < 5; y++) {
+            for (size_t x = 0; x < 5; x++) {
+                a[x + 5 * y] = b[x + 5 * y] ^ ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
+            }
+        }
+        a[0] ^= KECCAK_RC[round];
+    }
+}
+
+void crypton_keccak_init(crypton_keccak *s, size_t rate)
+{
+    cr_memset(s, 0, sizeof(*s));
+    s->rate = rate;
+}
+
+static void keccak_xor_byte(crypton_keccak *s, size_t off, uint8_t byte)
+{
+    s->st[off / 8] ^= (uint64_t)byte << (8 * (off % 8));
+}
+
+static uint8_t keccak_byte(const crypton_keccak *s, size_t off)
+{
+    return (uint8_t)(s->st[off / 8] >> (8 * (off % 8)));
+}
+
+void crypton_keccak_absorb(crypton_keccak *s, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        keccak_xor_byte(s, s->pos, data[i]);
+        s->pos++;
+        if (s->pos == s->rate) {
+            keccak_f1600(s->st);
+            s->pos = 0;
+        }
+    }
+}
+
+void crypton_keccak_pad(crypton_keccak *s, uint8_t domain)
+{
+    keccak_xor_byte(s, s->pos, domain);
+    keccak_xor_byte(s, s->rate - 1, 0x80);
+    keccak_f1600(s->st);
+    s->pos = 0;
+}
+
+void crypton_keccak_squeeze(crypton_keccak *s, uint8_t *out, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (s->pos == s->rate) {
+            keccak_f1600(s->st);
+            s->pos = 0;
+        }
+        out[i] = keccak_byte(s, s->pos);
+        s->pos++;
+    }
+}
+
+void crypton_sha3_256(const uint8_t *data, size_t len, uint8_t out[32])
+{
+    crypton_keccak s;
+    crypton_keccak_init(&s, 136);
+    crypton_keccak_absorb(&s, data, len);
+    crypton_keccak_pad(&s, 0x06);
+    crypton_keccak_squeeze(&s, out, 32);
+}
+
+void crypton_sha3_512(const uint8_t *data, size_t len, uint8_t out[64])
+{
+    crypton_keccak s;
+    crypton_keccak_init(&s, 72);
+    crypton_keccak_absorb(&s, data, len);
+    crypton_keccak_pad(&s, 0x06);
+    crypton_keccak_squeeze(&s, out, 64);
+}
+
+void crypton_shake128(const uint8_t *data, size_t len, uint8_t *out, size_t out_len)
+{
+    crypton_keccak s;
+    crypton_keccak_init(&s, 168);
+    crypton_keccak_absorb(&s, data, len);
+    crypton_keccak_pad(&s, 0x1f);
+    crypton_keccak_squeeze(&s, out, out_len);
+}
+
+void crypton_shake256(const uint8_t *data, size_t len, uint8_t *out, size_t out_len)
+{
+    crypton_keccak s;
+    crypton_keccak_init(&s, 136);
+    crypton_keccak_absorb(&s, data, len);
+    crypton_keccak_pad(&s, 0x1f);
+    crypton_keccak_squeeze(&s, out, out_len);
+}

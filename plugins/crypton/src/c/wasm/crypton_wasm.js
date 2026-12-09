@@ -18,6 +18,7 @@ const ERRORS = {
   17: 'Miller-Rabin round count must be greater than zero',
   18: 'internal bignum arithmetic invariant violated',
   19: 'output length exceeds 1 MiB limit',
+  20: 'invalid key material: coefficient exceeds the modulus',
 };
 
 let block = 0;
@@ -333,6 +334,64 @@ export function aes256_ctr_process(data, key, iv, byte_offset) {
   $.crw_free(kp, kl);
   $.crw_free(ip, il);
   return out;
+}
+
+const MLKEM768_EK_BYTES = 1184;
+const MLKEM768_DK_BYTES = 2400;
+const MLKEM768_CT_BYTES = 1088;
+const MLDSA65_PK_BYTES = 1952;
+
+export function mlkem768_keygen() {
+  const out = callBytes($.crw_mlkem768_keygen, []);
+  return { ek: out.subarray(0, MLKEM768_EK_BYTES), dk: out.subarray(MLKEM768_EK_BYTES, MLKEM768_EK_BYTES + MLKEM768_DK_BYTES) };
+}
+
+export function mlkem768_encaps(ek, m) {
+  const [ep, el] = putBytes(new Uint8Array(ek));
+  const [mp, ml] = putBytes(new Uint8Array(m));
+  const out = callBytes($.crw_mlkem768_encaps, [ep, el, mp, ml]);
+  $.crw_free(ep, el);
+  $.crw_free(mp, ml);
+  return { ct: out.subarray(0, MLKEM768_CT_BYTES), ss: out.subarray(MLKEM768_CT_BYTES) };
+}
+
+export function mlkem768_decaps(dk, ct) {
+  const [dp, dl] = putBytes(new Uint8Array(dk));
+  const [cp, cl] = putBytes(new Uint8Array(ct));
+  const out = callBytes($.crw_mlkem768_decaps, [dp, dl, cp, cl]);
+  $.crw_free(dp, dl);
+  $.crw_free(cp, cl);
+  return out;
+}
+
+export function mldsa65_keygen_from_seed(xi) {
+  const [xp, xl] = putBytes(new Uint8Array(xi));
+  const out = callBytes($.crw_mldsa65_keygen_from_seed, [xp, xl]);
+  $.crw_free(xp, xl);
+  return { pk: out.subarray(0, MLDSA65_PK_BYTES), sk: out.subarray(MLDSA65_PK_BYTES) };
+}
+
+export function mldsa65_sign(sk, message, rnd) {
+  const [sp, sl] = putBytes(new Uint8Array(sk));
+  const [mp, ml] = putBytes(new Uint8Array(message));
+  const [rp, rl] = putBytes(new Uint8Array(rnd));
+  const out = callBytes($.crw_mldsa65_sign, [sp, sl, mp, ml, rp, rl]);
+  $.crw_free(sp, sl);
+  $.crw_free(mp, ml);
+  $.crw_free(rp, rl);
+  return out;
+}
+
+export function mldsa65_verify(pk, message, sig) {
+  const [pp, pl] = putBytes(new Uint8Array(pk));
+  const [mp, ml] = putBytes(new Uint8Array(message));
+  const [sp, sl] = putBytes(new Uint8Array(sig));
+  const r = $.crw_mldsa65_verify(pp, pl, mp, ml, sp, sl);
+  $.crw_free(pp, pl);
+  $.crw_free(mp, ml);
+  $.crw_free(sp, sl);
+  if (r === 2) fail(20);
+  return r === 1;
 }
 
 export function runKat() {

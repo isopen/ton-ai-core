@@ -242,3 +242,82 @@ pub extern "C" fn crypton_aes256_ctr_process(d_ptr: u32, d_len: u32, k_ptr: u32,
         byte_offset,
     ))
 }
+
+fn to_array<const N: usize>(b: &[u8]) -> Result<[u8; N], CryptoError> {
+    b.try_into().map_err(|_| CryptoError::InvalidKeyLength)
+}
+
+fn mlkem768_keygen() -> Result<Vec<u8>, CryptoError> {
+    let (ek, dk) = crate::mlkem::keygen().ok_or(CryptoError::EntropyFailure)?;
+    let mut out = Vec::with_capacity(ek.len() + dk.len());
+    out.extend_from_slice(&ek);
+    out.extend_from_slice(&dk);
+    Ok(out)
+}
+
+fn mlkem768_encaps(ek: &[u8], m: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let ek: [u8; crate::mlkem::EK_BYTES] = to_array(ek)?;
+    let m: [u8; crate::mlkem::SS_BYTES] = to_array(m)?;
+    let (ct, ss) = crate::mlkem::encaps_derand(&ek, &m).ok_or(CryptoError::InvalidKeyMaterial)?;
+    let mut out = Vec::with_capacity(ct.len() + ss.len());
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&ss);
+    Ok(out)
+}
+
+fn mlkem768_decaps(dk: &[u8], ct: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let dk: [u8; crate::mlkem::DK_BYTES] = to_array(dk)?;
+    let ct: [u8; crate::mlkem::CT_BYTES] = to_array(ct)?;
+    Ok(crate::mlkem::decaps(&dk, &ct).to_vec())
+}
+
+fn mldsa65_keygen_from_seed(xi: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let xi: [u8; crate::mldsa::SEED_BYTES] = to_array(xi)?;
+    let (pk, sk) = crate::mldsa::keygen_from_seed(&xi);
+    let mut out = Vec::with_capacity(pk.len() + sk.len());
+    out.extend_from_slice(&pk);
+    out.extend_from_slice(&sk);
+    Ok(out)
+}
+
+fn mldsa65_sign(sk: &[u8], message: &[u8], rnd: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let sk: [u8; crate::mldsa::SK_BYTES] = to_array(sk)?;
+    let rnd: [u8; 32] = to_array(rnd)?;
+    Ok(crate::mldsa::sign(&sk, message, &rnd).to_vec())
+}
+
+fn mldsa65_verify(pk: &[u8], message: &[u8], sig: &[u8]) -> Result<bool, CryptoError> {
+    let pk: [u8; crate::mldsa::PK_BYTES] = to_array(pk)?;
+    let sig: [u8; crate::mldsa::SIG_BYTES] = to_array(sig)?;
+    Ok(crate::mldsa::verify(&pk, message, &sig))
+}
+
+#[no_mangle]
+pub extern "C" fn crypton_mlkem768_keygen() -> u64 {
+    run_bytes(mlkem768_keygen())
+}
+
+#[no_mangle]
+pub extern "C" fn crypton_mlkem768_encaps(ek_ptr: u32, ek_len: u32, m_ptr: u32, m_len: u32) -> u64 {
+    run_bytes(mlkem768_encaps(bytes_from(ek_ptr, ek_len), bytes_from(m_ptr, m_len)))
+}
+
+#[no_mangle]
+pub extern "C" fn crypton_mlkem768_decaps(dk_ptr: u32, dk_len: u32, ct_ptr: u32, ct_len: u32) -> u64 {
+    run_bytes(mlkem768_decaps(bytes_from(dk_ptr, dk_len), bytes_from(ct_ptr, ct_len)))
+}
+
+#[no_mangle]
+pub extern "C" fn crypton_mldsa65_keygen_from_seed(xi_ptr: u32, xi_len: u32) -> u64 {
+    run_bytes(mldsa65_keygen_from_seed(bytes_from(xi_ptr, xi_len)))
+}
+
+#[no_mangle]
+pub extern "C" fn crypton_mldsa65_sign(sk_ptr: u32, sk_len: u32, msg_ptr: u32, msg_len: u32, rnd_ptr: u32, rnd_len: u32) -> u64 {
+    run_bytes(mldsa65_sign(bytes_from(sk_ptr, sk_len), bytes_from(msg_ptr, msg_len), bytes_from(rnd_ptr, rnd_len)))
+}
+
+#[no_mangle]
+pub extern "C" fn crypton_mldsa65_verify(pk_ptr: u32, pk_len: u32, msg_ptr: u32, msg_len: u32, sig_ptr: u32, sig_len: u32) -> u8 {
+    run_bool(mldsa65_verify(bytes_from(pk_ptr, pk_len), bytes_from(msg_ptr, msg_len), bytes_from(sig_ptr, sig_len)))
+}
