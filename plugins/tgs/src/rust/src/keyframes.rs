@@ -582,6 +582,39 @@ pub fn interpolate_keyframes_cow<'a>(
     resolve_split_dimensions_cow(property, last.e.as_ref().unwrap_or(&last.s), frame)
 }
 
+pub fn keyframe_state(prop: &ParsedProperty, frame: f64) -> Option<(u32, u64)> {
+    let kfs = prop.keyframes.as_ref().filter(|k| prop.animated && !k.is_empty())?;
+    let first = kfs.first()?;
+    if frame <= first.t {
+        return Some((0, 0));
+    }
+    let last = kfs.last()?;
+    let last_end = last.end_frame.unwrap_or(last.t);
+    if frame >= last_end {
+        return Some((u32::MAX, u64::MAX));
+    }
+    let mut lo: isize = 0;
+    let mut hi: isize = kfs.len() as isize - 1;
+    while lo <= hi {
+        let mid = (lo + hi) >> 1;
+        let kf = &kfs[mid as usize];
+        let next = kfs.get(mid as usize + 1);
+        let end = kf.end_frame.unwrap_or_else(|| next.map(|n| n.t).unwrap_or(kf.t));
+        if frame < kf.t {
+            hi = mid - 1;
+        } else if frame >= end {
+            lo = mid + 1;
+        } else {
+            let diff = end - kf.t;
+            let duration = if diff.is_nan() { f64::NAN } else { diff.max(1e-6) };
+            let p = (frame - kf.t) / duration;
+            let progress = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p };
+            return Some((mid as u32, progress.to_bits()));
+        }
+    }
+    Some((u32::MAX, u64::MAX))
+}
+
 #[doc(hidden)]
 pub fn end_value_diff(prop: &ParsedProperty) -> (usize, f64) {
     fn walk(a: &JsonValue, b: &JsonValue, d: &mut f64) {

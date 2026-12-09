@@ -55,6 +55,33 @@ fn prop_variable(p: &ParsedProperty) -> bool {
     p.animated || p.keyframes.is_some() || p.override_value.is_some() || p.x.is_some() || p.y.is_some()
 }
 
+fn prop_is_static(p: &ParsedProperty) -> bool {
+    !p.animated && p.keyframes.is_none() && p.override_value.is_none()
+}
+
+fn hash_prop_state(h: &mut Hasher128, prop: &ParsedProperty, frame: f64) {
+    if prop.override_value.is_some() {
+        let v = crate::keyframes::interpolate_keyframes_cow(prop, frame);
+        hash_json(h, v.as_ref());
+    } else if let Some((seg, progress)) = crate::keyframes::keyframe_state(prop, frame) {
+        h.mix(seg);
+        h.mix_u64(progress);
+    } else if prop.animated || prop.keyframes.is_some() {
+        let v = crate::keyframes::interpolate_keyframes_cow(prop, frame);
+        hash_json(h, v.as_ref());
+    }
+    if let Some(x) = prop.x.as_ref() {
+        if !prop_is_static(x) {
+            hash_prop_state(h, x, frame);
+        }
+    }
+    if let Some(y) = prop.y.as_ref() {
+        if !prop_is_static(y) {
+            hash_prop_state(h, y, frame);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FrameMap {
     start: f64,
@@ -280,8 +307,7 @@ impl SigPlan {
         for p in self.props.iter() {
             let f = self.map_frame(frame, p.off, p.len);
             let prop = unsafe { &*p.ptr };
-            let v = crate::keyframes::interpolate_keyframes_cow(prop, f);
-            hash_json(&mut h, v.as_ref());
+            hash_prop_state(&mut h, prop, f);
         }
         for v in self.vis.iter() {
             let f = self.map_frame(frame, v.off, v.len);

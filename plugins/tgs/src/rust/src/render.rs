@@ -1216,12 +1216,37 @@ fn max_property_number(prop: Option<&ParsedProperty>, fallback: f64) -> f64 {
     m
 }
 
-type GeomCache = std::collections::HashMap<usize, Option<Rc<PathCmds>>>;
+type GeomCache = std::collections::HashMap<usize, Option<Rc<PathCmds>>, FastBuild>;
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
 
 #[derive(Default)]
 struct GeomCaches {
     stat: GeomCache,
-    anim: std::collections::HashMap<usize, Option<Rc<PathCmds>>>,
+    anim: std::collections::HashMap<usize, Option<Rc<PathCmds>>, FastBuild>,
     frame: u64,
 }
 
@@ -1586,6 +1611,8 @@ fn shape_cmds_impl(shape: &ParsedShape, frame: f64) -> Option<PathCmds> {
 
 fn walk_shape_group<'a>(shapes: &'a [ParsedShape], frame: f64, mat: Mat3, alpha: f64, walk: &mut WalkState<'a>, start: usize, cache: &mut GeomCaches) {
     let _g = crate::prof::aprobe::enter(crate::prof::aprobe::WALK);
+    walk.paths.reserve(shapes.len());
+    walk.paints.reserve(shapes.len().min(16));
     
     if let Some(idx) = shapes.iter().rposition(|s| s.shape_type == "repeater") {
         walk.repeat_copies.push(RepeatCopyRec {
@@ -2194,7 +2221,7 @@ pub struct FrameCtx {
     pool: Vec<PixBuf>,
     scratch: PathCmds,
     geom: GeomCaches,
-    parent_mats: std::collections::HashMap<usize, Mat3>,
+    parent_mats: std::collections::HashMap<usize, Mat3, FastBuild>,
     precomp_depth: usize,
     root_fps: f64,
     root_frames: f64,
@@ -2206,7 +2233,7 @@ impl FrameCtx {
             pool: Vec::new(),
             scratch: Vec::new(),
             geom: GeomCaches::default(),
-            parent_mats: std::collections::HashMap::new(),
+            parent_mats: Default::default(),
             precomp_depth: 0,
             root_fps: 30.0,
             root_frames: 0.0,
@@ -2252,7 +2279,7 @@ fn lookup_layer(layers: &[ParsedLayer], index: f64) -> Option<&ParsedLayer> {
     layers.iter().find(|l| l.index == Some(index))
 }
 
-fn layer_combined_matrix(layer: &ParsedLayer, frame: f64, layers: &[ParsedLayer], base: Mat3, cache: &mut std::collections::HashMap<usize, Mat3>) -> Mat3 {
+fn layer_combined_matrix(layer: &ParsedLayer, frame: f64, layers: &[ParsedLayer], base: Mat3, cache: &mut std::collections::HashMap<usize, Mat3, FastBuild>) -> Mat3 {
     let mut chain = [mat_identity(); MAX_PARENT_DEPTH];
     let mut n = 0usize;
     let mut parent = layer.parent_index.and_then(|idx| lookup_layer(layers, idx));
@@ -2289,6 +2316,7 @@ struct FrameEntry {
 }
 
 const FRAME_CACHE_BUDGET: usize = 2 << 20;
+const FRAME_CACHE_MAX: usize = 32 << 20;
 
 pub struct RenderInstance {
     pub anim: std::sync::Arc<ParsedAnimation>,
@@ -2302,6 +2330,7 @@ pub struct RenderInstance {
     frame_plan: Option<crate::framesig::SigPlan>,
     frame_entries: Vec<FrameEntry>,
     frame_bytes: usize,
+    frame_budget: usize,
     frame_clock: u64,
     frame_hits: u32,
     frame_misses: u32,
@@ -2333,6 +2362,7 @@ impl RenderInstance {
             frame_plan: None,
             frame_entries: Vec::new(),
             frame_bytes: 0,
+            frame_budget: FRAME_CACHE_BUDGET,
             frame_clock: 0,
             frame_hits: 0,
             frame_misses: 0,
@@ -2361,6 +2391,7 @@ impl RenderInstance {
             frame_plan,
             frame_entries,
             frame_bytes,
+            frame_budget,
             frame_clock,
             frame_hits,
             frame_misses,
@@ -2394,10 +2425,12 @@ impl RenderInstance {
             None => {
                 let tb = prof::now();
                 let frame_sz = (w as usize) * (h as usize) * 4;
-                let max_props = if frame_sz * 12 <= FRAME_CACHE_BUDGET { 256 } else { 64 };
+                let cycle = frame_sz.saturating_mul(12);
+                let budget = cycle.clamp(FRAME_CACHE_BUDGET, FRAME_CACHE_MAX);
+                let max_props = if cycle <= budget { 1024 } else { 64 };
                 let built = crate::framesig::SigPlan::build(anim, max_props);
                 prof::add(prof::SIGB, tb);
-                let v = (w as usize) * (h as usize) <= 640 * 640
+                let v = cycle <= FRAME_CACHE_MAX
                     && match built {
                         Some(p) => {
                             *frame_plan = Some(p);
@@ -2405,6 +2438,7 @@ impl RenderInstance {
                         }
                         None => false,
                     };
+                *frame_budget = budget;
                 *frame_cache = Some(v);
                 v
             }
@@ -2443,10 +2477,10 @@ impl RenderInstance {
         render_comp(ctx, asset_layers, dst, &anim.layers, frame, composition_matrix(anim, w, h), 1.0, w, h);
         if let Some(sig) = sig {
             let sz = dst.data().len();
-            if sz <= FRAME_CACHE_BUDGET {
+            if sz <= *frame_budget {
                 *frame_clock = frame_clock.wrapping_add(1);
                 let clock = *frame_clock;
-                while *frame_bytes + sz > FRAME_CACHE_BUDGET && !frame_entries.is_empty() {
+                while *frame_bytes + sz > *frame_budget && !frame_entries.is_empty() {
                     let i = frame_entries
                         .iter()
                         .enumerate()
