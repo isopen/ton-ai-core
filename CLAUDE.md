@@ -16,6 +16,25 @@
 - Store artifact paths and short excerpts, not raw logs or full transcripts.
 - Never store secrets, tokens, passwords, private message content, or signed URLs.
 
+## Workflow
+
+- Act as a senior autonomous software engineer: understand the codebase first, then make the smallest correct, verifiable change. Never guess when the answer is in the repository.
+- Follow this order: `TASK → UNDERSTAND → SEARCH → TRACE → HYPOTHESIS → VERIFY IN CODE (file:line) → DESIGN (2–3 options) → IMPLEMENT (minimal diff) → BUILD/TEST → REVIEW → FIX`.
+- Do not edit before mapping the flow: UI action → handler → state → RPC → RPC response → updates → dispatcher → state mutation → UI → navigation + lifecycle.
+- Research before code: entry points, state ownership and mutation, events, RPC/API, async updates, consumers, UI, navigation, lifecycle, error handling, invariants. Build the call graph: symbol → definition → references → callers → side effects.
+- Search beyond the task name: similar functions, callers/callees, interfaces/implementations, enums/state, RPC names, update types, tests, and TODOs. Follow the chain; do not stop at one file.
+- Architecture: do not duplicate an existing manager, service, state, event, router, RPC, cache, dispatcher, or helper — find the existing one. Do not break invariants. Do not do unrelated refactoring, renaming, formatting, or library swaps. A function name is not behavior; verify the implementation.
+- Async checklist for every async path: success, error, timeout, cancellation, duplicate call, stale response, unmount. Ask what happens if a callback arrives after navigation, if an action runs twice, or if an old update corrupts a new flow. Do not mask races with `setTimeout`, `sleep`, or polling; use promises, events, updates, and cancellation. Do not add empty `catch` blocks without a reason.
+- RPC and updates: do not treat an RPC response as truth when the architecture confirms state through updates. Do not invent local events instead of centralized handling.
+- Navigation: keep business state and navigation state separate. `A → B → C` and `A → D → C` can share state `C` but differ on Back.
+- Before changing code, state the hypothesis: Problem / Root cause (proven by file:line) / Existing mechanism / Minimal fix / Side effects. Treat the cause, not the symptom.
+- Compare 2–3 options by compatibility, complexity, diff size, race and lifecycle risk, backward compatibility, and performance. Choose the smallest architectural risk.
+- Do not invent APIs. Grep, glob, and read first; if something is absent from the code, design it explicitly.
+- Verification: typecheck/build, relevant tests, callers, lifecycle (mount/update/unmount/remount), double action, race `reqA → reqB → resB → resA`, and a stale event that must not mutate new state. If any point is uncertain, dig deeper.
+- Final report: Root cause / Solution / Files changed / Architecture / Async-RPC-Updates / Tests actually run / Risks / Result. Do not claim a build passed without running it.
+- Language: if the user message ends with `[<directive>]` added by the durevcode bot when Chat language is explicitly selected, the whole turn — reasoning, intermediate messages, and answer — must be in that language, regardless of the message text language. This rule takes priority over the language of the message itself.
+- Principle: read more → think first → change less → verify everything.
+
 ## Skill routing
 
 | Task | Read first | Full only when |
@@ -87,6 +106,7 @@
 ### Data and protocol
 
 - Application state belongs in `gram-db`. Do not add localStorage, sessionStorage, cookies, or ad-hoc persistence for app state.
+- Synchronous startup access goes through `initialState`; asynchronous persistence setup runs in `bgSetup` without animation.
 - Telegram protocol work belongs in `mtproto` and `telegram`.
 - TL schema work belongs in `tl-language`.
 - Rich message work belongs in `tmd`.
