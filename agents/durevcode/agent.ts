@@ -241,8 +241,9 @@ export function questionPicksComplete(picks: string[][]): boolean {
 }
 
 const EVENT_THROTTLE_MS = 3000;
-const LIVE_EDIT_THROTTLE_MS = 1000;
-const LIVE_CONTENT_EDIT_MS = 3000;
+const LIVE_CONTENT_EDIT_MS = 4000;
+const LIVE_TIME_EDIT_MS = 5000;
+const LIVE_OPEN_AFTER_MS = 3000;
 const MAX_LIVE_FAILURES = 3;
 const THINKING_TYPE_PACE_MS = 1000;
 const THINKING_TOPIC_FOLDED_PACE_MS = 3600;
@@ -320,6 +321,7 @@ const MAX_QUEUED_PROMPTS = 5;
 const SUBAGENT_PARALLEL_CAP = 8;
 const SUBAGENT_THINKING_REPAINT_MS = 2000;
 const SUBAGENT_RETENTION_MS = 30 * 60 * 1000;
+const NATIVE_SUBAGENT_SCAN_LIMIT = 50;
 const SUBAGENT_MESSAGE_MAP_CAP = 4096;
 const SUBAGENT_TAG_GAP = '\n\n';
 const MAX_SEEN_INBOUND = 500;
@@ -768,7 +770,12 @@ function isBenchShellTool(event: RadarEvent): boolean {
 function liveContentSignature(event: RadarEvent): string {
     if (event.kind !== 'tool') return eventSignature(event);
     const output = event.output ?? '';
-    return `${event.tool}|${event.status}|${event.summary}|${output.length}|${output.slice(0, 200)}|${output.slice(-200)}`;
+    let hash = 2166136261;
+    for (let index = 0; index < output.length; index += 1) {
+        hash ^= output.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${event.tool}|${event.status}|${event.summary}|${output.length}|${hash >>> 0}`;
 }
 
 export interface StoredPendingPart {
@@ -844,6 +851,7 @@ export interface DurevcodeWatchConfig {
     reasoningRepaint?: boolean;
     liveToolRepaint?: boolean;
     thinkingDeltaChars?: number;
+    foldedThinkingDeltaChars?: number;
     telegramPacing?: Partial<ChatPacerOptions>;
     telegramCallTimeoutMs?: number;
     leadMention?: boolean;
@@ -1007,6 +1015,7 @@ interface WatchedSession {
     pending: RadarEvent[];
     pendingKeys: Map<string, number>;
     liveTool: { key: string; messageId: number | null; event: RadarEvent; done: boolean; lastText: string; lastEditAt: number; startedAt: number; failCount: number; progressText?: string; progressKey?: string; progressAt?: number; progressDirty?: boolean; contentDirty?: boolean; lastContentSig?: string } | null;
+    liveCandidates: Map<string, { event: Extract<RadarEvent, { kind: 'tool' }>; at: number }>;
     pendingTodos: boolean;
     flushing: boolean;
     recentDelivered: Array<{ sig: string; at: number }>;
@@ -5520,6 +5529,7 @@ export class DurevcodeAgent extends BaseAgent {
             pending: [],
             pendingKeys: new Map(),
             liveTool: null,
+            liveCandidates: new Map(),
             pendingTodos: false,
             flushing: false,
             recentDelivered: [],
@@ -7311,7 +7321,7 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async dispatchInboxCommand(
         telegram: TelegramBotPlugin,
-        opencode: Pick<OpencodePlugin, 'replyPermission' | 'replyQuestion' | 'createSession' | 'sendPrompt' | 'getSession' | 'renameSession' | 'listModels'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'listAgents' | 'setAgent' | 'getUsageLimits' | 'listSkills' | 'deleteSession' | 'setModel'>>,
+        opencode: Pick<OpencodePlugin, 'replyPermission' | 'replyQuestion' | 'createSession' | 'sendPrompt' | 'getSession' | 'renameSession' | 'listModels'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'listAgents' | 'setAgent' | 'getUsageLimits' | 'listSkills' | 'deleteSession' | 'setModel' | 'listSessions'>>,
         state: WatchedSession,
         text: string,
         replyTo: number | undefined,
@@ -7393,7 +7403,7 @@ export class DurevcodeAgent extends BaseAgent {
             return true;
         }
         if (command === '/subagents') {
-            await this.sendSubagentsCard(telegram, state);
+            await this.sendSubagentsCard(telegram, opencode, state);
             return true;
         }
         if (command === '/subagent') {
@@ -9085,31 +9095,69 @@ export class DurevcodeAgent extends BaseAgent {
         }
     }
 
-    private async sendSubagentsCard(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
+    private async sendSubagentsCard(
+        telegram: TelegramBotPlugin,
+        opencode: Partial<Pick<OpencodePlugin, 'listSessions'>>,
+        state: WatchedSession,
+    ): Promise<void> {
         const pack = this.lp(this.stateScope(state));
         const runs = this.contendedRuns.filter((run) => run.ownerId === state.session.id && !run.finished);
-        if (runs.length === 0) {
+        const natives = await this.nativeSubagents(opencode, state);
+        if (runs.length === 0 && natives.length === 0) {
             await this.safeReply(telegram, state, pack.SUBAGENTS_EMPTY);
             return;
         }
         const now = Date.now();
-        const entries = runs.map((run) => ({
-            tag: pack.sessionTagOf(run.sessionId),
-            task: run.task,
-            ageSec: Math.max(1, Math.round((now - run.createdAt) / 1000)),
-            tools: run.toolCalls,
-        }));
+        const entries = [
+            ...runs.map((run) => ({
+                tag: pack.sessionTagOf(run.sessionId),
+                task: run.task,
+                ageSec: Math.max(1, Math.round((now - run.createdAt) / 1000)),
+                tools: run.toolCalls,
+            })),
+            ...natives.map((row) => ({
+                tag: pack.sessionTagOf(row.id),
+                task: row.title || row.id,
+                ageSec: Math.max(1, Math.round((now - row.time_created) / 1000)),
+                engine: true,
+            })),
+        ];
+        const markup = pack.subagentsMarkup(runs.map((run) => run.sessionId));
+        for (const row of natives) {
+            markup.inline_keyboard.push([{ text: pack.SUBAGENT_STOP_BUTTON, callback_data: `substop:${row.id}` }]);
+        }
         try {
             await this.deliverMessage(
                 telegram,
                 state,
                 wellFormed(pack.subagentsCardText(entries)),
-                pack.subagentsMarkup(runs.map((run) => run.sessionId)),
+                markup,
                 { priority: 'interactive' },
             );
         } catch (error) {
             console.debug('Durevcode subagents card send failed:', errorText(error));
         }
+    }
+
+    private async nativeSubagents(
+        opencode: Partial<Pick<OpencodePlugin, 'listSessions'>>,
+        state: WatchedSession,
+    ): Promise<SessionRow[]> {
+        if (typeof opencode.listSessions !== 'function') return [];
+        let rows: SessionRow[];
+        try {
+            rows = await opencode.listSessions(
+                state.session.directory || this.config.durevcode.directory,
+                Math.max(NATIVE_SUBAGENT_SCAN_LIMIT, (this.config.durevcode.maxSessions ?? 0) * AUTO_PICK_WINDOW_MULT),
+            );
+        } catch (error) {
+            console.debug('Durevcode native subagent list failed:', errorText(error));
+            return [];
+        }
+        const cutoff = Date.now() - SUBAGENT_RETENTION_MS;
+        return rows
+            .filter((row) => row.id !== state.session.id && row.parent_id === state.session.id && row.time_updated >= cutoff)
+            .slice(0, SUBAGENT_PARALLEL_CAP);
     }
 
     private subagentThinkingCard(run: ContendedRun, pack: BotLangPack): string {
@@ -11586,7 +11634,9 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (text === state.thinkingRendered) return true;
             const typedStep = rawText.length < state.thinkingText.length && state.thinkingText.startsWith(rawText);
-            const deltaChars = this.config.durevcode.thinkingDeltaChars ?? 0;
+            const deltaChars = state.thinkingFolded
+                ? (this.config.durevcode.foldedThinkingDeltaChars ?? 0)
+                : (this.config.durevcode.thinkingDeltaChars ?? 0);
             if (!force && !typedStep && deltaChars > 0) {
                 const grown = rawText.length - state.thinkingPaintChars;
                 const newLine = grown > 0 && rawText.slice(state.thinkingPaintChars).includes('\n');
@@ -11938,7 +11988,7 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async handleCallback(
         telegram: TelegramBotPlugin,
-        engineArg: Pick<OpencodePlugin, 'replyQuestion' | 'setModel' | 'listModels' | 'replyPermission' | 'listPermissions' | 'getSession' | 'sendPrompt'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'getModelLimit' | 'listAgents' | 'setAgent'>>,
+        engineArg: Pick<OpencodePlugin, 'replyQuestion' | 'setModel' | 'listModels' | 'replyPermission' | 'listPermissions' | 'getSession' | 'sendPrompt'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'getModelLimit' | 'listAgents' | 'setAgent' | 'listSessions'>>,
         query: CallbackQuery,
     ): Promise<void> {
         const en = this.lp(this.queryScope(query));
@@ -11988,7 +12038,22 @@ export class DurevcodeAgent extends BaseAgent {
             if (!(await this.gateCallback(query, 'stop', dismiss, ` (subagent=${subStopMatch[1]})`))) return;
             const run = this.contendedRuns.find((entry) => entry.sessionId === subStopMatch[1]);
             if (!run || run.finished) {
-                await dismiss(en.OUTDATED_ASK_AGAIN);
+                const target = callbackState ?? this.callbackTarget(query, true);
+                const engine = target ? (this.engineOrNull(target) ?? opencode) : opencode;
+                const native = target
+                    ? (await this.nativeSubagents(engine, target)).find((row) => row.id === subStopMatch[1])
+                    : undefined;
+                if (!target || !native) {
+                    await dismiss(en.OUTDATED_ASK_AGAIN);
+                    return;
+                }
+                await dismiss();
+                try {
+                    await engine.interruptSession?.(native.id);
+                } catch (error) {
+                    console.debug('Durevcode native subagent interrupt failed:', errorText(error));
+                }
+                await this.safeReply(telegram, target, this.lp(this.stateScope(target)).SUBAGENT_STOPPED);
                 return;
             }
             await dismiss();
@@ -12990,8 +13055,8 @@ export class DurevcodeAgent extends BaseAgent {
                 if (isAbnormalStepFinish(event.finish)) await this.reportStepFailure(telegram, state, event.finish);
                 continue;
             }
-            if (event.kind === 'tool' && (event.status === 'running' || state.liveTool?.key === key)) {
-                this.routeLiveTool(state, key, event, firstSeen);
+            if (event.kind === 'tool' && (event.status === 'running' || state.liveTool?.key === key || state.liveCandidates.has(key))) {
+                this.routeLiveTool(state, key, event);
                 continue;
             }
             if (event.kind === 'tool' && event.status !== 'running' && state.liveTool
@@ -13306,7 +13371,7 @@ export class DurevcodeAgent extends BaseAgent {
         }
     }
 
-    private routeLiveTool(state: WatchedSession, key: string, event: RadarEvent, firstSeen: boolean): void {
+    private routeLiveTool(state: WatchedSession, key: string, event: RadarEvent): void {
         if (event.kind !== 'tool') return;
         const done = event.status !== 'running';
         const bench = isBenchShellTool(event);
@@ -13317,32 +13382,77 @@ export class DurevcodeAgent extends BaseAgent {
             if (done) this.abandonedTools.delete(`${state.session.id}|${key}`);
             return;
         }
-        if (!done && !live && (bench || !firstSeen || this.engineKindOf(state) === 'durevengine')) {
-            if (!state.buildMode) {
+        if (!done && !live) {
+            if (bench || this.engineKindOf(state) === 'durevengine') {
+                this.openLiveTool(state, key, event, Date.now());
+                return;
+            }
+            const candidate = state.liveCandidates.get(key);
+            if (candidate) {
+                if (event.output !== candidate.event.output || event.summary !== candidate.event.summary) {
+                    state.liveCandidates.delete(key);
+                    this.openLiveTool(state, key, event, candidate.at);
+                }
+                return;
+            }
+            state.liveCandidates.set(key, { event, at: Date.now() });
+            return;
+        }
+        if (done && !live) {
+            const candidate = state.liveCandidates.get(key);
+            if (candidate) {
+                state.liveCandidates.delete(key);
                 this.requeueToolEvent(state, key, event);
                 return;
             }
-            const abandonToken = `${state.session.id}|${key}`;
-            const abandonAt = this.abandonedTools.get(abandonToken);
-            if (abandonAt !== undefined) {
-                if (Date.now() - abandonAt < LIVE_ABANDON_COOLDOWN_MS) {
-                    this.requeueToolEvent(state, key, event);
-                    return;
-                }
-                this.abandonedTools.delete(abandonToken);
-            }
-            const pendingIdx = state.pendingKeys.get(key);
-            if (pendingIdx !== undefined && pendingIdx < state.pending.length) {
-                state.pending.splice(pendingIdx, 1);
-                state.pendingKeys.delete(key);
-                for (const [k, i] of state.pendingKeys) {
-                    if (i > pendingIdx) state.pendingKeys.set(k, i - 1);
-                }
-            }
-            state.liveTool = { key, messageId: null, event, done: false, lastText: '', lastEditAt: 0, startedAt: Date.now(), failCount: 0 };
-            return;
         }
         this.requeueToolEvent(state, key, event);
+    }
+
+    private openLiveTool(state: WatchedSession, key: string, event: RadarEvent, startedAt: number): void {
+        if (!state.buildMode) {
+            this.requeueToolEvent(state, key, event);
+            return;
+        }
+        const abandonToken = `${state.session.id}|${key}`;
+        const abandonAt = this.abandonedTools.get(abandonToken);
+        if (abandonAt !== undefined) {
+            if (Date.now() - abandonAt < LIVE_ABANDON_COOLDOWN_MS) {
+                this.requeueToolEvent(state, key, event);
+                return;
+            }
+            this.abandonedTools.delete(abandonToken);
+        }
+        const pendingIdx = state.pendingKeys.get(key);
+        if (pendingIdx !== undefined && pendingIdx < state.pending.length) {
+            state.pending.splice(pendingIdx, 1);
+            state.pendingKeys.delete(key);
+            for (const [k, i] of state.pendingKeys) {
+                if (i > pendingIdx) state.pendingKeys.set(k, i - 1);
+            }
+        }
+        state.liveTool = {
+            key,
+            messageId: null,
+            event,
+            done: false,
+            lastText: '',
+            lastEditAt: 0,
+            startedAt,
+            failCount: 0,
+            contentDirty: true,
+        };
+    }
+
+    private promoteLiveCandidates(state: WatchedSession): void {
+        if (state.liveTool || !state.buildMode) return;
+        const now = Date.now();
+        for (const [key, candidate] of state.liveCandidates) {
+            if (now - candidate.at < LIVE_OPEN_AFTER_MS) continue;
+            state.liveCandidates.delete(key);
+            this.openLiveTool(state, key, candidate.event, candidate.at);
+            return;
+        }
     }
 
     private requeueToolEvent(state: WatchedSession, key: string, event: RadarEvent): void {
@@ -13373,6 +13483,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async syncLiveTool(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
+        this.promoteLiveCandidates(state);
         const live = state.liveTool;
         if (!live) return;
         if (!state.buildMode) {
@@ -13387,7 +13498,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.chatBackoffMs(this.chatIdOf(state)) > 0) return;
         if (!live.done && this.chatPacer.backlog(this.chatIdOf(state)) > 2) return;
         const now = Date.now();
-        if (!live.done && isBenchShellTool(live.event)) {
+        if (!live.done && this.liveToolRepaintOn() && isBenchShellTool(live.event)) {
             if (now - (live.progressAt ?? 0) >= BENCH_PROGRESS_READ_MS) {
                 live.progressAt = now;
                 const progress = await readBenchProgress(benchProgressPaths(state.session.id), live.startedAt - 10_000);
@@ -13401,14 +13512,12 @@ export class DurevcodeAgent extends BaseAgent {
                 }
             }
         }
-        if (!live.done && live.messageId !== null && !live.progressDirty && (!live.contentDirty || !this.liveToolRepaintOn())) return;
-        const eventForText = live.progressText && live.event.kind === 'tool'
-            ? { ...live.event, output: [live.progressText, live.event.output].filter(Boolean).join('\n') }
-            : live.event;
+        if (!live.done && live.messageId !== null && (!this.liveToolRepaintOn() || (!live.progressDirty && !live.contentDirty && now - live.lastEditAt < LIVE_TIME_EDIT_MS))) return;
         const text = formatLiveTool(
-            eventForText,
+            live.event,
             Math.max(0, Math.floor((now - live.startedAt) / 1000)),
             this.lp(this.stateScope(state)).PLAN_LABEL,
+            live.progressText ?? '',
         );
         if (!text) {
             if (live.done) state.liveTool = null;
@@ -13420,7 +13529,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (live.done) state.liveTool = null;
             return;
         }
-        const editThrottle = live.progressDirty ? BENCH_PROGRESS_EDIT_MS : (live.contentDirty ? LIVE_CONTENT_EDIT_MS : LIVE_EDIT_THROTTLE_MS);
+        const editThrottle = live.progressDirty ? BENCH_PROGRESS_EDIT_MS : LIVE_CONTENT_EDIT_MS;
         if (now - live.lastEditAt < editThrottle && !live.done) return;
         if (live.messageId === null) {
             const posting = state.liveTool;

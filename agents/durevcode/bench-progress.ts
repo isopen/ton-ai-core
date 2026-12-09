@@ -75,8 +75,7 @@ export function formatBenchProgress(data: BenchProgress): string {
 }
 
 export function benchProgressKey(data: BenchProgress): string {
-    const percent = data.total > 0 ? Math.round(data.done * 100 / data.total) : 0;
-    return `${data.state}|${data.backend}|${percent}|${data.error.slice(0, 40)}`;
+    return `${data.state}|${data.backend}|${data.done}/${data.total}|${data.error.slice(0, 40)}`;
 }
 
 export async function readBenchProgress(paths: string[], since: number): Promise<BenchProgress | null> {

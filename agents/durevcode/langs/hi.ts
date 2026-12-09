@@ -103,6 +103,7 @@ export const SUBAGENT_CONTINUED = `${icon('rocket')} सबएजेंट क�
 export const SUBAGENT_CONTINUE_FAILED = `${icon('fail')} सबएजेंट ने संदेश नहीं लिया, फिर कोशिश करें।`;
 export const SUBAGENT_GONE = `${icon('warn')} वह सबएजेंट अब उपलब्ध नहीं है।`;
 export const SUBAGENT_TAG = '#सबएजेंट';
+export const SUBAGENT_ENGINE_LABEL = 'इंजन';
 export const FANOUT_COPIED_ELSEWHERE =
     `${hourglassIcon()} वही प्रश्न किसी अन्य टॉपिक में पहले से चल रहा है — उत्तर यहाँ भी कॉपी करूँगा।`;
 export const FANOUT_HOLD_TAGGED =
@@ -479,10 +480,12 @@ export function subagentStopMarkup(sessionId: string): InlineKeyboardMarkup {
     ]] };
 }
 
-export function subagentsCardText(entries: Array<{ tag: string; task: string; ageSec: number; tools: number }>): string {
+export function subagentsCardText(entries: Array<{ tag: string; task: string; ageSec: number; tools?: number; engine?: boolean }>): string {
     const lines = [`${icon('bot')} <b>सक्रिय सबएजेंट</b>`];
     for (const entry of entries) {
-        lines.push(`${escapeHtml(entry.tag)} · ${escapeHtml(truncate(entry.task, 80))} · ${entry.ageSec}s · ${entry.tools}`);
+        const tools = typeof entry.tools === 'number' ? ` · ${entry.tools}` : '';
+        const engine = entry.engine ? ` · ${SUBAGENT_ENGINE_LABEL}` : '';
+        lines.push(`${escapeHtml(entry.tag)} · ${escapeHtml(truncate(entry.task, 80))} · ${entry.ageSec}s${tools}${engine}`);
     }
     return lines.join('\n');
 }

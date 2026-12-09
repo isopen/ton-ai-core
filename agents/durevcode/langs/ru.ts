@@ -103,6 +103,7 @@ export const SUBAGENT_CONTINUED = `${icon('rocket')} Передано сабаг
 export const SUBAGENT_CONTINUE_FAILED = `${icon('fail')} Сабагент не принял сообщение, попробуйте снова.`;
 export const SUBAGENT_GONE = `${icon('warn')} Этот сабагент больше недоступен.`;
 export const SUBAGENT_TAG = '#субагент';
+export const SUBAGENT_ENGINE_LABEL = 'движок';
 export const FANOUT_COPIED_ELSEWHERE =
     `${hourglassIcon()} Тот же вопрос уже выполняется в другом топике — скопирую ответ и сюда.`;
 export const FANOUT_HOLD_TAGGED =
@@ -480,10 +481,12 @@ export function subagentStopMarkup(sessionId: string): InlineKeyboardMarkup {
     ]] };
 }
 
-export function subagentsCardText(entries: Array<{ tag: string; task: string; ageSec: number; tools: number }>): string {
+export function subagentsCardText(entries: Array<{ tag: string; task: string; ageSec: number; tools?: number; engine?: boolean }>): string {
     const lines = [`${icon('bot')} <b>Активные сабагенты</b>`];
     for (const entry of entries) {
-        lines.push(`${escapeHtml(entry.tag)} · ${escapeHtml(truncate(entry.task, 80))} · ${entry.ageSec} с · ${entry.tools}`);
+        const tools = typeof entry.tools === 'number' ? ` · ${entry.tools}` : '';
+        const engine = entry.engine ? ` · ${SUBAGENT_ENGINE_LABEL}` : '';
+        lines.push(`${escapeHtml(entry.tag)} · ${escapeHtml(truncate(entry.task, 80))} · ${entry.ageSec} с${tools}${engine}`);
     }
     return lines.join('\n');
 }

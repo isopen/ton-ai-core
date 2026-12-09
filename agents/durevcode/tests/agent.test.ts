@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Message, CallbackQuery } from '@ton-ai/telegram-bot-api';
-import { PermissionDecision } from '@ton-ai/opencode';
+import { PermissionDecision, SessionRow } from '@ton-ai/opencode';
 import { DurevcodeAgent, PLUGIN_NAMES, normalizeEventSignature, eventSignature, signatureHash, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, isFileModifyingTool, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho } from '../agent';
 import { DUREVENGINE_PROVIDERS } from '@ton-ai/durevengine';
 import * as enPack from '../langs/en';
@@ -928,6 +928,8 @@ function stubOpencode() {
     const replies: Array<{ sessionId: string; permId: string; decision: PermissionDecision }> = [];
     const renames: Array<{ sessionId: string; title: string }> = [];
     const created: Array<{ directory: string }> = [];
+    const interrupts: string[] = [];
+    let sessions: SessionRow[] = [];
     let promptImpl: ((sessionId: string, text: string) => Promise<{ admitted: boolean; busy: boolean }>) | null = null;
     let perms: Array<{ id: string; sessionID: string; action: string; resources: string[] }> = [];
     let replyImpl: ((sessionId: string, permId: string, decision: PermissionDecision) => Promise<boolean>) | null = null;
@@ -960,6 +962,11 @@ function stubOpencode() {
             if (renameImpl) return renameImpl(sessionId, title);
             return true;
         },
+        listSessions: async () => sessions,
+        interruptSession: async (sessionId: string) => {
+            interrupts.push(sessionId);
+            return true;
+        },
         listModels: async () => [{ id: 'm-a', providerID: 'p', name: 'Model A' }],
     };
     return {
@@ -968,12 +975,14 @@ function stubOpencode() {
         replies,
         renames,
         created,
+        interrupts,
         setPromptImpl: (fn: typeof promptImpl) => { promptImpl = fn; },
         setRenameImpl: (fn: typeof renameImpl) => { renameImpl = fn; },
         setPerms: (list: typeof perms) => { perms = list; },
         setReplyImpl: (fn: typeof replyImpl) => { replyImpl = fn; },
         setCreateImpl: (fn: typeof createImpl) => { createImpl = fn; },
         setGetSessionImpl: (fn: typeof getImpl) => { getImpl = fn; },
+        setSessions: (rows: SessionRow[]) => { sessions = rows; },
     };
 }
 
@@ -3003,6 +3012,89 @@ describe('durevcode forum control', () => {
         await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4603, text: '/subagents' }, now));
         const notice = calls.filter((c) => c.op === 'send').pop() as { params: Record<string, unknown> };
         assert.ok(String(notice.params.text).includes(enPack.SUBAGENTS_EMPTY), 'the empty notice comes from the language pack');
+    });
+
+    test('/subagents lists an engine child session with a stop control', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        await attachWatched(agent, telegram);
+        const fake = stubOpencode();
+        fake.setSessions([
+            {
+                ...SESSION,
+                id: 'ses_child1',
+                parent_id: SESSION.id,
+                title: 'Finish ML-DSA interop and C port',
+                time_created: now - 60_000,
+                time_updated: now - 5_000,
+            },
+            {
+                ...SESSION,
+                id: 'ses_other',
+                parent_id: 'ses_other_parent',
+                title: 'another task',
+                time_created: now - 60_000,
+                time_updated: now - 5_000,
+            },
+        ]);
+        calls.length = 0;
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4604, text: '/subagents' }, now));
+        const card = calls.filter((c) => c.op === 'send').pop() as { params: Record<string, unknown> };
+        const text = String(card.params.text);
+        assert.ok(text.includes('Finish ML-DSA interop and C port'), 'the engine child is visible in the card');
+        assert.ok(text.includes(enPack.SUBAGENT_ENGINE_LABEL), 'the row is marked as an engine subagent');
+        assert.ok(!text.includes('another task'), 'children of other sessions stay out of this card');
+        const markup = card.params.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+        assert.deepEqual(markup.inline_keyboard, [[{
+            text: enPack.SUBAGENT_STOP_BUTTON,
+            callback_data: 'substop:ses_child1',
+        }]], 'an engine child gets a stop button without a continue action');
+    });
+
+    test('/subagents hides a stale engine child session', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        await attachWatched(agent, telegram);
+        const fake = stubOpencode();
+        fake.setSessions([{
+            ...SESSION,
+            id: 'ses_child_old',
+            parent_id: SESSION.id,
+            title: 'finished long ago',
+            time_created: now - 3_600_000,
+            time_updated: now - 31 * 60 * 1000,
+        }]);
+        calls.length = 0;
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4605, text: '/subagents' }, now));
+        const notice = calls.filter((c) => c.op === 'send').pop() as { params: Record<string, unknown> };
+        assert.ok(String(notice.params.text).includes(enPack.SUBAGENTS_EMPTY), 'a stale child is not reported as active');
+    });
+
+    test('the stop button interrupts an engine child session', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as { threadId: number | null };
+        const fake = stubOpencode();
+        fake.setSessions([{
+            ...SESSION,
+            id: 'ses_child1',
+            parent_id: SESSION.id,
+            title: 'Finish ML-DSA interop and C port',
+            time_created: now - 60_000,
+            time_updated: now - 5_000,
+        }]);
+        calls.length = 0;
+        await agent.handleCallback(telegram, fake.opencode, {
+            id: 'cb_native_stop1',
+            from: { id: 42, is_bot: false, first_name: 'Owner' },
+            message: { message_id: 503, chat: { id: 1, type: 'supergroup' }, message_thread_id: state.threadId },
+            data: 'substop:ses_child1',
+        });
+        assert.deepEqual(fake.interrupts, ['ses_child1'], 'the engine child is the only session interrupted');
+        assert.ok(
+            calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes(enPack.SUBAGENT_STOPPED)),
+            'the topic confirms the engine child stop',
+        );
     });
 
     test('the continue button nudges the running subagent', async () => {
@@ -5590,7 +5682,7 @@ describe('durevcode thread binding survival', () => {
         const liveEdits = () => calls.filter((c) => c.op === 'edit' && (String((c.params as Record<string, unknown>).text).includes('c.js') || String((c.params as Record<string, unknown>).text).includes('build ok')));
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'npm notice 1kB a.js', t1);
         await agent.updateSession(telegram, state);
-        assert.equal(state.pending.length, 1);
+        assert.equal(state.pending.length, 0);
         assert.equal(liveSends().length, 0);
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'npm notice 1kB a.js\nnpm notice 2kB b.js', t2);
         await agent.updateSession(telegram, state);
@@ -5774,6 +5866,44 @@ describe('durevcode thread binding survival', () => {
         assert.ok(!calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('tg-spoiler')));
     });
 
+    test('a silent long tool opens the live card after the grace period', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            pending: Array<{ kind: string; time: number }>;
+            lastEventMessageAt: number;
+            buildMode: boolean;
+            liveTool: unknown;
+        };
+        state.buildMode = true;
+        state.lastEventMessageAt = now;
+        const toolFor = (status: string, output: string, time: number) => ({
+            getSession: async () => SESSION,
+            readEvents: async () => [{ key: 'db:silent1', event: { kind: 'tool', tool: 'bash', status, summary: 'bash sleep 60', output, time } }],
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+        });
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+        await agent.updateSession(telegram, state);
+        assert.equal(state.liveTool, null, 'the first running event is queued');
+        now += 3500;
+        await agent.updateSession(telegram, state);
+        assert.ok(state.liveTool, 'a silent tool opens the card after the grace period');
+        assert.ok(calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('bash sleep 60')));
+        const liveEdits = () => calls.filter(
+            (c) => c.op === 'edit' && String((c.params as Record<string, unknown>).text).includes('bash sleep 60'),
+        );
+        now += 5000;
+        await agent.updateSession(telegram, state);
+        assert.ok(liveEdits().length >= 1, 'the live card clock keeps moving');
+
+        now += 1000;
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('completed', 'ok', now);
+        await agent.updateSession(telegram, state);
+        assert.equal(state.liveTool, null, 'completion closes the card');
+    });
+
     test('repaint off keeps the live tool card static until the tool completes', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
             config: { durevcode: Record<string, unknown> };
@@ -5834,8 +5964,6 @@ describe('durevcode thread binding survival', () => {
             const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
                 config: { durevcode: Record<string, unknown> };
             };
-            agent.config.durevcode.reasoningRepaint = false;
-            agent.config.durevcode.liveToolRepaint = false;
             const { telegram, calls } = stubTelegram();
             const state = (await attachWatched(agent, telegram)) as unknown as {
                 pending: Array<{ kind: string; time: number }>;
@@ -5876,6 +6004,23 @@ describe('durevcode thread binding survival', () => {
             assert.equal(livePosts().length, 1, 'the bench card posts with the first progress');
             assert.ok(String((livePosts()[0].params as Record<string, unknown>).text).includes('4/10'));
 
+            agent.config.durevcode.liveToolRepaint = false;
+            writeFileSync(progressPath, JSON.stringify({
+                state: 'running',
+                backend: 'tgs',
+                done: 5,
+                total: 10,
+                updatedAt: Date.now(),
+            }));
+            state.liveTool.progressAt = 0;
+            state.liveTool.lastEditAt = 0;
+            now += 1000;
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            await agent.updateSession(telegram, state);
+            assert.equal(liveEdits().length, 0, 'liveToolRepaint off is a master switch');
+            agent.config.durevcode.liveToolRepaint = true;
+            state.liveTool.lastEditAt = now;
+
             writeFileSync(progressPath, JSON.stringify({
                 state: 'running',
                 backend: 'tgs',
@@ -5904,7 +6049,7 @@ describe('durevcode thread binding survival', () => {
                 updatedAt: Date.now(),
             }));
             state.liveTool.progressAt = 0;
-            state.liveTool.lastEditAt = 0;
+            state.liveTool.lastEditAt = now;
             now += 1000;
             (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
             await agent.updateSession(telegram, state);
@@ -5920,10 +6065,15 @@ describe('durevcode thread binding survival', () => {
             state.liveTool.progressAt = 0;
             state.liveTool.lastEditAt = 0;
             now += 1000;
-            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', '', now);
+            const noisyOutput = Array.from({ length: 400 }, (_value, index) => `bench line ${index}`).join('\n');
+            (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', noisyOutput, now);
             await agent.updateSession(telegram, state);
             assert.equal(liveEdits().length, 2, 'a percent change repaints the card');
             assert.ok(String((liveEdits()[1].params as Record<string, unknown>).text).includes('8/10'));
+            assert.ok(
+                String((liveEdits()[1].params as Record<string, unknown>).text).startsWith('Bench '),
+                'the progress line survives a long bench log',
+            );
 
             now += 4000;
             (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('completed', 'ok', now);
@@ -6002,13 +6152,13 @@ describe('durevcode thread binding survival', () => {
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'ab', now + 1000);
         await agent.updateSession(telegram, state);
         setEditImpl(async () => { throw new Error('edit boom'); });
-        now += 3500;
+        now += 4500;
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'abc', now + 1000);
         await agent.updateSession(telegram, state);
-        now += 3500;
+        now += 4500;
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'abcd', now + 2000);
         await agent.updateSession(telegram, state);
-        now += 3500;
+        now += 4500;
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => toolFor('running', 'abcde', now + 3000);
         await agent.updateSession(telegram, state);
         assert.equal(state.liveTool, null);
@@ -6535,7 +6685,7 @@ describe('durevcode thread binding survival', () => {
         if (pendingRender) clearTimeout(pendingRender);
         renderTimers.delete('ses_test01');
         const editsSoFar = calls.filter((c) => c.op === 'edit').length;
-        for (let i = 0; i < 60 && governor.budget('topic-edit') > 0; i++) governor.spend('topic-edit');
+        for (let i = 0; i < 200 && governor.budget('topic-edit') > 0; i++) governor.spend('topic-edit');
         assert.equal(governor.budget('topic-edit'), 0, 'the edit budget is drained');
         (state as unknown as { thinkingAt: number }).thinkingAt = Date.now() - 10000;
         state.thinkingText += ' plus a fresh tail';
@@ -6548,7 +6698,7 @@ describe('durevcode thread binding survival', () => {
         assert.equal(forced, true, 'a user-driven repaint bypasses the dry budget');
         assert.ok(calls.filter((c) => c.op === 'edit').length > editsSoFar, 'the forced repaint lands');
         await (agent as unknown as { clearThinkingMessage: (t: unknown, s: unknown) => Promise<void> }).clearThinkingMessage(telegram, state);
-        assert.equal(governor.budget('topic-edit'), 40, 'the turn boundary refills the budget');
+        assert.equal(governor.budget('topic-edit'), 120, 'the turn boundary refills the budget');
         const boundaryEdits = calls.filter((c) => c.op === 'edit').length;
         state.thinkingActive = true;
         state.thinkingSince = Date.now() - 2500;
@@ -6563,6 +6713,37 @@ describe('durevcode thread binding survival', () => {
         assert.equal(restored, true, 'walker edits resume after the refill');
         assert.ok(calls.filter((c) => c.op === 'edit').length > boundaryEdits, 'the next edit lands with the fresh budget');
     }, 15000);
+
+    test('a long folded reasoning stream keeps repainting past the old edit budget', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            session: { id: string };
+            thinkingText: string;
+            thinkingActive: boolean;
+            thinkingMessageId: number | null;
+            thinkingSince: number | null;
+            thinkingAt: number;
+        };
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) => name === PLUGIN_NAMES.TELEGRAM ? telegram : null;
+        state.thinkingActive = true;
+        state.thinkingSince = Date.now() - 2500;
+        state.thinkingText = 'long reasoning';
+        await (agent as unknown as { syncThinkingMessage: (t: unknown, s: unknown) => Promise<void> }).syncThinkingMessage(telegram, state);
+        const renderTimers = (agent as unknown as { thinkingRenderTimers: Map<string, NodeJS.Timeout> }).thinkingRenderTimers;
+        const pendingRender = renderTimers.get(state.session.id);
+        if (pendingRender) clearTimeout(pendingRender);
+        renderTimers.delete(state.session.id);
+        const editsBefore = calls.filter((c) => c.op === 'edit').length;
+        for (let i = 0; i < 100; i++) {
+            now += 4000;
+            state.thinkingText += ` step ${i}`;
+            state.thinkingAt = now - 10000;
+            const painted = await (agent as unknown as { paintThinkingText: (t: unknown, s: unknown, r: string) => Promise<boolean> }).paintThinkingText(telegram, state, state.thinkingText);
+            assert.equal(painted, true, `paint ${i + 1} keeps the folded card moving`);
+        }
+        assert.equal(calls.filter((c) => c.op === 'edit').length, editsBefore + 100, 'every paint reaches the chat');
+    });
 
     test('a dry markup budget parks the autonomous toggle until the turn boundary', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
@@ -6879,6 +7060,7 @@ describe('durevcode thread binding survival', () => {
             lastEventAt: number;
             recentTools: Array<unknown>;
             toolCalls: number;
+            liveCandidates: Map<string, { event: { time: number } }>;
         };
         state.lastEventMessageAt = now;
         const running = {
@@ -6898,7 +7080,8 @@ describe('durevcode thread binding survival', () => {
         });
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => liveFor(running);
         await agent.updateSession(telegram, state);
-        assert.equal(state.pending.length, 1);
+        assert.equal(state.pending.length, 0);
+        assert.equal(state.liveCandidates.size, 1);
         assert.equal(state.toolCalls, 1);
         const toolsAfterFirst = state.recentTools.length;
         const heartbeatTime = now + 2000;
@@ -6906,8 +7089,9 @@ describe('durevcode thread binding survival', () => {
             liveFor({ ...running, time: heartbeatTime });
         now += 2000;
         await agent.updateSession(telegram, state);
-        assert.equal(state.pending.length, 1);
-        assert.equal(state.pending[0].time, running.time);
+        assert.equal(state.pending.length, 0);
+        assert.equal(state.liveCandidates.size, 1);
+        assert.equal(state.liveCandidates.get('db:part1')?.event.time, running.time);
         assert.equal(state.recentTools.length, toolsAfterFirst);
         assert.equal(state.lastEventAt, now);
         state.lastEventMessageAt = now;
@@ -6915,8 +7099,8 @@ describe('durevcode thread binding survival', () => {
         (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => liveFor(done);
         now += 2000;
         await agent.updateSession(telegram, state);
-        assert.equal(state.pending.length, 1);
-        assert.equal(state.pending[0].status, 'completed');
+        assert.equal(state.liveCandidates.size, 0);
+        assert.equal(state.liveTool, null);
         const cards = calls.filter(
             (c) => c.op === 'send' && String((c.params as Record<string, unknown>).text ?? '').includes('Running'),
         );
@@ -12989,6 +13173,7 @@ describe('durevcode reasoning stream toggle', () => {
         state.thinkingActive = true;
         state.thinkingSince = Date.now() - 2500;
         state.thinkingText = 'dynamic base';
+        state.thinkingFolded = false;
         const paint = (agent as unknown as { paintThinkingText: (t: unknown, s: unknown, r: string, f: boolean) => Promise<boolean> }).paintThinkingText.bind(agent);
         const edits = () => calls.filter((c) => c.op === 'edit' && String((c.params as Record<string, unknown>).text).includes('Thinking'));
         await paint(telegram, state, state.thinkingText, false);
@@ -13009,6 +13194,35 @@ describe('durevcode reasoning stream toggle', () => {
         state.thinkingText += 'x'.repeat(200);
         await paint(telegram, state, state.thinkingText, false);
         assert.equal(edits().length, 2, 'a large delta paints');
+    });
+
+    test('folded thinking uses the shorter delta', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            config: { durevcode: Record<string, unknown> };
+        };
+        agent.config.durevcode.thinkingDeltaChars = 160;
+        agent.config.durevcode.foldedThinkingDeltaChars = 20;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            session: { id: string };
+            thinkingActive: boolean;
+            thinkingText: string;
+            thinkingMessageId: number | null;
+            thinkingAt: number;
+            thinkingFolded: boolean;
+        };
+        state.thinkingFolded = true;
+        state.thinkingActive = true;
+        state.thinkingSince = Date.now() - 2500;
+        state.thinkingText = 'folded base';
+        const paint = (agent as unknown as { paintThinkingText: (t: unknown, s: unknown, r: string, f: boolean) => Promise<boolean> }).paintThinkingText.bind(agent);
+        const edits = () => calls.filter((c) => c.op === 'edit' && String((c.params as Record<string, unknown>).text).includes('Thinking'));
+        await paint(telegram, state, state.thinkingText, false);
+        assert.ok(typeof state.thinkingMessageId === 'number', 'the folded bubble mounts');
+        state.thinkingAt = 0;
+        state.thinkingText += 'x'.repeat(25);
+        await paint(telegram, state, state.thinkingText, false);
+        assert.equal(edits().length, 1, '25 chars pass the folded threshold');
     });
 
     test('with reasoningRepaint off the bubble mounts once and freezes while streaming', async () => {

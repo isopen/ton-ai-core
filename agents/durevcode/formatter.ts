@@ -115,16 +115,17 @@ const HTML_BALANCED_TAGS = new Set([
 const STOP_COMMAND_LINE = /^\/stop(?:@[A-Za-z0-9_]+)?$/;
 export const THINKING_HEAD = `${icon('soon')} Thinking`;
 
-export function formatLiveTool(event: RadarEvent, elapsedSec?: number, planLabel: string = 'Plan'): string {
+export function formatLiveTool(event: RadarEvent, elapsedSec?: number, planLabel: string = 'Plan', progress: string = ''): string {
     if (event.kind !== 'tool') return formatConsoleBatch([event], null, planLabel);
     const span = elapsedSec ?? event.durationSec;
     const output = event.output ?? '';
+    const head = progress ? `${escapeHtml(progress)}\n` : '';
     let tail = output.length > LIVE_OUTPUT_MAX ? `…${output.slice(-LIVE_OUTPUT_MAX)}` : output;
-    let body = toolBlockLines(event.status, event.summary, tail, span).join('\n');
+    let body = `${head}${toolBlockLines(event.status, event.summary, tail, span).join('\n')}`;
     let guard = 0;
     while (body.length > LIVE_CARD_LIMIT && tail.length > 0 && guard < 12) {
         tail = `…${tail.slice(-Math.max(64, Math.floor(tail.length / 2)))}`;
-        body = toolBlockLines(event.status, event.summary, tail, span).join('\n');
+        body = `${head}${toolBlockLines(event.status, event.summary, tail, span).join('\n')}`;
         guard += 1;
     }
     return body;

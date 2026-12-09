@@ -93,6 +93,7 @@ export const SUBAGENT_CONTINUED = `${icon('rocket')} Sent to the subagent.`;
 export const SUBAGENT_CONTINUE_FAILED = `${icon('fail')} The subagent did not take the message, try again.`;
 export const SUBAGENT_GONE = `${icon('warn')} That subagent is no longer available.`;
 export const SUBAGENT_TAG = '#subagent';
+export const SUBAGENT_ENGINE_LABEL = 'engine';
 export const FANOUT_COPIED_ELSEWHERE =
     `${hourglassIcon()} Same question is already running in another topic — I will copy the answer here too.`;
 export const FANOUT_HOLD_TAGGED =
@@ -469,10 +470,12 @@ export function subagentStopMarkup(sessionId: string): InlineKeyboardMarkup {
     ]] };
 }
 
-export function subagentsCardText(entries: Array<{ tag: string; task: string; ageSec: number; tools: number }>): string {
+export function subagentsCardText(entries: Array<{ tag: string; task: string; ageSec: number; tools?: number; engine?: boolean }>): string {
     const lines = [`${icon('bot')} <b>Active subagents</b>`];
     for (const entry of entries) {
-        lines.push(`${escapeHtml(entry.tag)} · ${escapeHtml(truncate(entry.task, 80))} · ${entry.ageSec}s · ${entry.tools}`);
+        const tools = typeof entry.tools === 'number' ? ` · ${entry.tools}` : '';
+        const engine = entry.engine ? ` · ${SUBAGENT_ENGINE_LABEL}` : '';
+        lines.push(`${escapeHtml(entry.tag)} · ${escapeHtml(truncate(entry.task, 80))} · ${entry.ageSec}s${tools}${engine}`);
     }
     return lines.join('\n');
 }

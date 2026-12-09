@@ -195,6 +195,7 @@ const config: DurevcodeConfig = {
         reasoningRepaint: optionalFlag('DUREVCODE_REASONING_REPAINT', true),
         liveToolRepaint: optionalFlag('DUREVCODE_LIVE_TOOL_REPAINT', true),
         thinkingDeltaChars: optionalInt('DUREVCODE_THINKING_DELTA_CHARS', 0, 0, 10000),
+        foldedThinkingDeltaChars: optionalInt('DUREVCODE_FOLDED_THINKING_DELTA_CHARS', 0, 0, 10000),
         telegramPacing: {
             windowMs: optionalInt('DUREVCODE_TG_PACE_WINDOW_MS', CHAT_PACER_DEFAULTS.windowMs, 10000, 600000),
             groupLimit: optionalInt('DUREVCODE_TG_PACE_GROUP_LIMIT', CHAT_PACER_DEFAULTS.groupLimit, 1, 60),

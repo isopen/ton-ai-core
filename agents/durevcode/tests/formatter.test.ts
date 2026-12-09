@@ -126,6 +126,21 @@ describe('formatter', () => {
         assert.ok(aged.includes('· 12s'));
     });
 
+    test('formatLiveTool keeps the progress head above long output', () => {
+        const big = Array.from({ length: 400 }, (_value, index) => `line ${index}`).join('\n');
+        const text = formatLiveTool(
+            { kind: 'tool', tool: 'shell', status: 'running', summary: 'shell npm run bench', output: big, time: 1 },
+            12,
+            'Plan',
+            'Bench ███░░░░░░░ 3/10 · tgs · ETA 30s',
+        );
+        assert.ok(text.startsWith('Bench ███░░░░░░░ 3/10'), 'the progress line is never pushed out by the output tail');
+        assert.ok(text.includes('shell npm run bench'));
+        assert.ok(text.includes('line 399'), 'the newest output stays visible');
+        assert.ok(!text.includes('line 0\n'), 'the oldest output is trimmed');
+        assert.ok(text.length <= 3900);
+    });
+
     test('formatLiveTool clamps heavily escaped output below the telegram limit', () => {
         const heavy = '<&> '.repeat(600) + 'FULL_MARKER';
         const text = formatLiveTool({ kind: 'tool', tool: 'bash', status: 'running', summary: 'bash make', output: heavy, time: 1 });

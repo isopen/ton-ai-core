@@ -8,7 +8,7 @@ export interface GovernorClassConfig {
 }
 
 export const GOVERNOR_CLASS_DEFAULTS: Record<string, GovernorClassConfig> = {
-    'topic-edit': { cost: 1, capacity: 40, failLimit: 4, failBaseMs: 2400, failFactor: 1.5, failCapMs: 8000 },
+    'topic-edit': { cost: 1, capacity: 120, failLimit: 4, failBaseMs: 2400, failFactor: 1.5, failCapMs: 8000 },
     'topic-send': { cost: 1, capacity: 24, failLimit: 4, failBaseMs: 1000, failFactor: 2, failCapMs: 20000 },
     'topic-markup': { cost: 1, capacity: 8, failLimit: 4, failBaseMs: 3000, failFactor: 1.6, failCapMs: 30000 },
     draft: { cost: 1, capacity: 60, failLimit: 4, failBaseMs: 2000, failFactor: 1, failCapMs: 2000 },

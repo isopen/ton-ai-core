@@ -57,14 +57,17 @@ describe('durevcode bench progress', () => {
         expect(text).toContain('ETA 10s');
     });
 
-    test('changes the key only on state, backend, percent or error changes', () => {
+    test('changes the key on state, backend, progress or error changes', () => {
         const base = parseBenchProgress({ state: 'running', backend: 'tgs', done: 4, total: 10, etaMs: 9000, updatedAt: 1 })!;
         const same = parseBenchProgress({ state: 'running', backend: 'tgs', done: 4, total: 10, etaMs: 60000, updatedAt: 2 })!;
         const percent = parseBenchProgress({ state: 'running', backend: 'tgs', done: 5, total: 10, updatedAt: 3 })!;
         const backend = parseBenchProgress({ state: 'running', backend: 'tlottie', done: 4, total: 10, updatedAt: 4 })!;
+        const fineGrain = parseBenchProgress({ state: 'running', backend: 'tgs', done: 50, total: 1000, updatedAt: 5 })!;
+        const fineGrainNext = parseBenchProgress({ state: 'running', backend: 'tgs', done: 51, total: 1000, updatedAt: 6 })!;
         expect(benchProgressKey(same)).toBe(benchProgressKey(base));
         expect(benchProgressKey(percent)).not.toBe(benchProgressKey(base));
         expect(benchProgressKey(backend)).not.toBe(benchProgressKey(base));
+        expect(benchProgressKey(fineGrainNext)).not.toBe(benchProgressKey(fineGrain));
     });
 
     test('formats terminal states and errors', () => {

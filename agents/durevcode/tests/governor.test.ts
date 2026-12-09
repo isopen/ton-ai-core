@@ -17,7 +17,7 @@ describe('durevcode rate governor', () => {
         gov.note429('draft', 15);
         assert.ok(gov.penaltyMsLeft('draft') > 14_000, 'the draft class sits in its penalty window');
         assert.equal(gov.penaltyMsLeft('topic-edit'), 0, 'topic edits stay free while drafts are penalized');
-        assert.equal(gov.budget('topic-edit'), 40, 'topic budget untouched by the draft outage');
+        assert.equal(gov.budget('topic-edit'), 120, 'topic budget untouched by the draft outage');
     });
 
     test('class budget drains on spend and refills per turn', () => {
@@ -85,7 +85,7 @@ describe('durevcode rate governor', () => {
     });
 
     test('class configs cover the wired scopes with sane capacities', () => {
-        assert.equal(GOVERNOR_CLASS_DEFAULTS['topic-edit'].capacity, 40);
+        assert.equal(GOVERNOR_CLASS_DEFAULTS['topic-edit'].capacity, 120);
         assert.equal(GOVERNOR_CLASS_DEFAULTS['topic-send'].capacity, 24);
         assert.equal(GOVERNOR_CLASS_DEFAULTS['topic-markup'].capacity, 8);
         assert.equal(GOVERNOR_CLASS_DEFAULTS.draft.failBaseMs, 2000, 'draft pauses stay exactly as the resilient lane promises');
