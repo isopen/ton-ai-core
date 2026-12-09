@@ -14,6 +14,7 @@ export const INTERLEAVE_CHUNK = 64;
 export const PHASE_REPEATS = 5;
 export const COMPARISON_BASIS = 'parse+render';
 export const RENDER_BASIS = 'render';
+export const METRICS = ['load', 'parse', 'render'];
 
 function medianOf(values) {
     const sorted = values.filter(Number.isFinite).slice().sort((a, b) => a - b);
@@ -314,6 +315,35 @@ export function renderFileCost(row) {
     if (Number.isFinite(render)) return render;
     const total = Number(source.totalMs);
     return Number.isFinite(total) ? total : 0;
+}
+
+export function metricFileCost(row, metrics) {
+    const source = row && typeof row === 'object' ? row : {};
+    const list = Array.isArray(metrics) && metrics.length ? metrics : METRICS;
+    let sum = 0;
+    for (const metric of list) {
+        if (metric === 'load') sum += (Number(source.fetchMs) || 0) + (Number(source.unpackMs) || 0);
+        else if (metric === 'parse') sum += Number(source.parseMs) || 0;
+        else if (metric === 'render') sum += Number(source.renderMs) || 0;
+    }
+    return sum;
+}
+
+export function metricMedian(summary, metrics) {
+    const source = summary && typeof summary === 'object' ? summary : {};
+    const list = Array.isArray(metrics) && metrics.length ? metrics : METRICS;
+    let sum = 0;
+    for (const metric of list) {
+        if (metric === 'load') {
+            sum += (Number(source.fetch && source.fetch.median) || 0)
+                + (Number(source.unpack && source.unpack.median) || 0);
+        } else if (metric === 'parse') {
+            sum += Number(source.parse && source.parse.median) || 0;
+        } else if (metric === 'render') {
+            sum += Number(source.render && source.render.median) || 0;
+        }
+    }
+    return sum;
 }
 
 export function countWins(perFileA, perFileB, costOf = engineFileCost) {

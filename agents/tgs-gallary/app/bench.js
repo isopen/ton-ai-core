@@ -20,6 +20,79 @@ function benchRunner() {
     return runBenchmark;
 }
 
+let themeMode = (() => {
+    try {
+        const v = globalThis.localStorage && globalThis.localStorage.getItem('tgs-theme');
+        return v === 'light' || v === 'dark' ? v : 'auto';
+    } catch {
+        return 'auto';
+    }
+})();
+
+function effectiveTheme() {
+    if (themeMode !== 'auto') return themeMode;
+    const tg = globalThis.Telegram && globalThis.Telegram.WebApp && globalThis.Telegram.WebApp.colorScheme;
+    if (tg === 'light' || tg === 'dark') return tg;
+    return globalThis.matchMedia && globalThis.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+function applyTheme() {
+    if (typeof document === 'undefined') return;
+    const el = document.documentElement;
+    if (themeMode === 'auto') delete el.dataset.theme;
+    else el.dataset.theme = themeMode;
+}
+
+applyTheme();
+
+export function ThemeToggle() {
+    const [mode, setMode] = useState(themeMode);
+    const btnRef = useRef(null);
+    useEffect(() => {
+        themeMode = mode;
+        applyTheme();
+        try {
+            if (globalThis.localStorage) globalThis.localStorage.setItem('tgs-theme', mode);
+        } catch {}
+    }, [mode]);
+    const current = mode !== 'auto' ? mode : effectiveTheme();
+    const next = current === 'dark' ? 'light' : 'dark';
+    const switchTheme = () => {
+        const doc = typeof document !== 'undefined' ? document : null;
+        if (doc && typeof doc.startViewTransition === 'function') {
+            const el = btnRef.current;
+            const rect = el
+                ? el.getBoundingClientRect()
+                : { left: globalThis.innerWidth / 2, top: 0, width: 0, height: 0 };
+            const x = rect.left + rect.width / 2;
+            const y = rect.top + rect.height / 2;
+            const r = Math.hypot(
+                Math.max(x, globalThis.innerWidth - x),
+                Math.max(y, globalThis.innerHeight - y),
+            );
+            const root = doc.documentElement;
+            root.style.setProperty('--theme-x', x + 'px');
+            root.style.setProperty('--theme-y', y + 'px');
+            root.style.setProperty('--theme-r', Math.ceil(r) + 'px');
+            doc.startViewTransition(() => {
+                themeMode = next;
+                applyTheme();
+                setMode(next);
+            });
+            return;
+        }
+        setMode(next);
+    };
+    return h('button', {
+        type: 'button',
+        class: 'pbtn theme-toggle ' + current,
+        title: next === 'light' ? 'Light theme' : 'Dark theme',
+        'aria-label': next === 'light' ? 'Switch to light theme' : 'Switch to dark theme',
+        ref: btnRef,
+        onClick: switchTheme,
+    }, h('span', { class: 'ico' }));
+}
+
 export function Nav({ active }) {
     const link = (href, label, key) => h('a', {
         href,
@@ -28,8 +101,8 @@ export function Nav({ active }) {
     return h('nav', { class: 'nav' }, [
         link('/', 'Gallery', 'gallery'),
         link('/bench-packs', 'Bench packs', 'packs'),
-        link('/bench-all', 'Bench all', 'all'),
         link('/bench-monitor', 'Runs', 'monitor'),
+        h(ThemeToggle),
     ]);
 }
 
@@ -53,6 +126,15 @@ function NumberField(props) {
             },
         }),
     ]);
+}
+
+function randomPacks(options, count) {
+    const pool = options.map((item) => item.pack);
+    for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    return pool.slice(0, Math.min(count, pool.length));
 }
 
 function PackPicker({ selected, onChange, disabled }) {
@@ -90,8 +172,8 @@ function PackPicker({ selected, onChange, disabled }) {
                 type: 'button',
                 class: 'pbtn',
                 disabled,
-                onClick: () => onChange(defaultPacks()),
-            }, 'Top 5'),
+                onClick: () => onChange(randomPacks(options, 5)),
+            }, 'Rand 5'),
             h('span', { class: 'muted' }, selected.length + ' / ' + options.length + ' packs'),
         ]),
         h('div', { class: 'pack-list' }, shown.map((item) => h('label', {
@@ -197,6 +279,7 @@ export function BenchPage({ mode }) {
     const [frames, setFrames] = useState(DEFAULT_FRAMES);
     const [perPack, setPerPack] = useState(DEFAULT_PER_PACK);
     const [wholePack, setWholePack] = useState(true);
+    const [metrics, setMetrics] = useState([]);
     const [selected, setSelected] = useState(defaultPacks);
     const [running, setRunning] = useState(resumed);
     const [progress, setProgress] = useState(resumed
@@ -248,6 +331,7 @@ export function BenchPage({ mode }) {
                 perPack,
                 px,
                 frames,
+                metrics,
                 phaseRepeats: PHASE_REPEATS,
                 backends: BACKENDS,
                 label: isPacks ? 'packs' : 'all',
@@ -306,9 +390,18 @@ export function BenchPage({ mode }) {
                 label: 'per pack', value: perPack, min: 1, max: 500,
                 disabled: running || wholePack, onChange: setPerPack,
             }) : null,
+            isPacks ? h('span', { class: 'muted' }, 'metrics') : null,
+            isPacks ? ['load', 'parse', 'render'].map((metric) => h('button', {
+                type: 'button',
+                class: metrics.includes(metric) ? 'pbtn primary' : 'pbtn',
+                disabled: running,
+                onClick: () => setMetrics((current) => (
+                    current.includes(metric) ? current.filter((m) => m !== metric) : current.concat(metric)
+                )),
+            }, metric)) : null,
             h('button', {
                 type: 'button',
-                class: running ? 'pbtn' : 'pbtn primary',
+                class: running ? 'pbtn run active' : 'pbtn run',
                 disabled: running,
                 onClick: run,
             }, 'Run benchmark'),

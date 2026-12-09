@@ -51,6 +51,9 @@ describe('programmatic benchmark API', () => {
             phaseRepeats: 5,
             backends: ['tgs', 'tlottie'],
             backendOrder: 'auto',
+            files: [],
+            metrics: [],
+            basis: 'engine',
             label: '',
         });
         assert.equal(result.defaults.packs.length, 5);
@@ -67,6 +70,9 @@ describe('programmatic benchmark API', () => {
             phaseRepeats: 5,
             backends: ['tgs'],
             backendOrder: 'auto',
+            files: [],
+            metrics: [],
+            basis: 'engine',
             label: '',
         });
         assert.equal(result.rejected, true);
@@ -296,6 +302,9 @@ describe('programmatic benchmark API', () => {
             phaseRepeats: 5,
             backends: ['tgs'],
             backendOrder: 'auto',
+            files: [],
+            metrics: [],
+            basis: 'engine',
             label: '',
         });
     });

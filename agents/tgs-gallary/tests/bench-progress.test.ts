@@ -58,6 +58,7 @@ describe('tgs-gallary bench progress file', () => {
         expect(source).toContain("action === 'progress'");
         expect(source).toContain("action === 'finish'");
         expect(source).toContain('await writeProgress({');
+        expect(source).toContain('registry || opts.progressFile');
     });
 
     test('throttles running writes and always writes completion', () => {

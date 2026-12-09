@@ -47,6 +47,8 @@ Options:
   --url <url>          page to open (default ${DEFAULT_URL})
   --mode all|packs     corpus selection (default packs)
   --packs a,b,c        pack names, comma separated (default Top 5)
+  --files a,b          benchmark only files whose path contains any of these
+                       tokens (id or Pack/id), overrides --packs
   --whole-packs        use every file of each pack (default)
   --no-whole-packs     honour --per-pack instead
   --per-pack <n>       files per pack when --no-whole-packs (default 50)
@@ -97,7 +99,7 @@ function parseArgs(argv) {
         config: {},
     };
     const known = new Set([
-        'url', 'mode', 'packs', 'whole-packs', 'per-pack', 'limit', 'px', 'frames',
+        'url', 'mode', 'packs', 'files', 'whole-packs', 'per-pack', 'limit', 'px', 'frames',
         'samples', 'backends', 'backend-order', 'basis', 'label', 'config', 'out', 'progress-file', 'timeout', 'chrome', 'port',
     ]);
 
@@ -152,6 +154,7 @@ function parseArgs(argv) {
             case 'port': opts.port = Math.max(0, Math.floor(Number(value)) || 0); break;
             case 'mode': opts.config.mode = value; break;
             case 'packs': opts.config.packs = value.split(',').map((s) => s.trim()).filter(Boolean); break;
+            case 'files': opts.config.files = value.split(',').map((s) => s.trim()).filter(Boolean); break;
             case 'backends': opts.config.backends = value.split(',').map((s) => s.trim()).filter(Boolean); break;
             case 'backend-order': opts.config.backendOrder = value; break;
             case 'basis': opts.config.basis = value; break;
@@ -510,7 +513,7 @@ async function main() {
         await cdp.send('Runtime.enable');
         await cdp.send('Log.enable');
         await cdp.send('Page.enable');
-        if (registry) {
+        if (registry || opts.progressFile) {
             await cdp.send('Runtime.addBinding', { name: CLI_BRIDGE_SEND });
             cdp.onBinding(CLI_BRIDGE_SEND, (payload) => { void handleBridge(payload); });
             await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CLI_BRIDGE_BOOTSTRAP });

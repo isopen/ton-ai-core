@@ -471,7 +471,7 @@ function App() {
         h('header', { class: 'top' }, [
             h('div', { class: 'titles' }, [
                 h('div', { class: 'title-row' }, [
-                    h('h1', null, 'TGS Gallary'),
+                    h('h1', null, h('a', { href: '/', class: 'brand' }, 'TGS Gallary')),
                     h('span', {
                         class: 'ver',
                         title: 'Build ' + APP_VERSION + ' · ' + BUILD_AT + ' · wasm ' + WASM_CACHE_KEY,
@@ -523,19 +523,21 @@ function App() {
                     class: backend === 'tlottie' ? 'pbtn active' : 'pbtn',
                     onClick: () => setBackend('tlottie'),
                 }, 'tlottie wasm'),
-                h(FpsMeter),
-                h('button', {
-                    type: 'button',
-                    class: grouped ? 'pbtn active' : 'pbtn',
-                    onClick: () => {
-                        setGrouped(!grouped);
-                    },
-                }, grouped ? 'Grouped by pack' : 'Group by pack'),
-                h('button', {
-                    type: 'button',
-                    class: 'pbtn',
-                    onClick: () => setPausedAll(!pausedAll),
-                }, pausedAll ? 'Resume all' : 'Pause all'),
+                h('div', { class: 'controls-group' }, [
+                    h(FpsMeter),
+                    h('button', {
+                        type: 'button',
+                        class: grouped ? 'pbtn active' : 'pbtn',
+                        onClick: () => {
+                            setGrouped(!grouped);
+                        },
+                    }, grouped ? 'Grouped by pack' : 'Group by pack'),
+                    h('button', {
+                        type: 'button',
+                        class: 'pbtn',
+                        onClick: () => setPausedAll(!pausedAll),
+                    }, pausedAll ? 'Resume all' : 'Pause all'),
+                ]),
             ]),
         ]),
         h(Pager, { page: safePage, total, perPage, onPage: setPage }),
@@ -649,7 +651,10 @@ if (container) {
             const url = new URL(link.href, location.href);
             if (url.origin !== location.origin) return;
             if (url.pathname !== '/' && url.pathname.indexOf('/bench') !== 0) return;
-            if (url.pathname === location.pathname) return;
+            if (url.pathname === location.pathname) {
+                event.preventDefault();
+                return;
+            }
             event.preventDefault();
             history.pushState({}, '', url.pathname + url.search);
             renderRoute();

@@ -166,7 +166,7 @@ describe('gallery benchmark pages', () => {
         assert.equal(result.allPicker, 0);
         assert.equal(result.monitorTitle, true);
         assert.ok(result.monitorControls >= 3, 'monitor offers refresh, auto and clear controls');
-        assert.equal(result.nav, 12, 'three pages share the four-link navigation');
+        assert.equal(result.nav, 9, 'three pages share the three-link navigation');
     });
 
     test('the first Run click after Cancel is not rejected while the runner is still finishing', () => {

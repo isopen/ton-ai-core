@@ -5,6 +5,7 @@ import {
     DEFAULT_PER_PACK,
     DEFAULT_SIZE,
     INTERLEAVE_CHUNK,
+    METRICS,
     PHASE_REPEATS,
     RENDER_BASIS,
     SAMPLE_RENDERS,
@@ -13,6 +14,8 @@ import {
     defaultPacks,
     engineFileCost,
     formatMs,
+    metricFileCost,
+    metricMedian,
     renderFileCost,
     stat,
 } from './bench-core.js';
@@ -62,6 +65,8 @@ export function normalizeConfig(input = {}) {
         phaseRepeats: integer(raw.phaseRepeats, PHASE_REPEATS, 1, 9),
         backends,
         backendOrder,
+        files: Array.isArray(raw.files) ? raw.files.filter((f) => typeof f === 'string' && f.length > 0) : [],
+        metrics: Array.isArray(raw.metrics) ? METRICS.filter((m) => raw.metrics.includes(m)) : [],
         basis: raw.basis === RENDER_BASIS ? RENDER_BASIS : 'engine',
         label: typeof raw.label === 'string' ? raw.label.slice(0, 200) : '',
     };
@@ -71,7 +76,12 @@ export function selectFiles(config) {
     const normalized = normalizeConfig(config);
     const selected = normalized.mode === 'all' ? null : normalized.packs;
     const perPack = normalized.mode === 'packs' && !normalized.wholePacks ? normalized.perPack : 0;
-    const files = buildFiles(selected, perPack);
+    let files;
+    if (normalized.files.length) {
+        files = buildFiles(null, 0).filter((f) => normalized.files.some((q) => f.file.includes(q)));
+    } else {
+        files = buildFiles(selected, perPack);
+    }
     return normalized.limit > 0 ? files.slice(0, normalized.limit) : files;
 }
 
@@ -199,12 +209,35 @@ export function buildComparison(results, config = {}) {
     const b = results && results.tlottie;
     if (!a || !b) return null;
 
+    const selectedMetrics = Array.isArray(config && config.metrics) && config.metrics.length
+        ? config.metrics
+        : null;
     const renderBasis = config && config.basis === RENDER_BASIS;
-    const costOf = renderBasis ? renderFileCost : engineFileCost;
+    const costOf = selectedMetrics
+        ? (row) => metricFileCost(row, selectedMetrics)
+        : (renderBasis ? renderFileCost : engineFileCost);
+    const basisLabel = selectedMetrics
+        ? selectedMetrics.join('+')
+        : (renderBasis ? RENDER_BASIS : COMPARISON_BASIS);
+    const packCost = (row) => {
+        if (!row) return null;
+        if (!selectedMetrics) return renderBasis ? row.render.median : engineMedian(row);
+        let sum = 0;
+        for (const metric of selectedMetrics) {
+            if (metric === 'load') sum += Number(row.unpack && row.unpack.median) || 0;
+            else if (metric === 'parse') sum += Number(row.parse && row.parse.median) || 0;
+            else if (metric === 'render') sum += Number(row.render && row.render.median) || 0;
+        }
+        return sum;
+    };
     const tgsMedianMs = a.summary.render.median;
     const tlottieMedianMs = b.summary.render.median;
-    const tgsTotalMs = renderBasis ? tgsMedianMs : engineMedian(a.summary);
-    const tlottieTotalMs = renderBasis ? tlottieMedianMs : engineMedian(b.summary);
+    const tgsTotalMs = selectedMetrics
+        ? metricMedian(a.summary, selectedMetrics)
+        : (renderBasis ? tgsMedianMs : engineMedian(a.summary));
+    const tlottieTotalMs = selectedMetrics
+        ? metricMedian(b.summary, selectedMetrics)
+        : (renderBasis ? tlottieMedianMs : engineMedian(b.summary));
     const tgsUnpackMs = Number(a.summary.unpack && a.summary.unpack.median) || 0;
     const tlottieUnpackMs = Number(b.summary.unpack && b.summary.unpack.median) || 0;
     const paired = pairedStats(a.perFile, b.perFile, costOf);
@@ -213,8 +246,8 @@ export function buildComparison(results, config = {}) {
     const byPack = new Map((b.perPack || []).map((row) => [row.pack, row]));
     const perPack = (a.perPack || []).map((row) => {
         const other = byPack.get(row.pack);
-        const tgsMs = renderBasis ? row.render.median : engineMedian(row);
-        const tlottieMs = other ? (renderBasis ? other.render.median : engineMedian(other)) : null;
+        const tgsMs = packCost(row);
+        const tlottieMs = other ? packCost(other) : null;
         const stats = pairedStats(aByPack.get(row.pack) || [], bByPack.get(row.pack) || [], costOf);
         const advantagePct = stats.filesCompared ? stats.pairedAdvantagePct : advantage(tgsMs, tlottieMs);
         return {
@@ -233,7 +266,7 @@ export function buildComparison(results, config = {}) {
 
     return {
         ...countWins(a.perFile, b.perFile, costOf),
-        comparisonBasis: renderBasis ? RENDER_BASIS : COMPARISON_BASIS,
+        comparisonBasis: basisLabel,
         tgsMedianMs,
         tlottieMedianMs,
         renderAdvantagePct: advantage(tgsMedianMs, tlottieMedianMs),
@@ -316,6 +349,7 @@ export function formatReportSummary(report) {
     }
     const basis = comparison.comparisonBasis || 'parse+render';
     const renderBasis = basis === RENDER_BASIS;
+    const basisName = renderBasis ? 'render' : basis === COMPARISON_BASIS ? 'engine' : basis;
     const pct = Number.isFinite(comparison.tgsAdvantagePct)
         ? ' · tgs ' + (comparison.tgsAdvantagePct >= 0 ? '+' : '') + comparison.tgsAdvantagePct.toFixed(1)
             + '% vs tlottie (' + basis + ')'
@@ -331,7 +365,7 @@ export function formatReportSummary(report) {
             + '%/' + comparison.parity.p95AlphaDeltaPct.toFixed(1) + '%'
         : '';
     return head
-        + ' · ' + (renderBasis ? 'render' : 'engine') + ' tgs ' + formatMs(comparison.tgsTotalMs)
+        + ' · ' + basisName + ' tgs ' + formatMs(comparison.tgsTotalMs)
         + ' · tlottie ' + formatMs(comparison.tlottieTotalMs)
         + ' · faster ' + (comparison.faster || 'n/a')
         + ' · wins ' + comparison.wins + '/' + comparison.losses

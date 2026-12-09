@@ -84,11 +84,13 @@ both the corpus bytes and the shard layout, so a changed packing invalidates the
 
 ## Benchmark pages
 
-- `/bench-packs` — pick packs (filter, All / None / Top 5). The **Whole packs**
+- `/bench-packs` — pick packs (filter, All / None / Rand 5). The **Whole packs**
   toggle is active by default and renders every emoji from the selected packs;
   turn it off to apply the `per pack` cap (default **50**, max 500). Any positive
   render size in px (default **64**) and frames per file can be set, then both
-  WASM backends are compared on the selected files.
+  WASM backends are compared on the selected files. The metric buttons
+  (`load` / `parse` / `render`) narrow the comparison to the selected phases;
+  with none active the default engine basis (parse+render) is used.
 - `/bench-all` — the same comparison over every emoji in the corpus.
 - Both pages run directly in the browser from the deployed shards: no Node-side
   preprocessing and no prepared benchmark results.
