@@ -1,12 +1,11 @@
 use crate::CryptoError;
 
-static mut LAST_ERR: Option<Vec<u8>> = None;
+std::thread_local! {
+    static LAST_ERR: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
 
 fn set_err(msg: &str) {
-    unsafe {
-        let p = core::ptr::addr_of_mut!(LAST_ERR);
-        *p = Some(msg.as_bytes().to_vec());
-    }
+    LAST_ERR.with(|e| *e.borrow_mut() = Some(msg.as_bytes().to_vec()));
 }
 
 fn pack(ptr: usize, len: u32) -> u64 {
@@ -21,16 +20,22 @@ fn box_vec(mut v: Vec<u8>) -> u64 {
 }
 
 fn read_err() -> u64 {
-    unsafe {
-        let p = core::ptr::addr_of_mut!(LAST_ERR);
-        match &*p {
-            Some(e) => box_vec(e.clone()),
-            None => 0,
-        }
-    }
+    LAST_ERR.with(|e| match e.borrow_mut().take() {
+        Some(v) => box_vec(v),
+        None => 0,
+    })
 }
 
 fn bytes_from(ptr: u32, len: u32) -> &'static [u8] {
+    if len == 0 {
+        return &[];
+    }
+    assert!(ptr != 0, "crypton: null pointer argument");
+    let limit = core::arch::wasm32::memory_size::<0>() << 16;
+    assert!(
+        (ptr as usize) <= limit && (len as usize) <= limit - (ptr as usize),
+        "crypton: pointer or length outside wasm memory"
+    );
     unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) }
 }
 
@@ -38,7 +43,10 @@ fn str_from(ptr: u32, len: u32) -> &'static str {
     if len == 0 {
         return "";
     }
-    unsafe { core::str::from_utf8_unchecked(bytes_from(ptr, len)) }
+    match core::str::from_utf8(bytes_from(ptr, len)) {
+        Ok(s) => s,
+        Err(_) => panic!("crypton: invalid utf-8 argument"),
+    }
 }
 
 fn bytes_of(v: Vec<u8>) -> u64 {
@@ -94,7 +102,9 @@ pub extern "C" fn crypton_free(ptr: u32, len: u32) {
         return;
     }
     unsafe {
-        drop(Vec::from_raw_parts(ptr as *mut u8, len as usize, len as usize));
+        let mut v = Vec::from_raw_parts(ptr as *mut u8, len as usize, len as usize);
+        crate::wipe(&mut v);
+        drop(v);
     }
 }
 

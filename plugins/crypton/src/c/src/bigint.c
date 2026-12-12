@@ -516,7 +516,8 @@ bool crypton_mont_ctx_new(const crypton_limb *m_raw, size_t m_raw_len, crypton_m
     ctx->n0 = 0;
     ctx->r1 = NULL;
     ctx->r2 = NULL;
-    if (m_raw_len == 0 || crypton_bigint_is_zero(m_raw, m_raw_len)) return false;
+    if (m_raw_len == 0 || m_raw_len > (size_t)CRYPTON_MAX_MODPOW_LIMBS) return false;
+    if (crypton_bigint_is_zero(m_raw, m_raw_len)) return false;
     if ((m_raw[0] & 1u) == 0) return false;
     size_t n = m_raw_len;
     uint64_t inv = 1;
@@ -899,6 +900,7 @@ done:
 
 crypton_status crypton_bigint_mod_pow(const crypton_limb *base, size_t bn, const crypton_limb *exp, size_t en, const crypton_limb *mod, size_t mn, crypton_limbs *out)
 {
+    if (mn > (size_t)CRYPTON_MAX_MODPOW_LIMBS) return CRYPTON_OPERAND_TOO_LARGE;
     if (crypton_bigint_is_zero(mod, mn)) return CRYPTON_MODULUS_IS_ZERO;
     if (mn == 1 && mod[0] == 1) {
         crypton_status st = crypton_limbs_resize(out, 1, 0);

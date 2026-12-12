@@ -1150,6 +1150,8 @@ static void test_prop_mod_pow_matches_bruteforce(void)
                     crypton_limbs_init(&expected);
                     err = crypton_bigint_divmod(prod.v, prod.len, m.v, m.len, &qtmp, &expected) != CRYPTON_OK;
                     crypton_limbs_free(&old);
+                    crypton_limbs_free(&qtmp);
+                    crypton_limbs_init(&qtmp);
                 }
                 crypton_limbs_free(&prod);
                 crypton_limbs_init(&prod);
@@ -1590,6 +1592,7 @@ static void test_reject_mod_pow_operand_over_cap(void)
     ok = ok && crypton_mod_pow_hex("2", 1, "2", 1, huge, 2050, &o) == CRYPTON_OPERAND_TOO_LARGE;
     crypton_buf_init(&o);
     ok = ok && crypton_mod_pow_hex("2", 1, "3", 1, max_ok, 2048, &o) == CRYPTON_OK;
+    crypton_buf_free(&o);
     crypton_buf_init(&o);
     ok = ok && crypton_mod_pow_hex("2", 1, "3", 1, over, 2050, &o) == CRYPTON_OPERAND_TOO_LARGE;
     crypton_buf_free(&o);
@@ -1978,6 +1981,8 @@ static void test_fuzz_mod_pow_mont_vs_legacy_and_ladder(void)
                 crypton_limbs_init(&acc);
                 err = crypton_bigint_divmod(prod.v, prod.len, m.v, m.len, &qt, &acc) != CRYPTON_OK;
                 crypton_limbs_free(&old);
+                crypton_limbs_free(&qt);
+                crypton_limbs_init(&qt);
             }
             crypton_limbs_free(&prod);
             crypton_limbs_init(&prod);
@@ -2331,7 +2336,7 @@ static void kat_expect_status(const char *name, crypton_status got, crypton_stat
 
 static void test_status_string_table(void)
 {
-    for (int s = CRYPTON_OK; s <= CRYPTON_INVALID_KEY_MATERIAL; s++) {
+    for (int s = CRYPTON_OK; s <= CRYPTON_INVALID_POINTER; s++) {
         const char *txt = crypton_status_string((crypton_status)s);
         if (txt == NULL || txt[0] == 0) kat_fail("status string empty");
     }

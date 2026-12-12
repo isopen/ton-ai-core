@@ -45,8 +45,10 @@ const char *crypton_status_string(crypton_status status)
     case CRYPTON_ENTROPY_FAILURE: return "secure entropy source is unavailable";
     case CRYPTON_INVALID_ROUNDS: return "Miller-Rabin round count must be greater than zero";
     case CRYPTON_ARITHMETIC_VIOLATION: return "internal bignum arithmetic invariant violated";
+    case CRYPTON_OUTPUT_TOO_LARGE: return "output length exceeds 1 MiB limit";
     case CRYPTON_INVALID_KEY_MATERIAL: return "invalid key material: coefficient exceeds the modulus";
-    default: return "ok";
+    case CRYPTON_INVALID_POINTER: return "pointer or length outside wasm memory";
+    default: return "unknown status";
     }
 }
 
@@ -68,7 +70,9 @@ void cr_memcpy(void *dst, const void *src, size_t len)
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (d == s || len == 0) return;
-    if (d < s || (uintptr_t)d >= (uintptr_t)s + len) {
+    uintptr_t du = (uintptr_t)d;
+    uintptr_t su = (uintptr_t)s;
+    if (du < su || du >= su + len) {
         for (size_t i = 0; i < len; i++) d[i] = s[i];
     } else {
         for (size_t i = len; i > 0; i--) d[i - 1] = s[i - 1];
@@ -266,7 +270,7 @@ static void cr_trap(void)
 }
 
 #define CR_MIN_BLOCK ((size_t)16)
-#define CR_TOP_CLASS ((size_t)27)
+#define CR_TOP_CLASS ((size_t)31)
 
 typedef struct cr_node {
     size_t size;
@@ -353,6 +357,7 @@ void cr_free(void *ptr, size_t size)
 
 void *cr_realloc(void *ptr, size_t old_size, size_t new_size)
 {
+    if (!ptr) return cr_alloc(new_size);
     void *q = cr_alloc(new_size);
     cr_memcpy(q, ptr, old_size < new_size ? old_size : new_size);
     crypton_wipe(ptr, old_size);

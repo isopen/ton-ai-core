@@ -76,7 +76,7 @@ void crypton_sha1(const uint8_t *data, size_t len, uint8_t out[20])
     size_t tail_len = rem + 9 <= 64 ? 64 : 128;
     uint8_t tail[128];
     cr_memset(tail, 0, sizeof(tail));
-    cr_memcpy(tail, data + (len - rem), rem);
+    if (rem) cr_memcpy(tail, data + (len - rem), rem);
     tail[rem] = 0x80;
     store_be64(tail + tail_len - 8, bit_len);
     sha1_compress(h, tail);
@@ -143,7 +143,7 @@ void crypton_sha256(const uint8_t *data, size_t len, uint8_t out[32])
     size_t tail_len = rem + 9 <= 64 ? 64 : 128;
     uint8_t tail[128];
     cr_memset(tail, 0, sizeof(tail));
-    cr_memcpy(tail, data + (len - rem), rem);
+    if (rem) cr_memcpy(tail, data + (len - rem), rem);
     tail[rem] = 0x80;
     store_be64(tail + tail_len - 8, bit_len);
     sha256_compress(h, tail);
@@ -221,7 +221,7 @@ void crypton_sha512(const uint8_t *data, size_t len, uint8_t out[64])
     size_t tail_len = rem + 17 <= 128 ? 128 : 256;
     uint8_t tail[256];
     cr_memset(tail, 0, sizeof(tail));
-    cr_memcpy(tail, data + (len - rem), rem);
+    if (rem) cr_memcpy(tail, data + (len - rem), rem);
     tail[rem] = 0x80;
     uint64_t len_hi = (uint64_t)len >> 61;
     uint64_t len_lo = (uint64_t)len << 3;

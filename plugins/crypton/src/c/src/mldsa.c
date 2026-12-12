@@ -405,7 +405,6 @@ static bool mldsa_unpack_sig(const uint8_t *sig, uint8_t c_tilde[48], mldsa_poly
         if (end < k || end > MLDSA_OMEGA) return false;
         for (size_t j = k; j < end; j++) {
             size_t pos = sig[hint_off + j];
-            if (pos >= MLDSA_N) return false;
             h[i][pos] = 1;
         }
         k = end;
@@ -497,6 +496,7 @@ void crypton_mldsa65_keygen_from_seed(uint8_t *pk, uint8_t *sk, const uint8_t xi
     crypton_wipe(rho_prime, sizeof(rho_prime));
     crypton_wipe(key, sizeof(key));
     crypton_wipe(expanded, sizeof(expanded));
+    crypton_wipe(t, sizeof(t));
 }
 
 void crypton_mldsa65_sign_rnd(uint8_t *sig, const uint8_t *sk, const uint8_t *msg, size_t msg_len, const uint8_t rnd[32])
@@ -587,7 +587,12 @@ void crypton_mldsa65_sign_rnd(uint8_t *sig, const uint8_t *sk, const uint8_t *ms
             mldsa_poly_add(z[i], y[i], prod);
             if (mldsa_norm_inf(z[i]) >= MLDSA_GAMMA1 - MLDSA_BETA) reject = true;
         }
-        if (reject) continue;
+        if (reject) {
+            crypton_wipe(y, sizeof(y));
+            crypton_wipe(y_hat, sizeof(y_hat));
+            crypton_wipe(w, sizeof(w));
+            continue;
+        }
 
         mldsa_poly w0[MLDSA_K];
         mldsa_poly ct0[MLDSA_K];
@@ -605,7 +610,14 @@ void crypton_mldsa65_sign_rnd(uint8_t *sig, const uint8_t *sk, const uint8_t *ms
             mldsa_invntt(ct0[i]);
             if (mldsa_norm_inf(ct0[i]) >= MLDSA_GAMMA2) reject = true;
         }
-        if (reject) continue;
+        if (reject) {
+            crypton_wipe(y, sizeof(y));
+            crypton_wipe(y_hat, sizeof(y_hat));
+            crypton_wipe(w, sizeof(w));
+            crypton_wipe(w0, sizeof(w0));
+            crypton_wipe(ct0, sizeof(ct0));
+            continue;
+        }
 
         mldsa_poly h[MLDSA_K];
         size_t hint_count = 0;
@@ -619,9 +631,24 @@ void crypton_mldsa65_sign_rnd(uint8_t *sig, const uint8_t *sk, const uint8_t *ms
                 hint_count += (size_t)hint;
             }
         }
-        if (hint_count > MLDSA_OMEGA) continue;
+        if (hint_count > MLDSA_OMEGA) {
+            crypton_wipe(y, sizeof(y));
+            crypton_wipe(y_hat, sizeof(y_hat));
+            crypton_wipe(w, sizeof(w));
+            crypton_wipe(w0, sizeof(w0));
+            crypton_wipe(ct0, sizeof(ct0));
+            continue;
+        }
 
         mldsa_pack_sig(sig, c_tilde, z, h);
+        crypton_wipe(mu, sizeof(mu));
+        crypton_wipe(rho_pp, sizeof(rho_pp));
+        crypton_wipe(rho_input, sizeof(rho_input));
+        crypton_wipe(y, sizeof(y));
+        crypton_wipe(y_hat, sizeof(y_hat));
+        crypton_wipe(w, sizeof(w));
+        crypton_wipe(w0, sizeof(w0));
+        crypton_wipe(ct0, sizeof(ct0));
         crypton_wipe(s1, sizeof(s1));
         crypton_wipe(s2, sizeof(s2));
         crypton_wipe(t0, sizeof(t0));

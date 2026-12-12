@@ -251,20 +251,19 @@ fn mod_reduce_owned(a: Vec<Limb>, m: &[Limb]) -> Result<Vec<Limb>, CryptoError> 
 }
 
 pub fn bytes_to_limbs_be(bytes: &[u8]) -> Vec<Limb> {
-    let mut limbs = Vec::with_capacity(bytes.len().div_ceil(8));
-    let pad = (8 - bytes.len() % 8) % 8;
-    let mut acc: Limb = 0;
-    let mut filled = 0usize;
-    for _ in 0..pad {
-        acc <<= 8;
-        filled += 1;
+    let n = (bytes.len() + 7) / 8;
+    let out_n = n.max(1);
+    let mut limbs = vec![0u64; out_n];
+    let skip = out_n * 8 - bytes.len();
+    for i in 0..out_n {
+        let mut acc = 0u64;
+        for j in 0..8 {
+            acc <<= 8;
+            let idx = i * 8 + j;
+            if idx >= skip { acc |= bytes[idx - skip] as u64; }
+        }
+        limbs[out_n - 1 - i] = acc;
     }
-    for &b in bytes {
-        acc = (acc << 8) | b as Limb;
-        filled += 1;
-        if filled == 8 { limbs.push(acc); acc = 0; filled = 0; }
-    }
-    if limbs.is_empty() { limbs.push(0); }
     trim(&mut limbs);
     limbs
 }
@@ -289,7 +288,7 @@ pub struct MontCtx {
 
 impl MontCtx {
     pub fn new(m_raw: &[Limb]) -> Option<MontCtx> {
-        if m_raw.is_empty() || is_zero(m_raw) { return None; }
+        if m_raw.is_empty() || m_raw.len() > crate::MAX_MODPOW_LIMBS || is_zero(m_raw) { return None; }
         if m_raw[0] & 1 == 0 { return None; }
         let m = m_raw.to_vec();
         let n = m.len();
@@ -352,8 +351,12 @@ impl MontCtx {
             crate::wipe(&mut t);
             return Err(crate::CryptoError::ArithmeticViolation);
         }
-        debug_assert!(t[2 * n + 1] == 0);
-        debug_assert!(t[2 * n] <= 1);
+        if t[2 * n + 1] != 0 || t[2 * n] > 1 {
+            crate::wipe(&mut a);
+            crate::wipe(&mut b);
+            crate::wipe(&mut t);
+            return Err(crate::CryptoError::ArithmeticViolation);
+        }
         let extra = t[2 * n];
         let out: Vec<Limb> = t[n..2 * n].to_vec();
         let mut w: Vec<Limb> = vec![0u64; n + 1];
@@ -424,6 +427,7 @@ fn zpad_checked(v: &[Limb], n: usize) -> Result<Vec<Limb>, crate::CryptoError> {
 }
 
 pub fn mod_pow(base: &[Limb], exp: &[Limb], modulus: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
+    if modulus.len() > crate::MAX_MODPOW_LIMBS { return Err(CryptoError::OperandTooLarge); }
     if is_zero(modulus) { return Err(CryptoError::ModulusIsZero); }
     if modulus.len() == 1 && modulus[0] == 1 { return Ok(vec![0]); }
     if modulus[0] & 1 == 1 {
@@ -514,6 +518,6 @@ mod tests {
         assert_eq!(bytes_to_limbs_be(&[]), vec![0]);
         assert_eq!(bytes_to_limbs_be(&[0x01, 0x02]), vec![0x0102]);
         let b: Vec<u8> = (1..=17).collect();
-        assert_eq!(bytes_to_limbs_be(&b), vec![1, 0x0203040506070809, 0x0a0b0c0d0e0f1011]);
+        assert_eq!(bytes_to_limbs_be(&b), vec![0x0a0b0c0d0e0f1011, 0x0203040506070809, 1]);
     }
 }

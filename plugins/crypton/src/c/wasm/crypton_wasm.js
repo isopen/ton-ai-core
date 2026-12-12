@@ -19,6 +19,7 @@ const ERRORS = {
   18: 'internal bignum arithmetic invariant violated',
   19: 'output length exceeds 1 MiB limit',
   20: 'invalid key material: coefficient exceeds the modulus',
+  21: 'pointer or length outside wasm memory',
 };
 
 let block = 0;
@@ -40,7 +41,9 @@ function callBytes(fn, args) {
   const ptr = fn(...args);
   const { st, len } = readResult(ptr);
   if (st !== 0) fail(st);
-  return new Uint8Array(memory.buffer.slice(ptr + 12, ptr + 12 + len));
+  const out = new Uint8Array(memory.buffer.slice(ptr + 12, ptr + 12 + len));
+  $.crw_result_clear();
+  return out;
 }
 
 function putBytes(bytes) {
@@ -203,7 +206,9 @@ export function mod_pow(base_hex, exp_hex, mod_hex) {
   $.crw_free(ep, el);
   $.crw_free(mp, ml);
   if (st !== 0) fail(st);
-  return new TextDecoder().decode(new Uint8Array(memory.buffer, ptr + 12, len));
+  const out = new TextDecoder().decode(new Uint8Array(memory.buffer, ptr + 12, len));
+  $.crw_result_clear();
+  return out;
 }
 
 export function is_probably_prime(n_hex, rounds) {
@@ -212,7 +217,9 @@ export function is_probably_prime(n_hex, rounds) {
   const { st, len } = readResult(ptr);
   $.crw_free(np, nl);
   if (st !== 0) fail(st);
-  return len === 1 ? new Uint8Array(memory.buffer, ptr + 12, 1)[0] !== 0 : false;
+  const result = len === 1 ? new Uint8Array(memory.buffer, ptr + 12, 1)[0] !== 0 : false;
+  $.crw_result_clear();
+  return result;
 }
 
 export function aes256_ecb_encrypt(key, data) {

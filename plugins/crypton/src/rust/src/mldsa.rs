@@ -20,6 +20,12 @@ pub const SIG_BYTES: usize = 48 + L * 640 + OMEGA + K;
 
 type Poly = [i32; N];
 
+fn wipe_polys<const P: usize>(polys: &mut [[i32; N]; P]) {
+    for p in polys.iter_mut() {
+        crate::wipe(p);
+    }
+}
+
 const fn pow_mod(base: i64, mut exp: u32, m: i64) -> i32 {
     let mut result: i64 = 1;
     let mut b = base % m;
@@ -481,9 +487,6 @@ fn unpack_sig(sig: &[u8], c_tilde: &mut [u8; 48], z: &mut [Poly; L], h: &mut [Po
         }
         for j in k..end {
             let pos = sig[hint_off + j] as usize;
-            if pos >= N {
-                return false;
-            }
             h[i][pos] = 1;
         }
         k = end;
@@ -553,6 +556,14 @@ pub fn keygen_from_seed(xi: &[u8; 32]) -> ([u8; PK_BYTES], [u8; SK_BYTES]) {
     shake256(&pk, &mut tr);
     let mut sk = [0u8; SK_BYTES];
     pack_sk(&mut sk, &rho, &key, &tr, &s1, &s2, &t0);
+    crate::wipe(&mut rho_prime);
+    crate::wipe(&mut key);
+    crate::wipe(&mut expanded);
+    wipe_polys(&mut s1);
+    wipe_polys(&mut s2);
+    wipe_polys(&mut t0);
+    wipe_polys(&mut s1_hat);
+    wipe_polys(&mut t);
     (pk, sk)
 }
 
@@ -642,6 +653,8 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
             }
         }
         if reject {
+            wipe_polys(&mut y);
+            wipe_polys(&mut y_hat);
             continue;
         }
         let mut w0 = [[0i32; N]; K];
@@ -665,6 +678,8 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
             }
         }
         if reject {
+            wipe_polys(&mut y);
+            wipe_polys(&mut y_hat);
             continue;
         }
         let mut h = [[0i32; N]; K];
@@ -679,10 +694,25 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
             }
         }
         if hint_count > OMEGA {
+            wipe_polys(&mut y);
+            wipe_polys(&mut y_hat);
             continue;
         }
         let mut sig = [0u8; SIG_BYTES];
         pack_sig(&mut sig, &c_tilde, &z, &h);
+        crate::wipe(&mut key);
+        crate::wipe(&mut rho_pp);
+        crate::wipe(&mut mu);
+        crate::wipe(&mut mu_input);
+        crate::wipe(&mut rho_input);
+        wipe_polys(&mut s1);
+        wipe_polys(&mut s2);
+        wipe_polys(&mut t0);
+        wipe_polys(&mut s1_hat);
+        wipe_polys(&mut s2_hat);
+        wipe_polys(&mut t0_hat);
+        wipe_polys(&mut y);
+        wipe_polys(&mut y_hat);
         return sig;
     }
 }

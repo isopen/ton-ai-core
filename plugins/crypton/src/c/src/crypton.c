@@ -989,6 +989,8 @@ crypton_status crypton_miller_rabin(const crypton_limb *n, size_t nn, uint32_t r
             st = CRYPTON_OK;
             goto done;
         }
+        crypton_limbs_free(&x);
+        crypton_limbs_init(&x);
     }
     *result = true;
     st = CRYPTON_OK;

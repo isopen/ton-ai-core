@@ -35,9 +35,7 @@ function writeString(s) {
 }
 
 function freeArg(a) {
-    if (a && a.ptr) {
-        try { wasm.crypton_free(a.ptr, a.len); } catch { }
-    }
+    if (a && a.ptr) wasm.crypton_free(a.ptr, a.len);
 }
 
 function unpack(v) {

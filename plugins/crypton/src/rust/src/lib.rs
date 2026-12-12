@@ -604,7 +604,6 @@ fn shr1(n: &[Limb]) -> Vec<Limb> {
 
 fn random_in_range_2_to_nm1(n: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
     let span = sub_one(&sub_one(&sub_one(n)));
-    if bigint::is_zero(&span) { return Err(CryptoError::ModulusIsZero); }
     let l = n.len();
     let mut pow2 = vec![0u64; l + 1];
     pow2[l] = 1;
@@ -629,7 +628,6 @@ pub fn miller_rabin(n: &[Limb], rounds: u32) -> Result<bool, CryptoError> {
         let (_, r) = divmod(n, &[p])?;
         if bigint::is_zero(&r) { return Ok(false); }
     }
-    if n[0] & 1 == 0 { return Ok(false); }
 
     let nm1 = sub_one(n);
     let mut d = nm1.clone();

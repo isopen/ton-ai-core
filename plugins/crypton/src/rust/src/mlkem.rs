@@ -13,6 +13,12 @@ pub const SS_BYTES: usize = 32;
 
 type Poly = [i16; N];
 
+fn wipe_polys<const P: usize>(polys: &mut [[i16; N]; P]) {
+    for p in polys.iter_mut() {
+        crate::wipe(p);
+    }
+}
+
 const fn pow_mod(base: i32, mut exp: u32, m: i32) -> i16 {
     let mut result: i64 = 1;
     let mut b: i64 = base as i64;
@@ -370,6 +376,8 @@ fn k_pke_keygen(d: &[u8; 32]) -> ([u8; EK_BYTES], [u8; 384 * K]) {
     for i in 0..K {
         encode12(&s[i], &mut dk[384 * i..384 * (i + 1)]);
     }
+    wipe_polys(&mut s);
+    wipe_polys(&mut e);
     (ek, dk)
 }
 
@@ -388,7 +396,7 @@ fn k_pke_encrypt(ek: &[u8; EK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_BYT
         ntt(&mut r_hat[i]);
         e1[i] = prf(r, (K + i) as u8);
     }
-    let e2 = prf(r, (2 * K) as u8);
+    let mut e2 = prf(r, (2 * K) as u8);
 
     let mut u = [[0i16; N]; K];
     for i in 0..K {
@@ -416,6 +424,9 @@ fn k_pke_encrypt(ek: &[u8; EK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_BYT
         compress_encode(&u[i], DU, &mut ct[320 * i..320 * (i + 1)]);
     }
     compress_encode(&v, DV, &mut ct[320 * K..]);
+    wipe_polys(&mut r_hat);
+    wipe_polys(&mut e1);
+    crate::wipe(&mut e2);
     ct
 }
 
@@ -428,7 +439,7 @@ fn k_pke_decrypt(dk: &[u8; 384 * K], ct: &[u8; CT_BYTES]) -> [u8; 32] {
     for i in 0..K {
         u[i] = decode_decompress(&ct[320 * i..320 * (i + 1)], DU);
     }
-    let v = decode_decompress(&ct[320 * K..], DV);
+    let mut v = decode_decompress(&ct[320 * K..], DV);
 
     let mut acc = [0i16; N];
     for i in 0..K {
@@ -438,18 +449,25 @@ fn k_pke_decrypt(dk: &[u8; 384 * K], ct: &[u8; CT_BYTES]) -> [u8; 32] {
         acc = poly_add(&acc, &prod);
     }
     invntt(&mut acc);
-    let w = poly_sub(&v, &acc);
-    poly_to_msg(&w)
+    let mut w = poly_sub(&v, &acc);
+    let m = poly_to_msg(&w);
+    wipe_polys(&mut s);
+    wipe_polys(&mut u);
+    crate::wipe(&mut acc);
+    crate::wipe(&mut v);
+    crate::wipe(&mut w);
+    m
 }
 
 pub fn keygen_derand(d: &[u8; 32], z: &[u8; 32]) -> ([u8; EK_BYTES], [u8; DK_BYTES]) {
-    let (ek, dk_pke) = k_pke_keygen(d);
+    let (ek, mut dk_pke) = k_pke_keygen(d);
     let mut dk = [0u8; DK_BYTES];
     dk[..384 * K].copy_from_slice(&dk_pke);
     dk[384 * K..384 * K + EK_BYTES].copy_from_slice(&ek);
     let h = sha3_256(&ek);
     dk[384 * K + EK_BYTES..384 * K + EK_BYTES + 32].copy_from_slice(&h);
     dk[384 * K + EK_BYTES + 32..].copy_from_slice(z);
+    crate::wipe(&mut dk_pke);
     (ek, dk)
 }
 
@@ -463,12 +481,14 @@ pub fn encaps_derand(ek: &[u8; EK_BYTES], m: &[u8; 32]) -> Option<([u8; CT_BYTES
     let mut g_in = [0u8; 64];
     g_in[..32].copy_from_slice(m);
     g_in[32..].copy_from_slice(&h);
-    let g = sha3_512(&g_in);
+    let mut g = sha3_512(&g_in);
     let mut k = [0u8; 32];
     let mut r = [0u8; 32];
     k.copy_from_slice(&g[..32]);
     r.copy_from_slice(&g[32..]);
     let ct = k_pke_encrypt(ek, m, &r);
+    crate::wipe(&mut g);
+    crate::wipe(&mut r);
     Some((ct, k))
 }
 
@@ -482,39 +502,60 @@ pub fn decaps(dk: &[u8; DK_BYTES], ct: &[u8; CT_BYTES]) -> [u8; 32] {
     let mut z = [0u8; 32];
     z.copy_from_slice(&dk[384 * K + EK_BYTES + 32..]);
 
-    let m = k_pke_decrypt(&dk_pke, ct);
+    let mut m = k_pke_decrypt(&dk_pke, ct);
     let mut g_in = [0u8; 64];
     g_in[..32].copy_from_slice(&m);
     g_in[32..].copy_from_slice(&h);
-    let g = sha3_512(&g_in);
+    let mut g = sha3_512(&g_in);
     let mut k = [0u8; 32];
     let mut r = [0u8; 32];
     k.copy_from_slice(&g[..32]);
     r.copy_from_slice(&g[32..]);
-    let ct_check = k_pke_encrypt(&ek, &m, &r);
-    if ct_check != *ct {
-        let mut j_in = [0u8; 32 + CT_BYTES];
-        j_in[..32].copy_from_slice(&z);
-        j_in[32..].copy_from_slice(ct);
-        shake256(&j_in, &mut k);
+    let mut ct_check = k_pke_encrypt(&ek, &m, &r);
+    let mut k_reject = [0u8; 32];
+    let mut j_in = [0u8; 32 + CT_BYTES];
+    j_in[..32].copy_from_slice(&z);
+    j_in[32..].copy_from_slice(ct);
+    shake256(&j_in, &mut k_reject);
+    let mask = 0u8.wrapping_sub(crate::ct_eq(&ct_check, ct) as u8);
+    for i in 0..32 {
+        k[i] = (k[i] & mask) | (k_reject[i] & !mask);
     }
+    crate::wipe(&mut j_in);
+    crate::wipe(&mut k_reject);
+    crate::wipe(&mut dk_pke);
+    crate::wipe(&mut ek);
+    crate::wipe(&mut h);
+    crate::wipe(&mut z);
+    crate::wipe(&mut m);
+    crate::wipe(&mut g);
+    crate::wipe(&mut g_in);
+    crate::wipe(&mut r);
+    crate::wipe(&mut ct_check);
     k
 }
 
 pub fn keygen() -> Option<([u8; EK_BYTES], [u8; DK_BYTES])> {
-    let random = crate::get_random_bytes(64).ok()?;
+    let mut random = crate::get_random_bytes(64).ok()?;
     let mut d = [0u8; 32];
     let mut z = [0u8; 32];
     d.copy_from_slice(&random[..32]);
     z.copy_from_slice(&random[32..]);
-    Some(keygen_derand(&d, &z))
+    let out = keygen_derand(&d, &z);
+    crate::wipe(&mut random);
+    crate::wipe(&mut d);
+    crate::wipe(&mut z);
+    Some(out)
 }
 
 pub fn encaps(ek: &[u8; EK_BYTES]) -> Option<([u8; CT_BYTES], [u8; 32])> {
-    let random = crate::get_random_bytes(32).ok()?;
+    let mut random = crate::get_random_bytes(32).ok()?;
     let mut m = [0u8; 32];
     m.copy_from_slice(&random);
-    encaps_derand(ek, &m)
+    let out = encaps_derand(ek, &m);
+    crate::wipe(&mut random);
+    crate::wipe(&mut m);
+    out
 }
 
 #[cfg(test)]

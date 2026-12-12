@@ -292,6 +292,7 @@ static void k_pke_keygen(uint8_t *ek, uint8_t *dk_pke, const uint8_t d[32])
     }
     cr_memcpy(ek + 384 * MLKEM_K, rho, 32);
     crypton_wipe(s, sizeof(s));
+    crypton_wipe(e, sizeof(e));
 }
 
 static void k_pke_encrypt(uint8_t *ct, const uint8_t *ek, const uint8_t m[32], const uint8_t r[32])
@@ -339,6 +340,10 @@ static void k_pke_encrypt(uint8_t *ct, const uint8_t *ek, const uint8_t m[32], c
     msg_to_poly(msg, m);
     poly_add(v, v, msg);
     poly_compress_encode(v, MLKEM_DV, ct + 320 * MLKEM_K);
+    crypton_wipe(r_hat, sizeof(r_hat));
+    crypton_wipe(e1, sizeof(e1));
+    crypton_wipe(e2, sizeof(e2));
+    crypton_wipe(msg, sizeof(msg));
 }
 
 static void k_pke_decrypt(uint8_t m[32], const uint8_t *dk_pke, const uint8_t *ct)
@@ -406,14 +411,18 @@ void crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct)
     cr_memcpy(g_in + 32, h, 32);
     crypton_sha3_512(g_in, sizeof(g_in), g);
     k_pke_encrypt(ct_check, dk + MLKEM_PKE_DK_BYTES, m, g + 32);
-    if (crypton_ct_eq(ct_check, sizeof(ct_check), ct, MLKEM_CT_BYTES)) {
-        cr_memcpy(ss, g, 32);
-    } else {
-        uint8_t j_in[32 + MLKEM_CT_BYTES];
-        cr_memcpy(j_in, dk + MLKEM_PKE_DK_BYTES + MLKEM_EK_BYTES + 32, 32);
-        cr_memcpy(j_in + 32, ct, MLKEM_CT_BYTES);
-        crypton_shake256(j_in, sizeof(j_in), ss, 32);
-    }
+    uint8_t k_reject[32];
+    uint8_t j_in[32 + MLKEM_CT_BYTES];
+    cr_memcpy(j_in, dk + MLKEM_PKE_DK_BYTES + MLKEM_EK_BYTES + 32, 32);
+    cr_memcpy(j_in + 32, ct, MLKEM_CT_BYTES);
+    crypton_shake256(j_in, sizeof(j_in), k_reject, 32);
+    uint8_t mask = (uint8_t)(0u - (uint8_t)crypton_ct_eq(ct_check, sizeof(ct_check), ct, MLKEM_CT_BYTES));
+    for (size_t i = 0; i < 32; i++) ss[i] = (uint8_t)((g[i] & mask) | (k_reject[i] & (uint8_t)~mask));
+    crypton_wipe(k_reject, sizeof(k_reject));
+    crypton_wipe(j_in, sizeof(j_in));
+    crypton_wipe(h, sizeof(h));
+    crypton_wipe(g_in, sizeof(g_in));
+    crypton_wipe(ct_check, sizeof(ct_check));
     crypton_wipe(m, sizeof(m));
     crypton_wipe(g, sizeof(g));
 }
