@@ -305,21 +305,30 @@ class TelegramServerAgent {
 
     async uploadGetFile(location: Record<string, any>): Promise<{ typeName: string; bytes: Buffer }> {
         log.info('[server] uploadGetFile location._=', location?._);
-        const result = await this.callRpc('upload.getFile', {
-            precise: false,
-            location,
-            offset: 0n,
-            limit: 1048576,
-        });
-        if (result._ === 'upload.file') {
-            const typeName = result.type?._ || 'storage.fileUnknown';
-            const bytesHex: string = result.bytes || '';
-            return { typeName, bytes: Buffer.from(bytesHex, 'hex') };
+        const chunks: Buffer[] = [];
+        let typeName = 'storage.fileUnknown';
+        let offset = 0n;
+        for (;;) {
+            const result = await this.callRpc('upload.getFile', {
+                precise: false,
+                location,
+                offset,
+                limit: 262144,
+            });
+            if (result._ === 'upload.fileCdnRedirect') {
+                throw new Error('CDN redirect not supported');
+            }
+            if (result._ !== 'upload.file') {
+                throw new Error(`Unknown upload.getFile response: ${result._}`);
+            }
+            typeName = result.type?._ || typeName;
+            const bytes = Buffer.from(result.bytes || '', 'hex');
+            if (!bytes.length) break;
+            chunks.push(bytes);
+            offset += BigInt(bytes.length);
+            if (bytes.length < 262144) break;
         }
-        if (result._ === 'upload.fileCdnRedirect') {
-            throw new Error('CDN redirect not supported');
-        }
-        throw new Error(`Unknown upload.getFile response: ${result._}`);
+        return { typeName, bytes: Buffer.concat(chunks) };
     }
 
     getAuthState(): 'none' | 'code_sent' | 'password_needed' | 'authenticated' {
