@@ -78,7 +78,13 @@ export function makeDocument(overrides: Record<string, any> = {}): any {
 }
 
 export function makeVideoDocument(size = 1_000_000, id = '777', overrides: Record<string, any> = {}): any {
-    return makeDocument({ id, size, mime_type: 'video/mp4', ...overrides });
+    return makeDocument({
+        id,
+        size,
+        mime_type: 'video/mp4',
+        attributes: [{ _: 'documentAttributeVideo', supports_streaming: true, duration: 1 }],
+        ...overrides,
+    });
 }
 
 export function makePhoto(overrides: Record<string, any> = {}): any {

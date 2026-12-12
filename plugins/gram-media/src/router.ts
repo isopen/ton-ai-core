@@ -350,7 +350,9 @@ export class GramMediaRouter {
         if (requests.length === 0) return Promise.resolve();
         return (this.transport?.batchCheckPhotoCache(requests) || Promise.resolve({} as Record<string, string>)).then((cacheResult) => {
             for (const [cacheKey, url] of Object.entries(cacheResult)) {
-                if (url) this.photoUrlCacheSet(cacheKey, url);
+                if (!url) continue;
+                const match = /^(.*)_thumb_(.+)$/.exec(cacheKey);
+                this.photoUrlCacheSet(match ? match[1] + '_' + match[2] : cacheKey, url);
             }
         });
     }
@@ -536,19 +538,15 @@ export class GramMediaRouter {
     trackBlobUrl(url: string): string {
         if (!url.startsWith('blob:')) return url;
         this.activeBlobUrls.add(url);
-        let scanned = 0;
-        while (this.activeBlobUrls.size > MAX_ACTIVE_BLOB_URLS && scanned < this.activeBlobUrls.size) {
-            const oldest = this.activeBlobUrls.values().next().value as string | undefined;
-            if (!oldest) break;
-            scanned++;
-
-            if (this.isCachedEmojiUrl(oldest) || this.emojiBlobUrls.has(oldest)) continue;
-
-            if (this.externalBlobUrlHolders.has(oldest)) continue;
-            this.activeBlobUrls.delete(oldest);
-            this.dropCacheEntriesForUrl(oldest);
-            URL.revokeObjectURL(oldest);
-            this.notifyEmojiUrlRevoked(oldest);
+        if (this.activeBlobUrls.size <= MAX_ACTIVE_BLOB_URLS) return url;
+        for (const candidate of this.activeBlobUrls) {
+            if (this.activeBlobUrls.size <= MAX_ACTIVE_BLOB_URLS) break;
+            if (this.isCachedEmojiUrl(candidate) || this.emojiBlobUrls.has(candidate)) continue;
+            if (this.externalBlobUrlHolders.has(candidate)) continue;
+            this.activeBlobUrls.delete(candidate);
+            this.dropCacheEntriesForUrl(candidate);
+            URL.revokeObjectURL(candidate);
+            this.notifyEmojiUrlRevoked(candidate);
         }
         return url;
     }
@@ -569,6 +567,7 @@ export class GramMediaRouter {
 
     revokeBlobUrl(url?: string): boolean {
         if (!url || !url.startsWith('blob:')) return false;
+        if (this.externalBlobUrlHolders.has(url)) return false;
 
         this.dropCacheEntriesForUrl(url);
         URL.revokeObjectURL(url);
@@ -584,6 +583,7 @@ export class GramMediaRouter {
         for (const [k, v] of this.thumbUrlCache) {
             if (v === url) this.thumbUrlCache.delete(k);
         }
+        if (this.tgsJsonByUrl.has(url)) this.dropTgsJsonEntry(url, false);
     }
 
     notifyEmojiUrlRevoked(url: string): void {
@@ -720,7 +720,7 @@ export class GramMediaRouter {
                     const docId = this.emojiDocIdOf(messageId);
                     if (!cacheSource) cacheSource = this.docSourcesByDocId.get(docId);
 
-                    if (!cacheSource) void this.probeEmojiSources([docId]);
+                    if (!cacheSource) void this.probeEmojiSources([docId]).catch(() => {});
                 }
             }
         }
@@ -1010,7 +1010,7 @@ export class GramMediaRouter {
             }
             this.photoInFlightByKey.add(ck);
             this.photoInFlight++;
-            this.execPhotoDownload(item.photo, item.sizeType, item.messageId).finally(() => {
+            this.execPhotoDownload(item.photo, item.sizeType, item.messageId, item.priority).finally(() => {
                 this.photoInFlight--;
                 this.photoInFlightByKey.delete(ck);
                 this.photoQueuedKeys.delete(String(item.messageId) + '_' + item.sizeType + '_' + (item.photo?.id ?? ''));
@@ -1050,7 +1050,7 @@ export class GramMediaRouter {
             }
             this.avatarInFlightByKey.add(ck);
             this.avatarInFlight++;
-            this.execPhotoDownload(item.photo, item.sizeType, item.messageId).finally(() => {
+            this.execPhotoDownload(item.photo, item.sizeType, item.messageId, item.priority).finally(() => {
                 this.avatarInFlight--;
                 this.avatarInFlightByKey.delete(ck);
                 this.avatarQueuedKeys.delete(item.messageId + '_' + item.sizeType + '_' + (item.photo?.id ?? ''));
@@ -1060,7 +1060,7 @@ export class GramMediaRouter {
         this.avatarQueue = stillPending;
     }
 
-    private async execPhotoDownload(photo: any, sizeType: string, messageId: number | string): Promise<void> {
+    private async execPhotoDownload(photo: any, sizeType: string, messageId: number | string, priority = 1): Promise<void> {
         const MAX_RETRIES = 3;
         const RETRY_DELAYS = [1000, 3000, 5000];
         let currentPhoto = photo;
@@ -1094,7 +1094,7 @@ export class GramMediaRouter {
                         lastProgress = pct;
                         lastProgressAt = now;
                         this.host.dispatch({ type: 'UPDATE_MESSAGE_PHOTO_PROGRESS', messageId, progress: pct });
-                    }) || Promise.resolve(null),
+                    }, priority) || Promise.resolve(null),
                     ATTEMPT_TIMEOUT_MS,
                     'photo download attempt timeout'
                 );
@@ -1341,6 +1341,7 @@ export class GramMediaRouter {
             this.bumpQueuedPriority(messageId, priority, opts);
             const pendingSince = this.documentPending.get(messageId) as number;
             if (Date.now() - pendingSince <= DOC_PENDING_TTL_MS) return;
+            if (this.isDownloadActive(messageId)) return;
             this.documentPending.delete(messageId);
             if (this.debug) log.warn('[gram-media] documentPending stale, re-queueing messageId=' + messageId + ' age=' + Math.round((Date.now() - pendingSince) / 1000) + 's');
         }
@@ -1407,7 +1408,9 @@ export class GramMediaRouter {
             if (items.length === 0) break;
             this.downloadInProgress[queueKey] += items.length;
             for (const it of items) this.downloadActiveIds.add(it.messageId);
-            void this.execDownloadsBatch(items, queueKey).finally(() => {
+            void this.execDownloadsBatch(items, queueKey).catch((e: any) => {
+                log.warn('[gram-media] download batch failed:', e?.message || e);
+            }).finally(() => {
                 this.downloadInProgress[queueKey] -= items.length;
                 for (const it of items) this.downloadActiveIds.delete(it.messageId);
                 this.processDownloadQueue(queueKey);
@@ -1497,6 +1500,7 @@ export class GramMediaRouter {
         result: { bytes?: ArrayBuffer; cacheSource?: string; error?: string },
         gen: number,
     ): Promise<void> {
+        if (gen !== this.documentDownloadGen) return;
         const emojiDocId = typeof item.messageId === 'string' && this.isEmojiKey(item.messageId)
             ? this.emojiDocIdOf(item.messageId)
             : null;
@@ -1586,8 +1590,10 @@ export class GramMediaRouter {
         const gen = this.documentDownloadGen;
         const attrs = (document.attributes || []) as any[];
         const isAnimated = attrs.some((a: any) => a._ === 'documentAttributeAnimated');
+        const videoAttr = attrs.find((a: any) => a._ === 'documentAttributeVideo');
+        const supportsStreaming = !videoAttr || !!(videoAttr as any).supports_streaming;
 
-        if (mime.startsWith('video/') && typeof MediaSource !== 'undefined' && !this.isEmojiKey(String(messageId))) {
+        if (mime.startsWith('video/') && supportsStreaming && typeof MediaSource !== 'undefined' && !this.isEmojiKey(String(messageId))) {
             this.videoStreamInflight.add(messageId);
             try {
                 const mseSupported = typeof MediaSource.isTypeSupported === 'function' && MediaSource.isTypeSupported(mime);
@@ -1632,7 +1638,13 @@ export class GramMediaRouter {
                     try {
                         if (mseSupported) {
                             mse = new MediaSource();
-                            mseUrl = URL.createObjectURL(mse);
+                            mseUrl = this.trackBlobUrl(URL.createObjectURL(mse));
+                            if (gen === this.documentDownloadGen) {
+                                urlDispatched = true;
+                                this.notifyEmojiUrlKind(mseUrl, this.emojiKindFor(mime));
+                                this.notifyEmojiUrl(String(doc.id), mseUrl, mime);
+                                this.dispatchDocumentUrl(messageId, mseUrl, undefined);
+                            }
                             mse.addEventListener('sourceopen', () => {
                                 if (mseFailed || !mse) return;
                                 try {
@@ -1643,6 +1655,7 @@ export class GramMediaRouter {
                                     });
                                     mseOk = true;
                                     for (const c of chunks) mseQueue.push(c);
+                                    chunks.length = 0;
                                     pumpMse();
                                     dispatchEarlyUrl();
                                 } catch {
@@ -1659,7 +1672,7 @@ export class GramMediaRouter {
                         const streamResult = await this.transport!.startVideoStream(doc, (data: ArrayBuffer | undefined, final: boolean, fileType: string) => {
                             if (gen !== this.documentDownloadGen) return;
                             if (!data) return;
-                            chunks.push(data);
+                            if (!mseOk) chunks.push(data);
                             if (mseUrl && mseOk && !mseFailed) {
                                 mseQueue.push(data);
                                 if (!mseEndRequested) pumpMse();
@@ -1692,9 +1705,10 @@ export class GramMediaRouter {
                             break;
                         }
                         if (mseUrl) {
-                            URL.revokeObjectURL(mseUrl);
+                            this.revokeBlobUrl(mseUrl);
                             mseUrl = null;
                         }
+                        if (mseSupported) throw new Error(mseFailed ? 'MSE append failed' : 'MSE stream not ready');
 
                         const totalSize = chunks.reduce((s, c) => s + c.byteLength, 0);
                         const merged = new Uint8Array(totalSize);
@@ -1703,8 +1717,7 @@ export class GramMediaRouter {
                             merged.set(new Uint8Array(c), off);
                             off += c.byteLength;
                         }
-                        const blob = new Blob([merged], { type: mime });
-                        const url = URL.createObjectURL(blob);
+                        const url = this.bytesToBlobUrl(merged.buffer as ArrayBuffer, mime);
                         if (gen !== this.documentDownloadGen) return;
                         this.announceDownloadedUrl(messageId, doc, mime, url, streamCacheSource);
 
@@ -1714,7 +1727,7 @@ export class GramMediaRouter {
                         break;
                     } catch (err: any) {
                         if (mseUrl) {
-                            URL.revokeObjectURL(mseUrl);
+                            this.revokeBlobUrl(mseUrl);
                             mseUrl = null;
                         }
                         if (gen !== this.documentDownloadGen) return;
@@ -1904,8 +1917,9 @@ export class GramMediaRouter {
                 this.dispatchDocumentUrl(messageId, url, cacheSource);
             }
         };
+        const thumbPriority = String(messageId).startsWith('story:') ? 32 : undefined;
         try {
-            const result = await this.transport?.downloadFile({ document: { ...document, thumb_size: thumbType } });
+            const result = await this.transport?.downloadFile({ document: { ...document, thumb_size: thumbType } }, thumbPriority !== undefined ? { priority: thumbPriority } : undefined);
             if (result?.bytes) {
                 commit(this.toArrayBuffer(result.bytes), result.cacheSource);
             } else {
@@ -1925,7 +1939,7 @@ export class GramMediaRouter {
                     const freshMsg = await withDeadline(this.refreshMessage(messageId), PHOTO_REFRESH_TIMEOUT_MS, 'thumb message refresh exceeded');
                     const freshDoc = freshMsg?.media?.document;
                     if (freshDoc?.id) {
-                        const result2 = await this.transport?.downloadFile({ document: { ...freshDoc, thumb_size: thumbType } });
+                        const result2 = await this.transport?.downloadFile({ document: { ...freshDoc, thumb_size: thumbType } }, thumbPriority !== undefined ? { priority: thumbPriority } : undefined);
                         if (result2?.bytes) {
                             commit(this.toArrayBuffer(result2.bytes), result2.cacheSource, freshDoc);
                         }
