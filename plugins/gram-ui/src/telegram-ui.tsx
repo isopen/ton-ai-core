@@ -24,6 +24,7 @@ import { AppContext } from './app-context.js';
 import { Header } from './components/header.js';
 import { AuthScreen } from './components/auth-screen.js';
 import { Sidebar } from './components/sidebar.js';
+import { StoryViewer } from './components/story-viewer.js';
 import { ChatArea } from './components/chat-area.js';
 import { ChatInput } from './components/chat-input.js';
 import { TopicsView } from './components/topics-view.js';
@@ -61,6 +62,14 @@ export interface TelegramUICallbacks {
   requestQrPreview?: () => Promise<void>;
   sendTyping: () => void;
   sendTypingCancel: () => void;
+  sendStoryReply?: (peer: PeerInfo, storyId: number, text: string) => Promise<void>;
+  sendStoryReaction?: (peer: PeerInfo, storyId: number, emoticon: string) => Promise<void>;
+  markStoriesRead?: (peer: PeerInfo, maxId: number) => void;
+  incrementStoryViews?: (peer: PeerInfo, storyIds: number[]) => void;
+  downloadStoryMedia?: (media: any, key: string) => Promise<{ unsupported?: boolean; codec?: string } | void>;
+  storyVideoStreamUrl?: (media: any, key: string) => string | null;
+  refreshStoryMedia?: (peer: PeerInfo, storyId: number) => Promise<void>;
+  refreshPeerStories?: (peer: PeerInfo) => Promise<void>;
 }
 
 export class TelegramUI {
@@ -304,6 +313,7 @@ export class TelegramUI {
                 </Flex>
               </Flex>
           }
+          {state.page !== 'auth' ? <StoryViewer state={state} dispatch={self._dispatch} callbacks={self.callbacks} /> : null}
           {state.page !== 'auth' ? <Toast text={state.error} version={state.errorVersion} /> : null}
           <FpsMeter />
           </AppContext.Provider>
@@ -364,6 +374,7 @@ export class TelegramUI {
   setError(error: string) { this.dispatch({ type: 'SET_ERROR', error }); }
   setSessionId(id: string) { this.dispatch({ type: 'SET_SESSION_ID', id }); }
   setDialogs(dialogs: Dialog[]) { this.dispatch({ type: 'SET_DIALOGS', dialogs }); }
+  setStories(stories: AppState['stories']) { this.dispatch({ type: 'SET_STORIES', stories }); }
   setMessages(messages: Message[]) { this.dispatch({ type: 'SET_MESSAGES', messages }); }
   setTopics(topics: ForumTopic[]) { this.dispatch({ type: 'SET_TOPICS', topics }); }
   setTopicsLoading(v: boolean) { this.dispatch({ type: 'SET_TOPICS_LOADING', v }); }

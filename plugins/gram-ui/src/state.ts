@@ -27,6 +27,9 @@ export function defaultState(): AppState {
     errorVersion: 0,
     sessionId: '',
     dialogs: [],
+    stories: [],
+    storyViewer: null,
+    storyMediaPending: {},
     selectedPeer: null,
     selectedTopic: null,
     topics: [],
@@ -84,6 +87,94 @@ export function reducer(state: AppState, action: UIAction): AppState {
     case 'SET_ERROR': return { ...state, error: action.error, errorVersion: (state.errorVersion || 0) + 1 };
     case 'SET_SESSION_ID': return { ...state, sessionId: action.id };
     case 'SET_DIALOGS': return { ...state, dialogs: action.dialogs };
+    case 'SET_STORIES': {
+      const prevPeers = new Map(state.stories.map((entry) => [`${entry.peer.type}_${entry.peer.id}`, entry.peer]));
+      const stories = action.stories.map((entry) => {
+        const prev = prevPeers.get(`${entry.peer.type}_${entry.peer.id}`);
+        if (!prev?.avatarUrl) return entry;
+        if (String(prev.photo?.photo_id ?? '') !== String(entry.peer.photo?.photo_id ?? '')) return entry;
+        return { ...entry, peer: { ...entry.peer, avatarUrl: prev.avatarUrl } };
+      });
+      return { ...state, stories };
+    }
+    case 'SET_STORY_VIEWER': return { ...state, storyViewer: action.viewer };
+    case 'SET_STORY_MEDIA_PENDING': {
+      const has = state.storyMediaPending[action.key] === true;
+      if (action.pending === has) return state;
+      const storyMediaPending = { ...state.storyMediaPending };
+      if (action.pending) storyMediaPending[action.key] = true;
+      else delete storyMediaPending[action.key];
+      return { ...state, storyMediaPending };
+    }
+    case 'MARK_STORIES_READ': {
+      let changed = false;
+      const stories = state.stories.map(entry => {
+        if (`${entry.peer.type}_${entry.peer.id}` !== action.peerKey) return entry;
+        if (action.maxId <= entry.maxReadId) return entry;
+        changed = true;
+        return { ...entry, maxReadId: action.maxId };
+      });
+      return changed ? { ...state, stories } : state;
+    }
+    case 'SET_STORY_REACTION': {
+      let changed = false;
+      const stories = state.stories.map(entry => {
+        if (`${entry.peer.type}_${entry.peer.id}` !== action.peerKey) return entry;
+        let entryChanged = false;
+        const items = entry.stories.map(item => {
+          if (item.id !== action.storyId || item.sentReaction === (action.emoticon || undefined)) return item;
+          entryChanged = true;
+          return { ...item, sentReaction: action.emoticon || undefined };
+        });
+        if (!entryChanged) return entry;
+        changed = true;
+        return { ...entry, stories: items };
+      });
+      return changed ? { ...state, stories } : state;
+    }
+    case 'UPDATE_STORY_ITEM': {
+      const entryIndex = state.stories.findIndex(entry => `${entry.peer.type}_${entry.peer.id}` === action.peerKey);
+      if (entryIndex < 0) {
+        if (!action.item || !action.peer) return state;
+        const mine = action.mine ?? !!action.item.out;
+        const entry = { peer: action.peer, maxReadId: 0, mine, ...(action.hidden ? { hidden: true } : {}), stories: [action.item] };
+        const stories = [...state.stories];
+        let insertAt = stories.length;
+        if (mine) {
+          insertAt = 0;
+          while (insertAt < stories.length && stories[insertAt].mine) insertAt++;
+        }
+        stories.splice(insertAt, 0, entry);
+        return { ...state, stories };
+      }
+      const entry = state.stories[entryIndex];
+      if (!action.item) {
+        if (!entry.stories.some(item => item.id === action.storyId)) return state;
+        const items = entry.stories.filter(item => item.id !== action.storyId);
+        const stories = items.length > 0
+          ? state.stories.map((e, i) => i === entryIndex ? { ...e, stories: items } : e)
+          : state.stories.filter((_, i) => i !== entryIndex);
+        return { ...state, stories };
+      }
+      const known = entry.stories.some(item => item.id === action.storyId);
+      const items = known
+        ? entry.stories.map(item => item.id === action.storyId ? action.item! : item)
+        : [...entry.stories, action.item].sort((a, b) => (a.id - b.id) || (a.date - b.date));
+      const peer = action.peer ? {
+        ...entry.peer,
+        accessHash: entry.peer.accessHash || action.peer.accessHash,
+        firstName: entry.peer.firstName || action.peer.firstName,
+        lastName: entry.peer.lastName || action.peer.lastName,
+        username: entry.peer.username || action.peer.username,
+        title: entry.peer.title || action.peer.title,
+        blurUrl: entry.peer.blurUrl || action.peer.blurUrl,
+        photoId: entry.peer.photoId || action.peer.photoId,
+        photo: entry.peer.photo || action.peer.photo,
+        avatarUrl: entry.peer.avatarUrl || action.peer.avatarUrl,
+      } : entry.peer;
+      const stories = state.stories.map((e, i) => i === entryIndex ? { ...e, peer, stories: items, ...(action.hidden === undefined ? {} : action.hidden ? { hidden: true } : { hidden: undefined }) } : e);
+      return { ...state, stories };
+    }
     case 'SET_MESSAGES': return { ...state, messages: action.messages, photoSources: { ...state.photoSources, ...(action.photoSources || {}) } };
     case 'SET_SELECTED_PEER': return { ...state, selectedPeer: action.peer, selectedTopic: null, topics: [], photoSources: {} };
     case 'SET_SELECTED_TOPIC': return { ...state, selectedTopic: action.topic };
@@ -176,11 +267,46 @@ export function reducer(state: AppState, action: UIAction): AppState {
               ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
               : d
           ),
+          stories: state.stories.map(entry =>
+            entry.peer.id === peerId && entry.peer.type === peerType
+              ? { ...entry, peer: { ...entry.peer, avatarUrl: action.url } }
+              : entry
+          ),
           selectedPeer: state.selectedPeer?.id === peerId && state.selectedPeer?.type === peerType
             ? { ...state.selectedPeer, avatarUrl: action.url }
             : state.selectedPeer,
           avatarSources: action.cacheSource ? { ...state.avatarSources, [key]: action.cacheSource } : state.avatarSources,
         };
+      }
+      if (typeof action.messageId === 'string' && action.messageId.startsWith('story:') && action.url) {
+        const rest = action.messageId.slice(6);
+        const sep = rest.lastIndexOf(':');
+        if (sep <= 0) return state;
+        const peerKey = rest.slice(0, sep);
+        const storyId = Number(rest.slice(sep + 1));
+        if (!Number.isFinite(storyId)) return state;
+        let changed = false;
+        const stories = state.stories.map(entry => {
+          if (`${entry.peer.type}_${entry.peer.id}` !== peerKey) return entry;
+          let entryChanged = false;
+          const items = entry.stories.map(item => {
+            if (item.id !== storyId || !item.media?.photo || !Array.isArray(item.media.photo.sizes)) return item;
+            let sizeChanged = false;
+            const sizes = item.media.photo.sizes.map((s: any) => {
+              if (s.type !== action.sizeType || s.url === action.url) return s;
+              sizeChanged = true;
+              return { ...s, url: action.url };
+            });
+            if (!sizeChanged) return item;
+            entryChanged = true;
+            return { ...item, media: { ...item.media, photo: { ...item.media.photo, sizes, failed: false } } };
+          });
+          if (!entryChanged) return entry;
+          changed = true;
+          return { ...entry, stories: items };
+        });
+        if (!changed) return state;
+        return { ...state, renderTick: state.renderTick + 1, stories };
       }
       let targetFound = false;
       let changed = false;
@@ -251,6 +377,28 @@ export function reducer(state: AppState, action: UIAction): AppState {
       };
     }
     case 'UPDATE_MESSAGE_PHOTO_FAILED': {
+      if (typeof action.messageId === 'string' && action.messageId.startsWith('story:')) {
+        const rest = action.messageId.slice(6);
+        const sep = rest.lastIndexOf(':');
+        if (sep <= 0) return state;
+        const peerKey = rest.slice(0, sep);
+        const storyId = Number(rest.slice(sep + 1));
+        if (!Number.isFinite(storyId)) return state;
+        let changed = false;
+        const stories = state.stories.map(entry => {
+          if (`${entry.peer.type}_${entry.peer.id}` !== peerKey) return entry;
+          let entryChanged = false;
+          const items = entry.stories.map(item => {
+            if (item.id !== storyId || !item.media?.photo || item.media.photo.failed === true) return item;
+            entryChanged = true;
+            return { ...item, media: { ...item.media, photo: { ...item.media.photo, failed: true } } };
+          });
+          if (!entryChanged) return entry;
+          changed = true;
+          return { ...entry, stories: items };
+        });
+        return changed ? { ...state, renderTick: state.renderTick + 1, stories } : state;
+      }
       let mutated = false;
       const messages = state.messages.map(m => {
         if (m.id !== action.messageId) return m;
@@ -332,6 +480,44 @@ export function reducer(state: AppState, action: UIAction): AppState {
           return { ...state, renderTick: state.renderTick + 1, messages };
         }
         return state;
+      }
+      if (typeof action.messageId === 'string' && action.messageId.startsWith('story:')) {
+        const rest = action.messageId.slice(6);
+        const sep = rest.lastIndexOf(':');
+        if (sep <= 0) return state;
+        const peerKey = rest.slice(0, sep);
+        const storyId = Number(rest.slice(sep + 1));
+        if (!Number.isFinite(storyId)) return state;
+        let changed = false;
+        const stories = state.stories.map(entry => {
+          if (`${entry.peer.type}_${entry.peer.id}` !== peerKey) return entry;
+          let entryChanged = false;
+          const items = entry.stories.map(item => {
+            const doc = item.media?.document;
+            if (item.id !== storyId || !doc) return item;
+            let docChanged = false;
+            const mapSizes = (sizes: any): any => {
+              if (!Array.isArray(sizes)) return sizes;
+              let sizesChanged = false;
+              const mapped = sizes.map((s: any) => {
+                if (s.type !== action.thumbType || s.url === action.url) return s;
+                sizesChanged = true;
+                return { ...s, url: action.url };
+              });
+              if (sizesChanged) docChanged = true;
+              return mapped;
+            };
+            const videoThumbs = mapSizes(doc.video_thumbs);
+            const thumbs = mapSizes(doc.thumbs);
+            if (!docChanged) return item;
+            entryChanged = true;
+            return { ...item, media: { ...item.media, document: { ...doc, video_thumbs: videoThumbs, thumbs } } };
+          });
+          if (!entryChanged) return entry;
+          changed = true;
+          return { ...entry, stories: items };
+        });
+        return changed ? { ...state, renderTick: state.renderTick + 1, stories } : state;
       }
       let changed = false;
       const messages = state.messages.map(m =>
@@ -481,7 +667,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
       if (!state.buttonNotice) return state;
       return { ...state, renderTick: state.renderTick + 1, buttonNotice: null };
     }
-    case 'LOGOUT': return { ...state, page: 'auth', authStep: 'phone', dialogs: [], selectedPeer: null, messages: [], phone: '', code: '', password: '', error: '', signupFirstname: '', signupLastname: '', phoneCodeHash: '', qrToken: '', selfUserId: '', typingText: '', typingByPeer: {}, pluginSkills: [], activeSkill: null,     documentUrls: {},
+    case 'LOGOUT': return { ...state, page: 'auth', authStep: 'phone', dialogs: [], stories: [], storyViewer: null, storyMediaPending: {}, selectedPeer: null, messages: [], phone: '', code: '', password: '', error: '', signupFirstname: '', signupLastname: '', phoneCodeHash: '', qrToken: '', selfUserId: '', typingText: '', typingByPeer: {}, pluginSkills: [], activeSkill: null,     documentUrls: {},
 
     documentProgress: {},
 

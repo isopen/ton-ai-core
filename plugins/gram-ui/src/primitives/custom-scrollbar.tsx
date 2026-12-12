@@ -6,6 +6,8 @@ interface CustomScrollbarProps {
   className?: string;
   style?: any;
   maxHeight?: string;
+  horizontal?: boolean;
+  onWheel?: (e: any) => void;
   onScroll?: (e: Event) => void;
   onNearTop?: () => void;
   startAtBottom?: boolean;
@@ -17,7 +19,7 @@ interface CustomScrollbarProps {
 }
 
 export function CustomScrollbar(props: CustomScrollbarProps) {
-  const { id, className, style, maxHeight, onScroll, onNearTop, startAtBottom, onReadyContent, children, virtualItems, renderVirtualItem, estimatedItemHeight = 60 } = props;
+  const { id, className, style, maxHeight, horizontal, onWheel, onScroll, onNearTop, startAtBottom, onReadyContent, children, virtualItems, renderVirtualItem, estimatedItemHeight = 60 } = props;
 
   const isVirtual = !!(Array.isArray(virtualItems) && renderVirtualItem);
   const [scrollTop, setScrollTop] = useState(0);
@@ -29,6 +31,8 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
     ready: boolean;
     dragY: number;
     dragTop: number;
+    dragX: number;
+    dragLeft: number;
     _lastST: number;
     _lastSH: number;
     _prevST: number;
@@ -43,7 +47,7 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
     _lastNearTopAt: number;
   }>({
     content: null, thumb: null, ro: null, ready: false,
-    dragY: 0, dragTop: 0,
+    dragY: 0, dragTop: 0, dragX: 0, dragLeft: 0,
     _lastST: 0, _lastSH: 0, _prevST: -1,
     heights: [],
     _prevLen: 0,
@@ -76,6 +80,19 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
     const c = s.current.content;
     const t = s.current.thumb;
     if (!c || !t) return;
+    if (horizontal) {
+      const cw = c.clientWidth;
+      if (cw === 0) return;
+      const sw = c.scrollWidth;
+      if (sw <= cw) { t.style.display = 'none'; return; }
+      t.style.display = 'block';
+      const thumbW = Math.max(cw * 0.12, (cw / sw) * cw);
+      const maxL = cw - thumbW;
+      const maxS = sw - cw;
+      t.style.width = thumbW + 'px';
+      t.style.left = Math.round(maxS > 0 ? (c.scrollLeft / maxS) * maxL : 0) + 'px';
+      return;
+    }
     const ch = c.clientHeight;
     if (ch === 0) return;
     const sh = c.scrollHeight;
@@ -91,6 +108,16 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
     const c = s.current.content;
     const t = s.current.thumb;
     if (!c || !t) return;
+    if (horizontal) {
+      const dx = e.clientX - s.current.dragX;
+      const cw = c.clientWidth;
+      const tw = t.clientWidth;
+      const maxL = Math.max(0, cw - tw);
+      const newLeft = Math.max(0, Math.min(maxL, s.current.dragLeft + dx));
+      t.style.left = newLeft + 'px';
+      if (maxL > 0) c.scrollLeft = (newLeft / maxL) * (c.scrollWidth - cw);
+      return;
+    }
     const dy = e.clientY - s.current.dragY;
     const ch = c.clientHeight;
     const hh = t.clientHeight;
@@ -107,6 +134,10 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
 
   function onThumbDown(e: MouseEvent) {
     e.preventDefault();
+    if (horizontal) {
+      s.current.dragX = e.clientX;
+      s.current.dragLeft = parseInt((s.current.thumb?.style.left || '0'), 10);
+    }
     s.current.dragY = e.clientY;
     s.current.dragTop = parseInt((s.current.thumb?.style.top || '0'), 10);
     document.addEventListener('mousemove', onMove);
@@ -273,10 +304,10 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
 
   return (
     <div id={id} class={'CustomScrollbar' + (className ? ' ' + className : '')} style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0, ...(style || {}) }}>
-      <div ref={onContentRef} id={id ? id + '-content' : undefined} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', scrollbarWidth: 'none', minHeight: 0, ...(maxHeight ? { maxHeight } : {}) }} onScroll={handleScroll}>
+      <div ref={onContentRef} id={id ? id + '-content' : undefined} style={{ flex: 1, ...(horizontal ? { overflowX: 'auto', overflowY: 'hidden' } : { overflowY: 'auto', overflowX: 'hidden' }), scrollbarWidth: 'none', minHeight: 0, ...(maxHeight ? { maxHeight } : {}) }} onScroll={handleScroll} onWheel={onWheel}>
         {isVirtual ? virtualContent : children}
       </div>
-      <div ref={onThumbRef} class="CustomScrollbar-thumb" style={{ display: 'none' }} />
+      <div ref={onThumbRef} class={'CustomScrollbar-thumb' + (horizontal ? ' CustomScrollbar-thumb_horizontal' : '')} style={{ display: 'none' }} />
     </div>
   );
 }

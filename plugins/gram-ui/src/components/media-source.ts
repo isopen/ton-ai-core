@@ -15,6 +15,7 @@ export interface PhotoRequestOptions {
   ctx?: string;
   tag?: string;
   force?: boolean;
+  priority?: number;
 }
 
 export interface DocumentRequestOptions {
@@ -43,6 +44,7 @@ export function requestPhoto(photo: any, messageId: number | string, opts: Photo
   mediaLog.info(tag + 'dispatch photo msg=' + String(messageId) + ' need=' + sizeType);
   const detail: Record<string, unknown> = { photo, sizeType, messageId, photoId: String(photo?.id ?? '') };
   if (opts.ctx != null) detail.ctx = opts.ctx;
+  if (opts.priority != null) detail.priority = opts.priority;
   w.dispatchEvent(new CustomEvent('tg-download-photo', { detail }));
   return { sizeType, id: Number(photo.id ?? 0) };
 }

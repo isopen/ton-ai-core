@@ -28,6 +28,34 @@ export interface Dialog {
     readOutboxMaxId?: number;
 }
 
+export interface StoryItemView {
+    id: number;
+    date: number;
+    expireDate?: number;
+    caption?: string;
+    entities?: any[];
+    media?: any;
+    out: boolean;
+    pinned: boolean;
+    closeFriends: boolean;
+    min?: boolean;
+    viewsCount?: number;
+    sentReaction?: string;
+}
+
+export interface PeerStories {
+    peer: PeerInfo;
+    maxReadId: number;
+    mine: boolean;
+    hidden?: boolean;
+    stories: StoryItemView[];
+}
+
+export interface StoryViewerState {
+    peerKey: string;
+    index: number;
+}
+
 export interface Message {
   replyMarkup?: any;
 
@@ -91,6 +119,9 @@ export interface AppState {
     errorVersion: number;
     sessionId: string;
     dialogs: Dialog[];
+    stories: PeerStories[];
+    storyViewer: StoryViewerState | null;
+    storyMediaPending: Record<string, true>;
     selectedPeer: PeerInfo | null;
     selectedTopic: SelectedTopic | null;
     topics: ForumTopic[];
@@ -182,6 +213,12 @@ export type UIAction =
     | { type: 'SET_ERROR'; error: string }
     | { type: 'SET_SESSION_ID'; id: string }
     | { type: 'SET_DIALOGS'; dialogs: Dialog[] }
+    | { type: 'SET_STORIES'; stories: PeerStories[] }
+    | { type: 'SET_STORY_VIEWER'; viewer: StoryViewerState | null }
+    | { type: 'SET_STORY_MEDIA_PENDING'; key: string; pending: boolean }
+    | { type: 'MARK_STORIES_READ'; peerKey: string; maxId: number }
+    | { type: 'SET_STORY_REACTION'; peerKey: string; storyId: number; emoticon: string | null }
+    | { type: 'UPDATE_STORY_ITEM'; peerKey: string; storyId: number; item: StoryItemView | null; peer?: PeerInfo; mine?: boolean; hidden?: boolean }
     | { type: 'SET_MESSAGES'; messages: Message[]; photoSources?: Record<number, string> }
     | { type: 'SET_SELECTED_PEER'; peer: PeerInfo | null }
     | { type: 'SET_SELECTED_TOPIC'; topic: SelectedTopic | null }

@@ -1,4 +1,5 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
+import { t, S } from '@ton-ai/gram-lang';
 import { Avatar } from '../primitives/avatar.js';
 import { ListItem } from '../primitives/list-item.js';
 import { Text } from '../primitives/text.js';
@@ -6,6 +7,7 @@ import { Badge } from '../primitives/badge.js';
 import { TypingIndicator } from './typing-indicator.js';
 import { EmojiText } from './emoji-text.js';
 import type { Dialog } from '../types.js';
+import type { DialogStoryRing } from './stories-utils.js';
 import { getPeerName, formatDialogDate, getInitials, buildPeerBlurThumb } from '../utils.js';
 
 interface DialogItemProps {
@@ -18,10 +20,12 @@ interface DialogItemProps {
   documentUrls?: Record<string, string>;
   documentSources?: Record<number | string, string>;
   onClick: () => void;
+  onAvatarClick?: () => void;
+  storyRing?: DialogStoryRing;
 }
 
 export function DialogItem(props: DialogItemProps) {
-  const { d, selected, collapsed, typingText, selfUserId, avatarSource, documentUrls, documentSources, onClick } = props;
+  const { d, selected, collapsed, typingText, selfUserId, avatarSource, documentUrls, documentSources, onClick, onAvatarClick, storyRing } = props;
   const avatarBg = d.peer.avatarUrl ? 'transparent' : (d.peer.type === 'user' ? '#1a4d8c' : '#2d5a27');
   const initial = getInitials(d.peer);
 
@@ -31,7 +35,7 @@ export function DialogItem(props: DialogItemProps) {
     || (/^data:image/.test(rawUrl) ? rawUrl : '');
   const fullUrl = isFullFile ? rawUrl : '';
 
-  const before = (
+  const avatarNode = (
     <div style="position:relative">
       <Avatar url={fullUrl} blurUrl={blurThumb} initial={initial} color={avatarBg} size="medium" source={avatarSource} />
       {collapsed && d.unreadCount > 0
@@ -39,6 +43,20 @@ export function DialogItem(props: DialogItemProps) {
         : null}
     </div>
   );
+
+  const before = onAvatarClick ? (
+    <button
+      type="button"
+      class={'DialogItem__avatarButton' + (storyRing ? ' DialogItem__avatarButton_ring_' + storyRing : '')}
+      aria-label={`${getPeerName(d.peer, selfUserId)}, ${t(S.STORIES_LABEL)}`}
+      onClick={(e: MouseEvent) => {
+        e.stopPropagation();
+        onAvatarClick();
+      }}
+    >
+      {avatarNode}
+    </button>
+  ) : avatarNode;
 
   const after = (
     <div class="DialogItem__after">
