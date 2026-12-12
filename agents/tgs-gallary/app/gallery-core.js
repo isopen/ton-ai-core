@@ -65,7 +65,7 @@ export function fileLabel(pack, sticker, index) {
 
 export function formatMetrics(loadMs, parseMs, renderMs) {
     const load = Number.isFinite(loadMs) ? Math.max(0, Math.round(loadMs)) : 0;
-    const parse = Number.isFinite(parseMs) && parseMs > 0 ? parseMs.toFixed(2) + ' ms' : '—';
+    const parse = Number.isFinite(parseMs) ? Math.max(0, parseMs).toFixed(2) + ' ms' : '—';
     const render = Number.isFinite(renderMs) && renderMs > 0 ? renderMs.toFixed(2) + ' ms' : '—';
     return 'load ' + load + ' ms\nparse ' + parse + '\nrender ' + render;
 }

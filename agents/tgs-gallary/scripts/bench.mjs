@@ -73,6 +73,9 @@ Options:
   --no-headless        show the browser window
   --port <n>           fixed CDP port (default: pick a free one)
   --no-registry        do not register this run in the cloud monitor
+  --stress             run the C heap-leak stress instead of a speed bench
+  --hold <n>           renderers held alive per stress cycle (default 40)
+  --cycles <n>         stress cycles (default 10)
   --print-config       print the normalized config and exit
   --help               show this help
 
@@ -96,11 +99,15 @@ function parseArgs(argv) {
         printConfig: false,
         help: false,
         registry: true,
+        stress: false,
+        hold: 40,
+        cycles: 10,
         config: {},
     };
     const known = new Set([
         'url', 'mode', 'packs', 'files', 'whole-packs', 'per-pack', 'limit', 'px', 'frames',
         'samples', 'backends', 'backend-order', 'basis', 'label', 'config', 'out', 'progress-file', 'timeout', 'chrome', 'port',
+        'stress', 'hold', 'cycles',
     ]);
 
     for (let i = 0; i < argv.length; i++) {
@@ -126,6 +133,11 @@ function parseArgs(argv) {
             continue;
         }
         if (raw === '--no-progress') {
+            opts.progressFile = '';
+            continue;
+        }
+        if (raw === '--stress') {
+            opts.stress = true;
             opts.progressFile = '';
             continue;
         }
@@ -165,6 +177,8 @@ function parseArgs(argv) {
             case 'px': opts.config.px = Number(value); break;
             case 'frames': opts.config.frames = Number(value); break;
             case 'samples': opts.config.sampleRenders = Number(value); break;
+            case 'hold': opts.hold = Number(value); break;
+            case 'cycles': opts.cycles = Number(value); break;
             default: break;
         }
     }
@@ -334,7 +348,10 @@ async function main() {
     const registryWarnings = [];
     const fileCount = reportModule.selectFiles(config).length;
     const engineCount = Math.max(1, Array.isArray(config.backends) ? config.backends.length : 1);
-    const totalWork = fileCount * engineCount;
+    const totalWork = opts.stress ? opts.hold * opts.cycles : fileCount * engineCount;
+    const registryConfig = opts.stress
+        ? { ...config, backends: ['tgs-c'], stress: { hold: opts.hold, cycles: opts.cycles } }
+        : config;
     let progressStartedAt = Date.now();
     let lastProgressFileKey = '';
     let lastProgressFileAt = 0;
@@ -397,10 +414,10 @@ async function main() {
     await emit('start', {
         id: runId,
         source: 'cli',
-        config,
+        config: registryConfig,
         files: fileCount,
         total: totalWork,
-        label: config.label,
+        label: config.label || (opts.stress ? 'C heap stress' : ''),
         startedAt: new Date().toISOString(),
     });
     process.stderr.write('[bench] opening ' + opts.url + '\n');
@@ -538,6 +555,81 @@ async function main() {
                 + ' — deploy the updated app (npm run deploy) first.' + detail);
         }
 
+        if (opts.stress) {
+            report = await cdp.evaluate(
+                'globalThis.__TGS_BENCH__.stress(' + JSON.stringify({ ...config, hold: opts.hold, cycles: opts.cycles }) + ')',
+                { awaitPromise: true, timeout: opts.timeout + 30000 },
+            );
+            if (!report || report.schema !== 'tgs-stress/1') throw new Error('the page returned an invalid stress report');
+            const json = JSON.stringify(report, null, opts.pretty ? 2 : 0);
+            process.stderr.write('[stress] hold ' + report.config.hold + ' · cycles ' + report.config.cycles
+                + ' · live growth ' + report.liveGrowthKB.toFixed(1) + ' KB'
+                + ' · slope ' + report.slopeKBPerCycle.toFixed(1) + ' KB/cycle'
+                + ' · plateau ' + (report.plateau === null ? 'n/a' : report.plateau ? 'yes' : 'no') + '\n');
+            const rendered = report.rows.reduce((n, row) => n + report.config.hold * report.config.frames, 0);
+            const renderMs = report.rows.reduce((sum, row) => sum + (Number(row.renderMs) || 0), 0);
+            const avgFrameMs = rendered > 0 ? renderMs / rendered : 0;
+            const comparison = {
+                backends: ['tgs-c', 'tgs-c'],
+                wins: 0,
+                losses: 0,
+                faster: 'tgs-c',
+                comparisonBasis: 'render',
+                tgsMedianMs: avgFrameMs,
+                tlottieMedianMs: avgFrameMs,
+                tgsTotalMs: avgFrameMs,
+                tlottieTotalMs: avgFrameMs,
+                tgsAdvantagePct: 0,
+            };
+            const synthetic = {
+                config: registryConfig,
+                files: report.config.files,
+                durationMs: report.durationMs,
+                startedAt: report.startedAt,
+                finishedAt: new Date().toISOString(),
+                backends: {
+                    'tgs-c': {
+                        summary: {
+                            render: { median: avgFrameMs },
+                            parse: { median: 0 },
+                            unpack: { median: 0 },
+                            total: { median: avgFrameMs },
+                            frames: rendered,
+                            errors: 0,
+                        },
+                    },
+                },
+                comparison,
+                warnings: [],
+            };
+            const finishResult = await emitWithRetry('finish', {
+                id: runId,
+                state: 'done',
+                error: '',
+                done: report.rows.length,
+                total: report.rows.length,
+                summary: {
+                    files: report.config.files,
+                    durationMs: report.durationMs,
+                    comparison,
+                    detail: makeDetail(synthetic),
+                    stress: {
+                        hold: report.config.hold,
+                        cycles: report.config.cycles,
+                        liveGrowthKB: report.liveGrowthKB,
+                        slopeKBPerCycle: report.slopeKBPerCycle,
+                        plateau: report.plateau,
+                    },
+                },
+            }, 4);
+            if (finishResult !== null) finishLanded = true;
+            if (opts.out) {
+                await writeFile(opts.out, json + '\n', 'utf8');
+                process.stderr.write('[stress] report written to ' + opts.out + '\n');
+            }
+            process.stdout.write(json + '\n');
+            return;
+        }
         report = await cdp.evaluate('globalThis.__TGS_BENCH__.run(' + JSON.stringify({ ...config, runId, source: 'cli' }) + ')', {
             awaitPromise: true,
             timeout: opts.timeout + 30000,

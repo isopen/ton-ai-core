@@ -219,7 +219,7 @@ describe('tgs-gallary mini app', () => {
         assert.deepEqual(JSON.parse(stdout), [
             ['2'], ['1', '3'], [['Cats', 2]], 128, 320, 96,
             ['🐱', 'Cats 01', 'Cats 12'],
-            ['load 42 ms\nparse 1.50 ms\nrender 0.30 ms', 'load 0 ms\nparse —\nrender —'],
+            ['load 42 ms\nparse 1.50 ms\nrender 0.30 ms', 'load 0 ms\nparse 0.00 ms\nrender —'],
             [10, 1000, 96, 96, 1],
         ]);
     });

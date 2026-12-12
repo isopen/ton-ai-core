@@ -1,6 +1,6 @@
 import { clearCheckpoint, saveCheckpoint } from './bench-checkpoint.js';
 import { makeDetail } from './bench-detail.js';
-import { clearShardCache } from './fixture-loader.js';
+import { clearShardCache, loadFixture } from './fixture-loader.js';
 import { loadBackend } from './render-backends.js';
 import { createPageMeter, runBackend } from './bench-core.js';
 import {
@@ -193,6 +193,69 @@ export async function runBenchmark(input = {}, hooks = {}) {
     });
 }
 
+export async function runHeapStress(input = {}, hooks = {}) {
+    const config = normalizeConfig(input);
+    const files = selectFiles(config);
+    if (!files.length) throw new Error('no files selected');
+    const hold = Math.min(500, Math.max(1, Math.floor(Number(input.hold) || 40)));
+    const cycles = Math.min(200, Math.max(1, Math.floor(Number(input.cycles) || 10)));
+    const frames = Math.min(600, Math.max(1, Math.floor(Number(input.frames) || config.frames)));
+    const px = config.px;
+    const load = typeof hooks.loadBackend === 'function' ? hooks.loadBackend : loadBackend;
+    const readFixture = typeof hooks.readFixture === 'function' ? hooks.readFixture : loadFixture;
+    const driver = await load('tgs-c');
+    if (typeof driver.heapStats !== 'function') throw new Error('heap stress requires the tgs-c backend');
+    const docs = new Map();
+    const out = new Uint8Array(px * px * 4);
+    const rows = [];
+    const startedAt = new Date().toISOString();
+    const t0 = performance.now();
+    const anchorJson = await readFixture(files[0]);
+    docs.set(files[0].file, anchorJson);
+    const anchor = driver.create(anchorJson, px);
+    for (let cycle = 0; cycle < cycles; cycle++) {
+        const renderers = [];
+        const createStart = performance.now();
+        for (let i = 0; i < hold; i++) {
+            const item = files[i % files.length];
+            let json = docs.get(item.file);
+            if (json === undefined) {
+                json = await readFixture(item);
+                docs.set(item.file, json);
+            }
+            renderers.push(driver.create(json, px));
+        }
+        const createMs = performance.now() - createStart;
+        const renderStart = performance.now();
+        for (const renderer of renderers) {
+            const wanted = Math.max(1, Math.min(frames, renderer.frames || 1));
+            for (let f = 0; f < wanted; f++) renderer.render(f, out);
+        }
+        const renderMs = performance.now() - renderStart;
+        const afterRender = driver.heapStats();
+        for (const renderer of renderers) renderer.free?.();
+        const afterFree = driver.heapStats();
+        const hist = typeof driver.heapHist === 'function' ? driver.heapHist() : null;
+        rows.push({ cycle, hold, createMs, renderMs, afterRender, afterFree, hist });
+    }
+    anchor.free?.();
+    const live = rows.map((row) => Number(row.afterFree && row.afterFree.liveKB) || 0);
+    const tail = live.length >= 4 ? live.slice(-3) : live.slice(1);
+    const slope = tail.length >= 2 ? (tail[tail.length - 1] - tail[0]) / (tail.length - 1) : 0;
+    const last = tail.length ? tail[tail.length - 1] : 0;
+    const tolerance = Math.max(16, last * 0.01);
+    return {
+        schema: 'tgs-stress/1',
+        config: { hold, cycles, frames, px, packs: config.packs, files: files.length },
+        startedAt,
+        durationMs: performance.now() - t0,
+        rows,
+        liveGrowthKB: live.length ? live[live.length - 1] - live[0] : 0,
+        slopeKBPerCycle: slope,
+        plateau: tail.length >= 2 ? Math.abs(slope) <= tolerance : null,
+    };
+}
+
 export function installBenchApi(target = globalThis, registry = null) {
     if (!target) return null;
     const existing = target.__TGS_BENCH__;
@@ -252,6 +315,9 @@ export function installBenchApi(target = globalThis, registry = null) {
         status,
         normalizeConfig,
         selectFiles,
+        stress(input = {}, hooks = {}) {
+            return runHeapStress(input, hooks);
+        },
         setRegistry(value) {
             currentRegistry = value || null;
             return currentRegistry;

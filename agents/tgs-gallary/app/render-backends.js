@@ -1,5 +1,5 @@
 import initTgs, { TgsRender, getMemory, recycle as recycleTgs } from './vendor/tgs/tgs_wasm.js';
-import initTgsC, { TgsRender as TgsRenderC, getMemory as getMemoryC, recycle as recycleTgsC } from './vendor/tgs-c/tgs_wasm.js';
+import initTgsC, { TgsRender as TgsRenderC, getMemory as getMemoryC, getExports as getExportsC, recycle as recycleTgsC } from './vendor/tgs-c/tgs_wasm.js';
 import { WASM_CACHE_KEY, WASM_C_CACHE_KEY, WASM_C_SHA256, WASM_SHA256 } from './wasm-identity.js';
 import { setBackendInfo } from './backend-info.js';
 
@@ -84,7 +84,7 @@ async function ensureTgs() {
                     frames: Math.max(1, renderer.frame_count()),
                     render(localFrame, out) {
                         renderer.renderStraight(frameFor('tgs', first, localFrame), px, px);
-                        out.set(new Uint8Array(getMemory().buffer, renderer.data_ptr(), renderer.data_len()));
+                        out.set(new Uint8Array(getMemory().buffer, renderer.data_ptr() >>> 0, renderer.data_len()));
                     },
                     free() {
                         if (freed) return;
@@ -124,6 +124,41 @@ async function ensureTgsC() {
         });
         return {
             name: 'tgs-c',
+            heapStats() {
+                const ex = getExportsC();
+                if (!ex || typeof ex.tgs_diag_heap !== 'function') return null;
+                const v = ex.tgs_diag_heap();
+                const ptr = Number(v & 0xffffffffn);
+                const out = new Uint32Array(getMemoryC().buffer, ptr, 8);
+                const cv = ex.tgs_diag_calls();
+                const cp = Number(cv & 0xffffffffn);
+                const calls = new Uint32Array(getMemoryC().buffer, cp, 6);
+                return {
+                    liveKB: out[6],
+                    peakKB: out[7],
+                    freeKB: out[4],
+                    largestKB: out[5],
+                    blocks: out[2],
+                    freeBlocks: out[3],
+                    allocs: out[1],
+                    scratchBlocks: calls[4],
+                    scratchDepth: calls[5],
+                    memoryMB: Math.round(getMemoryC().buffer.byteLength / 1048576 * 10) / 10,
+                };
+            },
+            heapHist() {
+                const ex = getExportsC();
+                if (!ex || typeof ex.tgs_diag_hist !== 'function') return null;
+                const v = ex.tgs_diag_hist();
+                const ptr = Number(v & 0xffffffffn);
+                const raw = new Uint32Array(getMemoryC().buffer, ptr, 48);
+                const out = [];
+                for (let cls = 0; cls < 24; cls++) {
+                    if (!raw[cls * 2]) continue;
+                    out.push({ cls, count: raw[cls * 2], kb: raw[cls * 2 + 1] });
+                }
+                return out;
+            },
             create(json, px) {
                 const renderer = new TgsRenderC(json, px, px);
                 liveRenderers += 1;
@@ -134,7 +169,7 @@ async function ensureTgsC() {
                     frames: Math.max(1, renderer.frame_count()),
                     render(localFrame, out) {
                         renderer.renderStraight(frameFor('tgs-c', first, localFrame), px, px);
-                        out.set(new Uint8Array(getMemoryC().buffer, renderer.data_ptr(), renderer.data_len()));
+                        out.set(new Uint8Array(getMemoryC().buffer, renderer.data_ptr() >>> 0, renderer.data_len()));
                     },
                     free() {
                         if (freed) return;
