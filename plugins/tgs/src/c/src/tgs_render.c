@@ -10,6 +10,8 @@
 
 #define FRAME_CACHE_BUDGET ((size_t)2 << 20)
 #define FRAME_CACHE_MAX ((size_t)32 << 20)
+#define FRAME_CACHE_SHARED ((size_t)64 << 20)
+#define FRAME_CACHE_MIN ((size_t)256 << 10)
 
 #define RENDER_PI 3.14159265358979323846
 #define RENDER_SQRT_2 1.41421356237309504880
@@ -2158,14 +2160,19 @@ typedef struct {
     size_t cap;
 } RenderFlatBuf;
 
-static RenderFlatBuf g_vert_pool[64];
+#define VERT_POOL_MAX 64
+#define VERT_POOL_BYTES_MAX ((size_t)2 << 20)
+
+static RenderFlatBuf g_vert_pool[VERT_POOL_MAX];
 static size_t g_vert_pool_len;
+static size_t g_vert_pool_bytes;
 
 static RenderFlatBuf vert_pool_take(void)
 {
     RenderFlatBuf b;
     if (g_vert_pool_len > 0) {
         b = g_vert_pool[--g_vert_pool_len];
+        g_vert_pool_bytes -= b.cap * sizeof(double);
         b.len = 0;
         return b;
     }
@@ -2177,8 +2184,13 @@ static RenderFlatBuf vert_pool_take(void)
 
 static void vert_pool_give(RenderFlatBuf b)
 {
-    if (b.cap > 0 && g_vert_pool_len < 64) g_vert_pool[g_vert_pool_len++] = b;
-    else if (b.ptr) tgs_free(b.ptr, b.cap * sizeof(double));
+    size_t sz = b.cap * sizeof(double);
+    if (b.cap > 0 && g_vert_pool_len < VERT_POOL_MAX && g_vert_pool_bytes + sz <= VERT_POOL_BYTES_MAX) {
+        g_vert_pool[g_vert_pool_len++] = b;
+        g_vert_pool_bytes += sz;
+    } else if (b.ptr) {
+        tgs_free(b.ptr, sz);
+    }
 }
 
 static void verts_emit_contour(TgsRenderPathCmds *cmds, const double *flat, size_t nv, size_t ni, size_t no, bool closed)
@@ -2504,14 +2516,19 @@ typedef struct {
     size_t cap;
 } RenderPendingVec;
 
-static RenderPendingVec g_pending_pool[64];
+#define PENDING_POOL_MAX 64
+#define PENDING_POOL_BYTES_MAX ((size_t)2 << 20)
+
+static RenderPendingVec g_pending_pool[PENDING_POOL_MAX];
 static size_t g_pending_pool_len;
+static size_t g_pending_pool_bytes;
 
 static RenderPendingVec pending_pool_take(void)
 {
     RenderPendingVec v;
     if (g_pending_pool_len > 0) {
         v = g_pending_pool[--g_pending_pool_len];
+        g_pending_pool_bytes -= v.cap * sizeof(RenderPendingPaint);
         v.len = 0;
         return v;
     }
@@ -2523,8 +2540,13 @@ static RenderPendingVec pending_pool_take(void)
 
 static void pending_pool_give(RenderPendingVec v)
 {
-    if (g_pending_pool_len < 64) g_pending_pool[g_pending_pool_len++] = v;
-    else if (v.items) tgs_free(v.items, v.cap * sizeof(RenderPendingPaint));
+    size_t sz = v.cap * sizeof(RenderPendingPaint);
+    if (g_pending_pool_len < PENDING_POOL_MAX && g_pending_pool_bytes + sz <= PENDING_POOL_BYTES_MAX) {
+        g_pending_pool[g_pending_pool_len++] = v;
+        g_pending_pool_bytes += sz;
+    } else if (v.items) {
+        tgs_free(v.items, sz);
+    }
 }
 
 static void walk_shape_group(const TgsTypesShape *shapes, size_t shapes_len, double frame,
@@ -3813,6 +3835,8 @@ static void render_comp(TgsRenderInstance *inst, TgsRastPixBuf *dst, const TgsTy
     }
 }
 
+static size_t g_live_render_instances;
+
 TgsRenderInstance *tgs_render_instance_new(const TgsTypesAnimation *anim)
 {
     if (!anim) return 0;
@@ -3830,12 +3854,28 @@ TgsRenderInstance *tgs_render_instance_new(const TgsTypesAnimation *anim)
     inst->ctx->root_frames = frames > 0.0 ? frames : 0.0;
     inst->static_flag = -1;
     inst->frame_cache = -1;
+    g_live_render_instances++;
     return inst;
 }
 
 TgsRenderInstance *tgs_render_instance_new_shared(const TgsTypesAnimation *anim)
 {
     return tgs_render_instance_new(anim);
+}
+
+static void frame_cache_trim(TgsRenderInstance *inst, size_t budget)
+{
+    while (inst->frame_bytes > budget && inst->frame_entries_len > 0) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < inst->frame_entries_len; i++) {
+            if (inst->frame_entries[i].used < inst->frame_entries[oldest].used) oldest = i;
+        }
+        RenderFrameEntry *e = &inst->frame_entries[oldest];
+        inst->frame_bytes -= e->data_len;
+        if (e->data) tgs_free(e->data, e->data_len);
+        inst->frame_entries[oldest] = inst->frame_entries[inst->frame_entries_len - 1];
+        inst->frame_entries_len--;
+    }
 }
 
 bool tgs_render_instance_render_frame(TgsRenderInstance *inst, double frame, uint32_t w, uint32_t h,
@@ -3913,19 +3953,13 @@ void tgs_render_instance_render_frame_into(TgsRenderInstance *inst, TgsRastPixBu
     TgsRenderMat3 base = tgs_render_composition_matrix(inst->anim, w, h);
     render_comp(inst, pix, inst->anim->layers, inst->anim->layers_len, frame, base, 1.0, w, h);
     if (has_sig) {
-        if (dst_len <= inst->frame_budget) {
+        size_t live = g_live_render_instances ? g_live_render_instances : 1;
+        size_t shared = FRAME_CACHE_SHARED / live;
+        if (shared < FRAME_CACHE_MIN) shared = FRAME_CACHE_MIN;
+        size_t budget = inst->frame_budget < shared ? inst->frame_budget : shared;
+        frame_cache_trim(inst, budget > dst_len ? budget - dst_len : 0);
+        if (dst_len <= budget) {
             inst->frame_clock++;
-            while (inst->frame_bytes + dst_len > inst->frame_budget && inst->frame_entries_len > 0) {
-                size_t oldest = 0;
-                for (size_t i = 1; i < inst->frame_entries_len; i++) {
-                    if (inst->frame_entries[i].used < inst->frame_entries[oldest].used) oldest = i;
-                }
-                RenderFrameEntry *e = &inst->frame_entries[oldest];
-                inst->frame_bytes -= e->data_len;
-                if (e->data) tgs_free(e->data, e->data_len);
-                inst->frame_entries[oldest] = inst->frame_entries[inst->frame_entries_len - 1];
-                inst->frame_entries_len--;
-            }
             if (render_vec_reserve((void **)&inst->frame_entries, inst->frame_entries_len,
                                    &inst->frame_entries_cap, sizeof(RenderFrameEntry),
                                    inst->frame_entries_len + 1)) {
@@ -3977,6 +4011,7 @@ void tgs_render_instance_render_frame_into(TgsRenderInstance *inst, TgsRastPixBu
 void tgs_render_instance_free(TgsRenderInstance *inst)
 {
     if (!inst) return;
+    if (g_live_render_instances > 0) g_live_render_instances--;
     if (inst->ctx) tgs_render_frame_ctx_free(inst->ctx);
     if (inst->static_data) tgs_free(inst->static_data, inst->static_len);
     if (inst->frame_plan) tgs_framesig_plan_free(inst->frame_plan);

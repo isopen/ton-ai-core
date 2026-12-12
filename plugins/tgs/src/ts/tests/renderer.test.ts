@@ -308,13 +308,10 @@ describe('renderFrame', () => {
         const c = render({ layers: [shapeLayer(0, [RECT, FILL_RED], { o: { a: 0, k: 0 } })] });
         expect(c.ctx.fills).toEqual([]);
     });
-    it('renders layers with partial opacity through an offscreen buffer', () => {
+    it('applies partial layer opacity per paint without an offscreen buffer', () => {
         const c = render({ layers: [shapeLayer(0, [RECT, FILL_RED], { o: { a: 0, k: 50 } })] });
-        expect(created).toHaveLength(1);
-        expect(created[0].ctx.fills).toEqual(['rgba(255,0,0,1)']);
-        expect(c.ctx.fills).toEqual([]);
-        expect(c.ctx.calls).toContain('drawImage(0,0)');
-        expect(c.ctx.globalAlpha).toBe(0.5);
+        expect(created).toHaveLength(0);
+        expect(c.ctx.fills).toEqual(['rgba(255,0,0,0.5)']);
     });
     it('renders solid layers', () => {
         const c = render({ layers: [{ ind: 0, ty: 1, sc: '#FF0000', sw: 100, sh: 100, ks: {} }] });

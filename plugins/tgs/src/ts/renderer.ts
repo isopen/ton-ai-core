@@ -95,6 +95,14 @@ export function matScaleOf(m: Mat3): number {
     return Math.hypot(m[0] + m[2], m[1] + m[3]) / SQRT_2;
 }
 
+function matIsUniform(m: Mat3): boolean {
+    const sx = Math.hypot(m[0], m[1]);
+    const sy = Math.hypot(m[2], m[3]);
+    const ref = Math.max(1, sx, sy);
+    if (Math.abs(sx - sy) > 1e-6 * ref) return false;
+    return Math.abs(m[0] * m[2] + m[1] * m[3]) <= 1e-6 * ref * ref;
+}
+
 function clamp01(v: number): number {
     return v < 0 ? 0 : v > 1 ? 1 : v;
 }
@@ -1144,14 +1152,17 @@ function addGradientStop(grad: CanvasGradient, off: number, r: number, g: number
     grad.addColorStop(Math.max(0, Math.min(1, off)), `rgba(${cr},${cg},${cb},${ca})`);
 }
 
-function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number): CanvasGradient | null {
+function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number, local = false): CanvasGradient | null {
     const g = paint.shape.gradient;
     if (!g) return null;
-    const matrix = paint.matrix;
     const start = resolveProp(g.startPoint, frame, [0, 0]);
     const end = resolveProp(g.endPoint, frame, [0, 0]);
-    const s = matApply(matrix, toNumber(start[0]), toNumber(start[1]));
-    const e = matApply(matrix, toNumber(end[0]), toNumber(end[1]));
+    const s = local
+        ? [toNumber(start[0]), toNumber(start[1])]
+        : matApply(paint.matrix, toNumber(start[0]), toNumber(start[1]));
+    const e = local
+        ? [toNumber(end[0]), toNumber(end[1])]
+        : matApply(paint.matrix, toNumber(end[0]), toNumber(end[1]));
     let grad: CanvasGradient;
     if (g.type === 2) {
         const r = Math.hypot(e[0] - s[0], e[1] - s[1]);
@@ -1238,18 +1249,113 @@ function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: nu
     return grad;
 }
 
+const localGradientCache = new WeakMap<ParsedShape, { alpha: number; grad: CanvasGradient }>();
+
+function paintGradientLocal(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number): CanvasGradient | null {
+    const g = paint.shape.gradient;
+    if (!g) return null;
+    const cacheable = propIsStatic(g.startPoint) && propIsStatic(g.endPoint) && propIsStatic(g.stops);
+    if (cacheable) {
+        const hit = localGradientCache.get(paint.shape);
+        if (hit && hit.alpha === paint.alpha) return hit.grad;
+    }
+    const grad = paintGradient(ctx, paint, frame, true);
+    if (grad && cacheable) localGradientCache.set(paint.shape, { alpha: paint.alpha, grad });
+    return grad;
+}
+
+function paintFillStyle(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number, local: boolean): void {
+    const grad = local ? paintGradientLocal(ctx, paint, frame) : paintGradient(ctx, paint, frame);
+    ctx.fillStyle = grad || paintColorStyle(paint, frame);
+}
+
+function paintStrokeStyle(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number, local: boolean): void {
+    const grad = local ? paintGradientLocal(ctx, paint, frame) : paintGradient(ctx, paint, frame);
+    ctx.strokeStyle = grad || paintColorStyle(paint, frame);
+}
+
+function applyStrokeProps(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number, scale: number): number {
+    const width = toNumber(resolveProp(paint.shape.strokeWidth, frame, 0)) * scale;
+    if (!(width > 0)) return 0;
+    ctx.lineWidth = width;
+    const lc = paint.shape.lineCap;
+    if (lc != null) ctx.lineCap = (['butt', 'round', 'square'][lc - 1] || 'butt') as CanvasLineCap;
+    const lj = paint.shape.lineJoin;
+    if (lj != null) ctx.lineJoin = (['miter', 'round', 'bevel'][lj - 1] || 'miter') as CanvasLineJoin;
+    if (paint.shape.miterLimit != null) ctx.miterLimit = paint.shape.miterLimit;
+    const dashValues: number[] = [];
+    let dashOffset = 0;
+    if (paint.shape.dashes) {
+        for (const d of paint.shape.dashes) {
+            const v = toNumber(resolveProp(d.value, frame, 0));
+            if (!Number.isFinite(v) || v < 0) {
+                dashValues.length = 0;
+                break;
+            }
+            if (d.name === 'o') dashOffset = v * scale;
+            else dashValues.push(v * scale);
+        }
+    }
+    let pattern: number[] | null = dashValues.length > 0 ? dashValues : null;
+    if (pattern) {
+        let noLength = true;
+        let noGap = true;
+        for (let i = 0; i < pattern.length; i += 2) {
+            if (!vIsZero(pattern[i])) noLength = false;
+            if (!vIsZero(pattern[i + 1])) noGap = false;
+        }
+        if (noLength) return 0;
+        if (noGap) pattern = null;
+    }
+    if (pattern) {
+        ctx.setLineDash(pattern);
+        ctx.lineDashOffset = dashOffset;
+        return 2;
+    }
+    return 1;
+}
+
 function drawPaints(ctx: CanvasRenderingContext2D, paints: PaintRec[], frame: number) {
     for (let i = paints.length - 1; i >= 0; i--) {
         const paint = paints[i];
         const type = paint.shape.type;
+        const isFill = type === 'fill' || type === 'gradientFill';
+        const single = HAS_PATH2D && paint.items.length === 1 && paint.items[0].cmds.length > 0 ? paint.items[0] : null;
+        const uniform = single !== null && matIsUniform(single.matrix);
+        const fast = single !== null && (isFill ? !paint.shape.gradient || uniform : uniform);
+        const m = single ? single.matrix : null;
+        const path = single ? localPath(single.cmds) : null;
 
-        let path: Path2D | null = null;
+        if (fast && m) {
+            if (isFill) {
+                tsProf.fills++;
+                paintFillStyle(ctx, paint, frame, true);
+                ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+                ctx.fill(path!, paint.shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero');
+            } else {
+                tsProf.strokes++;
+                paintStrokeStyle(ctx, paint, frame, true);
+                const dash = applyStrokeProps(ctx, paint, frame, 1);
+                if (dash !== 0) {
+                    ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+                    ctx.stroke(path!);
+                    if (dash === 2) {
+                        ctx.setLineDash([]);
+                        ctx.lineDashOffset = 0;
+                    }
+                }
+            }
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            continue;
+        }
+
+        let combined: Path2D | null = null;
         let drew = false;
         if (HAS_PATH2D) {
-            path = new Path2D();
+            combined = new Path2D();
             for (const it of paint.items) {
                 if (it.cmds.length === 0) continue;
-                path.addPath(localPath(it.cmds), matrixTransform(it.matrix));
+                combined.addPath(localPath(it.cmds), matrixTransform(it.matrix));
                 drew = true;
             }
         } else {
@@ -1261,70 +1367,22 @@ function drawPaints(ctx: CanvasRenderingContext2D, paints: PaintRec[], frame: nu
         }
         if (!drew) continue;
 
-        const isFill = type === 'fill' || type === 'gradientFill';
         if (isFill) {
             tsProf.fills++;
-            const grad = paintGradient(ctx, paint, frame);
-            if (grad) {
-                ctx.fillStyle = grad;
-            } else {
-                ctx.fillStyle = paintColorStyle(paint, frame);
-            }
+            paintFillStyle(ctx, paint, frame, false);
             const rule = paint.shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
-            if (path) ctx.fill(path, rule);
+            if (combined) ctx.fill(combined, rule);
             else ctx.fill(rule);
         } else {
             tsProf.strokes++;
-            const grad = paintGradient(ctx, paint, frame);
-            if (grad) {
-                ctx.strokeStyle = grad;
-            } else {
-                ctx.strokeStyle = paintColorStyle(paint, frame);
-            }
-            const scale = matScaleOf(paint.matrix);
-            const width = toNumber(resolveProp(paint.shape.strokeWidth, frame, 0)) * scale;
-            if (!(width > 0)) continue;
-            ctx.lineWidth = width;
-            const lc = paint.shape.lineCap;
-            if (lc != null) ctx.lineCap = (['butt', 'round', 'square'][lc - 1] || 'butt') as CanvasLineCap;
-            const lj = paint.shape.lineJoin;
-            if (lj != null) ctx.lineJoin = (['miter', 'round', 'bevel'][lj - 1] || 'miter') as CanvasLineJoin;
-            if (paint.shape.miterLimit != null) ctx.miterLimit = paint.shape.miterLimit;
-            const dashValues: number[] = [];
-            let dashOffset = 0;
-            if (paint.shape.dashes) {
-                for (const d of paint.shape.dashes) {
-                    const v = toNumber(resolveProp(d.value, frame, 0));
-                    if (!Number.isFinite(v) || v < 0) {
-                        dashValues.length = 0;
-                        break;
-                    }
-                    if (d.name === 'o') dashOffset = v * scale;
-                    else dashValues.push(v * scale);
-                }
-            }
-            let pattern: number[] | null = dashValues.length > 0 ? dashValues : null;
-            if (pattern) {
-                let noLength = true;
-                let noGap = true;
-                for (let i = 0; i < pattern.length; i += 2) {
-                    if (!vIsZero(pattern[i])) noLength = false;
-                    if (!vIsZero(pattern[i + 1])) noGap = false;
-                }
-                if (noLength) continue;
-                if (noGap) pattern = null;
-            }
-            if (pattern) {
-                ctx.setLineDash(pattern);
-                ctx.lineDashOffset = dashOffset;
-                if (path) ctx.stroke(path);
-                else ctx.stroke();
+            paintStrokeStyle(ctx, paint, frame, false);
+            const dash = applyStrokeProps(ctx, paint, frame, matScaleOf(paint.matrix));
+            if (dash === 0) continue;
+            if (combined) ctx.stroke(combined);
+            else ctx.stroke();
+            if (dash === 2) {
                 ctx.setLineDash([]);
                 ctx.lineDashOffset = 0;
-            } else if (path) {
-                ctx.stroke(path);
-            } else {
-                ctx.stroke();
             }
         }
     }
@@ -1348,11 +1406,11 @@ function releaseWalk(walk: WalkState): void {
     if (walkPool.length < 16) walkPool.push(walk);
 }
 
-function renderShapes(ctx: CanvasRenderingContext2D, shapes: ParsedShape[], frame: number, mat: Mat3) {
+function renderShapes(ctx: CanvasRenderingContext2D, shapes: ParsedShape[], frame: number, mat: Mat3, alpha = 1) {
     const t0 = TS_PROF ? performance.now() : 0;
     const walk = acquireWalk();
     try {
-        walkShapeGroup(shapes, frame, mat, 1, walk, 0);
+        walkShapeGroup(shapes, frame, mat, alpha, walk, 0);
         const t1 = TS_PROF ? performance.now() : 0;
         for (const copy of walk.repeatCopies) renderRepeatCopies(ctx, copy, frame);
         drawPaints(ctx, walk.paints, frame);
@@ -2137,7 +2195,9 @@ function renderLayerInner(
     if (mappedBlend) ctx.globalCompositeOperation = mappedBlend;
     try {
         if (layer.type === LayerType.Shape) {
-            if (vCompare(opacity, 1)) {
+            if (!mappedBlend) {
+                renderShapes(ctx, layer.shapes || [], frame, m, opacity);
+            } else if (vCompare(opacity, 1)) {
                 renderShapes(ctx, layer.shapes || [], frame, m);
             } else {
                 const w = Math.max(1, Math.ceil(clipRect.w));

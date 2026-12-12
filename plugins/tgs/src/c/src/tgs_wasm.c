@@ -183,8 +183,6 @@ typedef struct {
     TgsRenderInstance *inst;
     TgsParserModel *model;
     TgsRastPixBuf pix;
-    uint8_t *straight;
-    size_t straight_len;
 } RenderSlot;
 
 static RenderSlot **slots;
@@ -225,7 +223,6 @@ static void slot_free(uint32_t handle)
     if (slot->inst) tgs_render_instance_free(slot->inst);
     if (slot->model) tgs_parser_model_free(slot->model);
     tgs_rast_pixbuf_free(&slot->pix);
-    if (slot->straight) tgs_free(slot->straight, slot->straight_len);
     tgs_free(slot, sizeof(RenderSlot));
     slots[i] = 0;
 }
@@ -409,17 +406,8 @@ static uint64_t render_straight_raw(uint32_t handle, double frame, uint32_t w, u
     }
     tgs_render_instance_render_frame_into(slot->inst, &slot->pix, frame);
     size_t len = (size_t)slot->pix.width * slot->pix.height * 4;
-    if (slot->straight_len != len) {
-        if (slot->straight) tgs_free(slot->straight, slot->straight_len);
-        slot->straight = (uint8_t *)tgs_malloc(len);
-        slot->straight_len = slot->straight ? len : 0;
-        if (!slot->straight) {
-            set_error("tgs render: bad size", 20);
-            return 0;
-        }
-    }
-    unpremultiply(slot->pix.data, slot->straight, len);
-    return pack((uint32_t)(size_t)slot->straight, (uint32_t)len);
+    unpremultiply(slot->pix.data, slot->pix.data, len);
+    return pack((uint32_t)(size_t)slot->pix.data, (uint32_t)len);
 }
 
 TGS_EXPORT("tgs_render_straight") uint64_t tgs_abi_render_straight(uint32_t handle, double frame, uint32_t w, uint32_t h)

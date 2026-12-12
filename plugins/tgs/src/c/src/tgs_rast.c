@@ -722,13 +722,18 @@ static void polys_push(RastPolys *p, TgsRastPtVec pts, bool closed)
     p->len++;
 }
 
-static TgsRastPtVec g_flat_pool[512];
+#define FLAT_POOL_MAX 512
+#define FLAT_POOL_BYTES_MAX ((size_t)4 << 20)
+
+static TgsRastPtVec g_flat_pool[FLAT_POOL_MAX];
 static size_t g_flat_pool_len;
+static size_t g_flat_pool_bytes;
 
 static TgsRastPtVec flat_take_buf(void)
 {
     if (g_flat_pool_len > 0) {
         TgsRastPtVec v = g_flat_pool[--g_flat_pool_len];
+        g_flat_pool_bytes -= v.cap * sizeof(TgsRastPt);
         v.len = 0;
         return v;
     }
@@ -742,8 +747,10 @@ static TgsRastPtVec flat_take_buf(void)
 static void flat_recycle_buf(TgsRastPtVec v)
 {
     v.len = 0;
-    if (g_flat_pool_len < 512) {
+    size_t sz = v.cap * sizeof(TgsRastPt);
+    if (g_flat_pool_len < FLAT_POOL_MAX && g_flat_pool_bytes + sz <= FLAT_POOL_BYTES_MAX) {
         g_flat_pool[g_flat_pool_len++] = v;
+        g_flat_pool_bytes += sz;
     } else {
         ptvec_free(&v);
     }
@@ -3043,6 +3050,7 @@ typedef struct {
     TgsRastPtVec *free;
     size_t free_len;
     size_t free_cap;
+    size_t free_bytes;
     RastPoly *outlines;
     size_t outlines_len;
     size_t outlines_cap;
@@ -3182,6 +3190,7 @@ static TgsRastPtVec stroke_point_buf(StrokeScratch *s)
 {
     if (s->free_len > 0) {
         TgsRastPtVec v = s->free[--s->free_len];
+        s->free_bytes -= v.cap * sizeof(TgsRastPt);
         v.len = 0;
         return v;
     }
@@ -3192,8 +3201,16 @@ static TgsRastPtVec stroke_point_buf(StrokeScratch *s)
     return v;
 }
 
+#define STROKE_FREE_MAX 256
+#define STROKE_FREE_BYTES_MAX ((size_t)2 << 20)
+
 static void stroke_free_push(StrokeScratch *s, TgsRastPtVec v)
 {
+    size_t sz = v.cap * sizeof(TgsRastPt);
+    if (s->free_len >= STROKE_FREE_MAX || s->free_bytes + sz > STROKE_FREE_BYTES_MAX) {
+        ptvec_free(&v);
+        return;
+    }
     if (s->free_len == s->free_cap) {
         size_t next = s->free_cap ? s->free_cap * 2 : 16;
         TgsRastPtVec *mem = (TgsRastPtVec *)tgs_realloc_sized(s->free, s->free_cap * sizeof(TgsRastPtVec), next * sizeof(TgsRastPtVec));
@@ -3202,6 +3219,7 @@ static void stroke_free_push(StrokeScratch *s, TgsRastPtVec v)
         s->free_cap = next;
     }
     s->free[s->free_len++] = v;
+    s->free_bytes += sz;
 }
 
 static void stroke_outline_push(StrokeScratch *s, TgsRastPtVec pts, bool closed)

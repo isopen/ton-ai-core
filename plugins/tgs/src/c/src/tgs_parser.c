@@ -13,7 +13,10 @@ struct TgsParserModel {
     tgs_arena arena;
     TgsTypesAnimation animation;
     size_t refs;
+    size_t bytes;
 };
+
+#define MODEL_CACHE_BYTES_MAX ((size_t)16 << 20)
 
 typedef struct {
     char *key;
@@ -28,7 +31,8 @@ static struct {
     size_t len;
     size_t cap;
     uint64_t tick;
-} tgs_parser_cache = {10.0, 0, 0, 0, 0};
+    size_t bytes;
+} tgs_parser_cache = {10.0, 0, 0, 0, 0, 0};
 
 static void parser_model_release(TgsParserModel *model)
 {
@@ -73,6 +77,10 @@ static size_t parser_cache_find(const char *key, size_t key_len)
 static void parser_cache_remove(size_t index)
 {
     TgsParserCacheEntry *entry = &tgs_parser_cache.entries[index];
+    if (entry->model) {
+        size_t bytes = entry->model->bytes;
+        tgs_parser_cache.bytes = tgs_parser_cache.bytes >= bytes ? tgs_parser_cache.bytes - bytes : 0;
+    }
     parser_model_release(entry->model);
     if (entry->key) tgs_free(entry->key, entry->key_len ? entry->key_len : 1);
     for (size_t i = index + 1; i < tgs_parser_cache.len; i++) {
@@ -89,6 +97,7 @@ static void parser_cache_clear(void)
         if (entry->key) tgs_free(entry->key, entry->key_len ? entry->key_len : 1);
     }
     tgs_parser_cache.len = 0;
+    tgs_parser_cache.bytes = 0;
 }
 
 static TgsParserModel *parser_cache_peek(const char *key, size_t key_len)
@@ -104,8 +113,13 @@ static bool parser_cache_put(const char *key, size_t key_len, TgsParserModel *mo
     size_t index = parser_cache_find(key, key_len);
     if (index != (size_t)-1) {
         TgsParserCacheEntry *entry = &tgs_parser_cache.entries[index];
+        if (entry->model) {
+            size_t bytes = entry->model->bytes;
+            tgs_parser_cache.bytes = tgs_parser_cache.bytes >= bytes ? tgs_parser_cache.bytes - bytes : 0;
+        }
         parser_model_release(entry->model);
         entry->model = model;
+        tgs_parser_cache.bytes += model->bytes;
         entry->age = ++tgs_parser_cache.tick;
     } else {
         if (tgs_parser_cache.len == tgs_parser_cache.cap) {
@@ -124,10 +138,12 @@ static bool parser_cache_put(const char *key, size_t key_len, TgsParserModel *mo
         entry->key = copy;
         entry->key_len = key_len;
         entry->model = model;
+        tgs_parser_cache.bytes += model->bytes;
         entry->age = ++tgs_parser_cache.tick;
         tgs_parser_cache.len++;
     }
-    while ((double)tgs_parser_cache.len > tgs_parser_cache.size) {
+    while ((double)tgs_parser_cache.len > tgs_parser_cache.size
+        || (tgs_parser_cache.bytes > MODEL_CACHE_BYTES_MAX && tgs_parser_cache.len > 1)) {
         size_t oldest = 0;
         for (size_t i = 1; i < tgs_parser_cache.len; i++) {
             if (tgs_parser_cache.entries[i].age < tgs_parser_cache.entries[oldest].age) oldest = i;
@@ -816,6 +832,7 @@ static TgsParserModel *parser_parse_model(const char *json, size_t len, const Tg
         parser_model_release(model);
         return 0;
     }
+    model->bytes = tgs_arena_bytes(&model->arena);
     if (key) {
         if (!shared) model->refs++;
         if (!parser_cache_put(key, key_len, model) && !shared) model->refs--;
@@ -877,6 +894,7 @@ bool tgs_parser_parse_lex(const char *json, size_t len, const TgsParserOptions *
         parser_model_release(model);
         return false;
     }
+    model->bytes = tgs_arena_bytes(&model->arena);
     if (key && parser_cache_put(key, key_len, model)) return true;
     tgs_parser_model_free(model);
     return true;

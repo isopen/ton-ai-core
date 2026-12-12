@@ -62,6 +62,7 @@ void *tgs_arena_zalloc(tgs_arena *arena, size_t size, size_t align);
 char *tgs_arena_strndup(tgs_arena *arena, const char *src, size_t len);
 void tgs_arena_reset(tgs_arena *arena);
 size_t tgs_arena_block_count(const tgs_arena *arena);
+size_t tgs_arena_bytes(const tgs_arena *arena);
 void tgs_arena_destroy(tgs_arena *arena);
 
 #ifdef __cplusplus

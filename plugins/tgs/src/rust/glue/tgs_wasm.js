@@ -244,7 +244,7 @@ export class TgsRender {
                 }
                 fail('tgs render failed');
             }
-            this._ptr = ptr;
+            this._ptr = ptr >>> 0;
             this._len = wi * hi * 4;
             return;
         }
@@ -264,7 +264,7 @@ export class TgsRender {
 
     data_ptr() {
         this._checkAlive();
-        return this._ptr;
+        return this._ptr >>> 0;
     }
 
     data_len() {

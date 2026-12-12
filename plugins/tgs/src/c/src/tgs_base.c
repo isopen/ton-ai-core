@@ -111,6 +111,15 @@ size_t tgs_arena_block_count(const tgs_arena *arena)
     return n;
 }
 
+size_t tgs_arena_bytes(const tgs_arena *arena)
+{
+    size_t bytes = 0;
+    for (tgs_arena_block *block = arena ? arena->head : 0; block; block = block->next) {
+        bytes += arena_header() + block->cap;
+    }
+    return bytes;
+}
+
 void tgs_arena_reset(tgs_arena *arena)
 {
     tgs_arena_block *block = arena->head;
