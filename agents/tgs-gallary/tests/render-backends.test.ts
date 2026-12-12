@@ -21,7 +21,7 @@ describe('gallery renderer backends', () => {
             'console.log(JSON.stringify({ backends: BACKENDS, tgs: frameFor("tgs", 7, 3), tlottie: frameFor("tlottie", 7, 3) }));',
         ]);
         assert.deepEqual(JSON.parse(stdout), {
-            backends: ['tgs', 'tlottie'],
+            backends: ['tgs', 'tgs-c', 'tgs-ts', 'tgs-ts-gl', 'tlottie'],
             tgs: 10,
             tlottie: 3,
         });
@@ -61,5 +61,28 @@ describe('gallery renderer backends', () => {
         assert.match(text, /loadBackend\(backend\)/);
         assert.match(text, /setBackend\('tgs'\)/);
         assert.match(text, /setBackend\('tlottie'\)/);
+    });
+
+    test('wasm instances are recycled once the last renderer is freed', () => {
+        const text = readFileSync(join(APP_DIR, 'render-backends.js'), 'utf8');
+        assert.match(text, /function afterRendererFree\(\)/);
+        assert.match(text, /if \(liveRenderers > 0\) liveRenderers -= 1;/);
+        assert.match(text, /if \(tgsReady && recycleTgs\(\)\)/);
+        assert.match(text, /if \(tgsCReady && recycleTgsC\(\)\)/);
+        assert.match(text, /RECYCLE_AFTER_RENDERERS = \d+/);
+        assert.match(text, /liveRenderers \+= 1;/);
+        assert.match(text, /renderersSinceRecycle \+= 1;/);
+    });
+
+    test('the wasm glue recycles an idle instance and re-initializes', () => {
+        const stdout = runModule([
+            `import init, { liveCount, recycle } from ${JSON.stringify(pathToFileURL(join(APP_DIR, 'vendor', 'tgs-c', 'tgs_wasm.js')).href)};`,
+            'await init();',
+            'const first = recycle();',
+            'const second = recycle();',
+            'await init();',
+            'console.log(JSON.stringify([first, second, liveCount()]));',
+        ]);
+        assert.deepEqual(JSON.parse(stdout), [true, false, 0]);
     });
 });

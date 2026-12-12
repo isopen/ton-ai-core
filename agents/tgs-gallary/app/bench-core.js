@@ -2,7 +2,17 @@ import { PACKS } from './fixtures/manifest.js';
 import { FPS_MAX, fileLabel, frameRate } from './gallery-core.js';
 import { loadFixtureTimed } from './fixture-loader.js';
 
-export const BACKENDS = ['tgs', 'tlottie'];
+export const BACKENDS = ['tgs', 'tgs-c', 'tgs-ts', 'tgs-ts-gl', 'tlottie'];
+
+export function comparisonPair(backends) {
+    const list = Array.isArray(backends) ? backends.filter((name) => typeof name === 'string' && name) : [];
+    if (list.includes('tgs') && list.includes('tlottie')) return ['tgs', 'tlottie'];
+    if (list.includes('tgs')) {
+        const other = list.find((name) => name !== 'tgs');
+        if (other) return ['tgs', other];
+    }
+    return list.length >= 2 ? [list[0], list[1]] : null;
+}
 
 export const DEFAULT_SIZE = 64;
 export const DEFAULT_FRAMES = 12;

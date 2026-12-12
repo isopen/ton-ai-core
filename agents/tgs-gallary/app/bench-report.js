@@ -11,6 +11,7 @@ import {
     SAMPLE_RENDERS,
     buildFiles,
     countWins,
+    comparisonPair,
     defaultPacks,
     engineFileCost,
     formatMs,
@@ -205,9 +206,17 @@ function alphaParity(rowsA, rowsB) {
 }
 
 export function buildComparison(results, config = {}) {
-    const a = results && results.tgs;
-    const b = results && results.tlottie;
-    if (!a || !b) return null;
+    const available = Object.keys(results || {}).filter((name) => results[name] && Array.isArray(results[name].perFile));
+    const requested = Array.isArray(config && config.backends) && config.backends.length
+        ? config.backends.filter((name) => available.includes(name))
+        : available;
+    const pair = comparisonPair(requested) || (available.length >= 2 ? [available[0], available[1]] : null);
+    if (!pair) return null;
+    const aName = pair[0];
+    const bName = pair[1];
+    const a = results[aName];
+    const b = results[bName];
+    const fasterLabel = (value) => (value === 'tgs' ? aName : value === 'tlottie' ? bName : value);
 
     const selectedMetrics = Array.isArray(config && config.metrics) && config.metrics.length
         ? config.metrics
@@ -260,12 +269,13 @@ export function buildComparison(results, config = {}) {
             winRate: stats.winRate,
             significant: stats.significant,
             tgsAdvantagePct: advantagePct,
-            faster: verdictOf(stats, tgsMs, tlottieMs),
+            faster: fasterLabel(verdictOf(stats, tgsMs, tlottieMs)),
         };
     });
 
     return {
         ...countWins(a.perFile, b.perFile, costOf),
+        backends: [aName, bName],
         comparisonBasis: basisLabel,
         tgsMedianMs,
         tlottieMedianMs,
@@ -273,7 +283,7 @@ export function buildComparison(results, config = {}) {
         tgsTotalMs,
         tlottieTotalMs,
         tgsAdvantagePct: paired.filesCompared ? paired.pairedAdvantagePct : advantage(tgsTotalMs, tlottieTotalMs),
-        faster: verdictOf(paired, tgsTotalMs, tlottieTotalMs),
+        faster: fasterLabel(verdictOf(paired, tgsTotalMs, tlottieTotalMs)),
         paired: {
             filesCompared: paired.filesCompared,
             tgsMs: paired.tgsMs,
@@ -289,7 +299,20 @@ export function buildComparison(results, config = {}) {
         },
         perPack,
         parity: alphaParity(a.perFile, b.perFile),
+        parityPairs: parityPairs(results),
     };
+}
+
+export function parityPairs(results) {
+    const names = Object.keys(results || {}).filter((name) => Array.isArray(results[name].perFile));
+    const out = {};
+    for (let i = 0; i < names.length; i++) {
+        for (let j = i + 1; j < names.length; j++) {
+            const parity = alphaParity(results[names[i]].perFile, results[names[j]].perFile);
+            if (parity) out[names[i] + '|' + names[j]] = parity;
+        }
+    }
+    return out;
 }
 
 export function completedFiles(results) {
@@ -328,6 +351,7 @@ export function makeReport({ runId, source, config, fileCount, results, environm
         completed: completedFiles(results),
         backends: results,
         comparison: buildComparison(results, config),
+        parityPairs: parityPairs(results),
         warnings: Array.isArray(warnings) ? warnings : [],
     };
 }
@@ -350,9 +374,12 @@ export function formatReportSummary(report) {
     const basis = comparison.comparisonBasis || 'parse+render';
     const renderBasis = basis === RENDER_BASIS;
     const basisName = renderBasis ? 'render' : basis === COMPARISON_BASIS ? 'engine' : basis;
+    const pairNames = Array.isArray(comparison.backends) && comparison.backends.length === 2
+        ? comparison.backends
+        : ['tgs', 'tlottie'];
     const pct = Number.isFinite(comparison.tgsAdvantagePct)
-        ? ' · tgs ' + (comparison.tgsAdvantagePct >= 0 ? '+' : '') + comparison.tgsAdvantagePct.toFixed(1)
-            + '% vs tlottie (' + basis + ')'
+        ? ' · ' + pairNames[0] + ' ' + (comparison.tgsAdvantagePct >= 0 ? '+' : '') + comparison.tgsAdvantagePct.toFixed(1)
+            + '% vs ' + pairNames[1] + ' (' + basis + ')'
         : '';
     const renderAdvantage = !renderBasis && Number.isFinite(comparison.renderAdvantagePct)
         ? ' · render ' + formatMs(comparison.tgsMedianMs) + '/' + formatMs(comparison.tlottieMedianMs)
@@ -365,8 +392,8 @@ export function formatReportSummary(report) {
             + '%/' + comparison.parity.p95AlphaDeltaPct.toFixed(1) + '%'
         : '';
     return head
-        + ' · ' + basisName + ' tgs ' + formatMs(comparison.tgsTotalMs)
-        + ' · tlottie ' + formatMs(comparison.tlottieTotalMs)
+        + ' · ' + basisName + ' ' + pairNames[0] + ' ' + formatMs(comparison.tgsTotalMs)
+        + ' · ' + pairNames[1] + ' ' + formatMs(comparison.tlottieTotalMs)
         + ' · faster ' + (comparison.faster || 'n/a')
         + ' · wins ' + comparison.wins + '/' + comparison.losses
         + pct

@@ -110,6 +110,7 @@ describe('bounded monitor report', () => {
         assert.equal(detail.files, 16636);
         assert.equal(detail.durationMs, 449285);
         assert.deepEqual(detail.comparison, {
+            backends: [],
             wins: 7089,
             losses: 8366,
             basis: 'parse+render',

@@ -192,9 +192,17 @@ function PackPicker({ selected, onChange, disabled }) {
     ]);
 }
 
+function backendTitle(name) {
+    if (name === 'tgs') return 'tgs rust-wasm';
+    if (name === 'tgs-c') return 'tgs c11-wasm';
+    if (name === 'tgs-ts') return 'tgs ts';
+    if (name === 'tgs-ts-gl') return 'tgs ts gl';
+    return 'tlottie wasm';
+}
+
 function BackendCard({ name, result }) {
     if (!result) return h('div', { class: 'bench-card idle' }, [
-        h('div', { class: 'bench-card-title' }, name === 'tgs' ? 'tgs wasm' : 'tlottie wasm'),
+        h('div', { class: 'bench-card-title' }, backendTitle(name)),
         h('div', { class: 'muted' }, 'waiting…'),
     ]);
     const s = result.summary;
@@ -203,7 +211,7 @@ function BackendCard({ name, result }) {
         h('span', null, value),
     ]);
     return h('div', { class: 'bench-card' }, [
-        h('div', { class: 'bench-card-title' }, name === 'tgs' ? 'tgs wasm' : 'tlottie wasm'),
+        h('div', { class: 'bench-card-title' }, backendTitle(name)),
         row('WASM init', formatMs(result.initMs)),
         row('shard fetch', formatMs(s.fetch.median)),
         row('gunzip', formatMs(s.unpack.median)),
@@ -257,14 +265,17 @@ function ResultTable({ results }) {
 
 function Comparison({ comparison }) {
     if (!comparison) return null;
-    if (comparison.faster === null) {
+    if (comparison.faster === null || comparison.faster === undefined) {
         return h('div', { class: 'bench-compare' },
             'not enough data · wins ' + comparison.wins + '/' + comparison.losses);
     }
+    const pairNames = Array.isArray(comparison.backends) && comparison.backends.length === 2
+        ? comparison.backends
+        : ['tgs', 'tlottie'];
     const pct = Number.isFinite(comparison.tgsAdvantagePct)
         ? (comparison.tgsAdvantagePct >= 0 ? '+' : '') + comparison.tgsAdvantagePct.toFixed(1) + '%'
         : '—';
-    const text = 'tgs engine ' + pct + ' vs tlottie (' + (comparison.comparisonBasis || 'parse+render') + ')'
+    const text = pairNames[0] + ' engine ' + pct + ' vs ' + pairNames[1] + ' (' + (comparison.comparisonBasis || 'parse+render') + ')'
         + ' · wins ' + comparison.wins + '/' + comparison.losses
         + (comparison.faster === 'tie' ? ' · tie' : ' · faster ' + comparison.faster);
     return h('div', { class: 'bench-compare' }, text);
@@ -280,6 +291,7 @@ export function BenchPage({ mode }) {
     const [perPack, setPerPack] = useState(DEFAULT_PER_PACK);
     const [wholePack, setWholePack] = useState(true);
     const [metrics, setMetrics] = useState([]);
+    const [engines, setEngines] = useState(BACKENDS.slice());
     const [selected, setSelected] = useState(defaultPacks);
     const [running, setRunning] = useState(resumed);
     const [progress, setProgress] = useState(resumed
@@ -333,7 +345,7 @@ export function BenchPage({ mode }) {
                 frames,
                 metrics,
                 phaseRepeats: PHASE_REPEATS,
-                backends: BACKENDS,
+                backends: engines,
                 label: isPacks ? 'packs' : 'all',
                 signal: controller.signal,
             }, {
@@ -390,6 +402,17 @@ export function BenchPage({ mode }) {
                 label: 'per pack', value: perPack, min: 1, max: 500,
                 disabled: running || wholePack, onChange: setPerPack,
             }) : null,
+            h('span', { class: 'muted' }, 'engines'),
+            BACKENDS.map((name) => h('button', {
+                type: 'button',
+                class: engines.includes(name) ? 'pbtn primary' : 'pbtn',
+                disabled: running,
+                onClick: () => setEngines((current) => (
+                    current.includes(name)
+                        ? (current.length > 1 ? current.filter((n) => n !== name) : current)
+                        : current.concat(name)
+                )),
+            }, backendTitle(name))),
             isPacks ? h('span', { class: 'muted' }, 'metrics') : null,
             isPacks ? ['load', 'parse', 'render'].map((metric) => h('button', {
                 type: 'button',
@@ -426,7 +449,7 @@ export function BenchPage({ mode }) {
             })),
         ]) : null,
         error ? h('div', { class: 'bench-error' }, 'error: ' + error) : null,
-        h('div', { class: 'bench-cards' }, BACKENDS.map((name) => h(BackendCard, {
+        h('div', { class: 'bench-cards' }, BACKENDS.filter((name) => engines.includes(name)).map((name) => h(BackendCard, {
             key: name,
             name,
             result: results ? results[name] : null,

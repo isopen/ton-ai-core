@@ -63,10 +63,11 @@ export function fileLabel(pack, sticker, index) {
     return pack + ' ' + String(index + 1).padStart(2, '0');
 }
 
-export function formatMetrics(loadMs, renderMs) {
+export function formatMetrics(loadMs, parseMs, renderMs) {
     const load = Number.isFinite(loadMs) ? Math.max(0, Math.round(loadMs)) : 0;
+    const parse = Number.isFinite(parseMs) && parseMs > 0 ? parseMs.toFixed(2) + ' ms' : '—';
     const render = Number.isFinite(renderMs) && renderMs > 0 ? renderMs.toFixed(2) + ' ms' : '—';
-    return 'load ' + load + ' ms\nrender ' + render;
+    return 'load ' + load + ' ms\nparse ' + parse + '\nrender ' + render;
 }
 
 export function filterFiles(files, query) {

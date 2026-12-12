@@ -828,7 +828,7 @@ describe('benchmark monitoring regressions', () => {
         ]) {
             assert.ok(source.includes(flag), `headless Chrome must not clamp benchmark timers (${flag})`);
         }
-        assert.ok(source.includes('if (registry && (!report || failure))'),
+        assert.ok(source.includes('if (registry && (!report || failure || !finishLanded))'),
             'the CLI only finishes rows whose page died');
         assert.ok(app.includes("globalThis.__TGS_BENCH_CLI_CALL__")
             && app.includes("createBrowserRegistry({ source: 'cli', call: cliCall })"),

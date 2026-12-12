@@ -3,6 +3,8 @@ import { h } from './vendor/atom/jsx-runtime.js';
 import { render } from './vendor/atom/render.js';
 import { useEffect, useRef, useState } from './vendor/atom/hooks.js';
 import { loadBackend } from './render-backends.js';
+import { getBackendInfo } from './backend-info.js';
+import { getTgsTsGlStats } from './render-backends.js';
 import { loadShard, loadFixture } from './fixture-loader.js';
 import { Nav, PacksBench, AllBench } from './bench.js';
 import { installBenchApi } from './bench-api.js';
@@ -108,6 +110,8 @@ const cellObserver = createCellObserver((target, visible) => {
     if (notify) notify(visible);
 });
 
+const OFFSCREEN_RELEASE_MS = 8000;
+
 function EmojiCell(props) {
     const { item, size, pausedAll, backend } = props;
     const px = typeof window !== 'undefined'
@@ -141,6 +145,8 @@ function EmojiCell(props) {
         let frames = 1;
         let srcFps = 60;
         let loadMs = 0;
+        let parseMs = 0;
+        let idleTimer = 0;
 
         const canvas = canvasRef.current;
         if (!canvas) return undefined;
@@ -161,13 +167,20 @@ function EmojiCell(props) {
             frame = want;
 
             const t0 = performance.now();
-            renderer.render(frame % frames, image.data);
-            ctx.putImageData(image, 0, 0);
+            if (renderer.draw) {
+                renderer.draw(ctx, frame % frames);
+            } else {
+                renderer.render(frame % frames, image.data);
+                ctx.putImageData(image, 0, 0);
+            }
             const cost = performance.now() - t0;
             renderMs = renderMs === 0 ? cost : renderMs * 0.85 + cost * 0.15;
             if (now - lastMetrics >= 500) {
                 lastMetrics = now;
-                show(formatMetrics(loadMs, renderMs));
+                const glStats = backend === 'tgs-ts-gl' ? getTgsTsGlStats() : null;
+                show(formatMetrics(loadMs, parseMs, renderMs) + (glStats
+                    ? '\ngl ' + glStats.textureCacheHits + ' hit / ' + glStats.textureCacheMisses + ' miss'
+                    : ''));
             }
         };
 
@@ -178,7 +191,9 @@ function EmojiCell(props) {
                 const startedAt = performance.now();
                 const [driver, json] = await Promise.all([loadBackend(backend), loadFixture(item)]);
                 if (disposed) return;
+                const parseStart = performance.now();
                 renderer = driver.create(json, px);
+                parseMs = performance.now() - parseStart;
                 loadMs = performance.now() - startedAt;
                 if (disposed) {
                     renderer.free();
@@ -199,7 +214,7 @@ function EmojiCell(props) {
                 }
                 if (!hasPixels) {
                     if (!disposed) {
-                        show(formatMetrics(loadMs, 0));
+                        show(formatMetrics(loadMs, parseMs, 0));
                         setStatus('empty');
                     }
                     return;
@@ -210,6 +225,8 @@ function EmojiCell(props) {
                 if (visible && !raf) {
                     last = performance.now();
                     raf = requestAnimationFrame(loop);
+                } else if (!visible && !idleTimer) {
+                    idleTimer = setTimeout(releaseRenderer, OFFSCREEN_RELEASE_MS);
                 }
             } catch (e) {
                 if (!disposed) {
@@ -220,18 +237,40 @@ function EmojiCell(props) {
             }
         };
 
+        const releaseRenderer = () => {
+            idleTimer = 0;
+            if (disposed || visible || !renderer) return;
+            try { renderer.free(); } catch {}
+            renderer = null;
+            started = false;
+            animReady = false;
+            frame = -1;
+            renderMs = 0;
+            image = null;
+            ctx = null;
+            show(formatMetrics(loadMs, parseMs, 0));
+            setStatus('loading');
+        };
+
         const setCellVisible = (value) => {
             if (disposed) return;
             visible = value;
             if (value) {
+                if (idleTimer) {
+                    clearTimeout(idleTimer);
+                    idleTimer = 0;
+                }
                 start();
                 if (animReady && raf === 0) {
                     last = performance.now();
                     raf = requestAnimationFrame(loop);
                 }
-            } else if (raf) {
-                cancelAnimationFrame(raf);
-                raf = 0;
+            } else {
+                if (raf) {
+                    cancelAnimationFrame(raf);
+                    raf = 0;
+                }
+                if (renderer && !idleTimer) idleTimer = setTimeout(releaseRenderer, OFFSCREEN_RELEASE_MS);
             }
         };
 
@@ -241,6 +280,7 @@ function EmojiCell(props) {
 
         return () => {
             disposed = true;
+            if (idleTimer) clearTimeout(idleTimer);
             if (cellObserver) cellObserver.unobserve(canvas);
             if (canvas.__tgsCellVisible === setCellVisible) delete canvas.__tgsCellVisible;
             if (raf) cancelAnimationFrame(raf);
@@ -517,7 +557,22 @@ function App() {
                     type: 'button',
                     class: backend === 'tgs' ? 'pbtn active' : 'pbtn',
                     onClick: () => setBackend('tgs'),
-                }, 'tgs wasm'),
+                }, 'tgs rust-wasm'),
+                h('button', {
+                    type: 'button',
+                    class: backend === 'tgs-c' ? 'pbtn active' : 'pbtn',
+                    onClick: () => setBackend('tgs-c'),
+                }, 'tgs c11-wasm'),
+                h('button', {
+                    type: 'button',
+                    class: backend === 'tgs-ts' ? 'pbtn active' : 'pbtn',
+                    onClick: () => setBackend('tgs-ts'),
+                }, 'tgs ts'),
+                h('button', {
+                    type: 'button',
+                    class: backend === 'tgs-ts-gl' ? 'pbtn active' : 'pbtn',
+                    onClick: () => setBackend('tgs-ts-gl'),
+                }, 'tgs ts gl'),
                 h('button', {
                     type: 'button',
                     class: backend === 'tlottie' ? 'pbtn active' : 'pbtn',
@@ -544,7 +599,8 @@ function App() {
         h('main', { class: 'grid', style: { '--cell': cellSize + 'px' } }, content),
         h(Pager, { page: safePage, total, perPage, onPage: setPage }),
         h('footer', { class: 'foot' },
-            'Click an emoji to pause/resume. Renderer: ' + (backend === 'tgs' ? 'tgs wasm' : 'tlottie wasm')
+            'Click an emoji to pause/resume. Renderer: ' + (backend === 'tgs' ? 'tgs rust-wasm' : backend === 'tgs-c' ? 'tgs c11-wasm' : backend === 'tgs-ts' ? 'tgs ts' : backend === 'tgs-ts-gl' ? 'tgs ts gl' : 'tlottie wasm')
+            + (backend === 'tgs-ts-gl' && getBackendInfo()['tgs-ts-gl']?.glRenderer ? ' (' + getBackendInfo()['tgs-ts-gl'].glRenderer + ')' : '')
             + '. UI on @ton-ai/atom · v' + APP_VERSION + '.'),
     ]);
 }

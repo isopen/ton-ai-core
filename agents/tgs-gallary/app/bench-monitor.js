@@ -1,7 +1,7 @@
 import { h } from './vendor/atom/jsx-runtime.js';
 import { useEffect, useRef, useState } from './vendor/atom/hooks.js';
 import { Nav } from './bench.js';
-import { formatMs } from './bench-core.js';
+import { comparisonPair, formatMs } from './bench-core.js';
 import { createBrowserRegistry, registryMode } from './bench-registry.js';
 
 const POLL_MS = 2000;
@@ -158,8 +158,8 @@ function RunRow({ run, onCancel, onOpen, selected }) {
         ]),
         h('div', { class: 'monitor-time' }, elapsed(run)),
         h('div', { class: 'monitor-metrics' }, [
-            h('div', { class: 'monitor-metric metric-tgs', 'data-label': 'tgs' }, metric(run.tgsMs)),
-            h('div', { class: 'monitor-metric metric-tlottie', 'data-label': 'tlottie' }, metric(run.tlottieMs)),
+            h('div', { class: 'monitor-metric metric-tgs', 'data-label': runPair(run)[0] }, metric(run.tgsMs)),
+            h('div', { class: 'monitor-metric metric-tlottie', 'data-label': runPair(run)[1] }, metric(run.tlottieMs)),
             h('div', { class: 'monitor-metric metric-wins', 'data-label': 'wins' },
                 run.wins === null || run.wins === undefined ? '—' : run.wins + '/' + run.losses),
         ]),
@@ -220,15 +220,20 @@ function backendBlock(item) {
     ]);
 }
 
-function packTable(rows) {
+function runPair(run) {
+    const names = run && run.config && Array.isArray(run.config.backends) ? run.config.backends : [];
+    return comparisonPair(names) || ['tgs', 'tlottie'];
+}
+
+function packTable(rows, pairNames = ['tgs', 'tlottie']) {
     if (!Array.isArray(rows) || rows.length === 0) return null;
     return h('div', { class: 'detail-scroll' }, [
         h('table', { class: 'detail-table' }, [
             h('thead', null, h('tr', null, [
                 h('th', null, 'pack'),
                 h('th', null, 'files'),
-                h('th', null, 'tgs'),
-                h('th', null, 'tlottie'),
+                h('th', null, pairNames[0]),
+                h('th', null, pairNames[1]),
                 h('th', null, 'Δ'),
                 h('th', null, 'faster'),
             ])),
@@ -271,6 +276,9 @@ function ReportDetail({ run, registry, onClose }) {
 
     const config = detail && detail.config && typeof detail.config === 'object' ? detail.config : (run.config || {});
     const comparison = detail && detail.comparison && typeof detail.comparison === 'object' ? detail.comparison : {};
+    const pairNames = Array.isArray(comparison.backends) && comparison.backends.length === 2
+        ? comparison.backends
+        : comparisonPair(Array.isArray(config.backends) ? config.backends : []) || ['tgs', 'tlottie'];
     const env = detail && detail.environment && typeof detail.environment === 'object' ? detail.environment : {};
     const advantage = Number(comparison.tgsAdvantagePct) < 0 ? 'bad' : 'good';
     const wasm = env.wasm && env.wasm.tgs;
@@ -299,14 +307,14 @@ function ReportDetail({ run, registry, onClose }) {
                                 ? '—' : comparison.wins + '/' + comparison.losses),
                             summaryCell('faster', comparison.faster || '—'),
                             summaryCell('engine advantage', pct(comparison.tgsAdvantagePct), advantage),
-                            summaryCell('tgs total', metric(comparison.tgsTotalMs), 'good'),
-                            summaryCell('tlottie total', metric(comparison.tlottieTotalMs), 'bad'),
+                            summaryCell(pairNames[0] + ' total', metric(comparison.tgsTotalMs), 'good'),
+                            summaryCell(pairNames[1] + ' total', metric(comparison.tlottieTotalMs), 'bad'),
                             summaryCell('render', metric(comparison.tgsMedianMs) + ' / ' + metric(comparison.tlottieMedianMs)),
                         ]),
                         h('h4', null, 'Stages (median / p95 / average per file)'),
                         h('div', { class: 'detail-backends' }, (detail.backends || []).map(backendBlock)),
                         h('h4', null, 'By pack' + (Array.isArray(detail.perPack) && detail.perPack.length >= 20 ? ' · top 20' : '')),
-                        packTable(detail.perPack),
+                        packTable(detail.perPack, pairNames),
                         (detail.warnings || []).length
                             ? h('div', { class: 'detail-warnings' }, [
                                 h('h4', null, 'Warnings (' + detail.warnings.length + ')'),

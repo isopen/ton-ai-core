@@ -40,6 +40,7 @@ describe('tgs-gallary mini app', () => {
         assert.ok(text.includes('formatMetrics'), 'must show per-emoji load and render speed');
         assert.ok(text.includes('createCellObserver'), 'must gate animation on viewport visibility');
         assert.ok(text.includes('!visible || !animReady'), 'must not animate offscreen cells');
+        assert.ok(text.includes('releaseRenderer'), 'must release renderers of cells that stay offscreen');
         assert.ok(text.includes('renderSize(size, window.devicePixelRatio)'), 'must scale the backing store for high-DPI screens');
         assert.ok(text.includes('renderer.render(frame % frames, image.data)'), 'must render at the scaled backing size');
         assert.ok(text.includes('FpsMeter'), 'must show the current page frame rate');
@@ -212,13 +213,13 @@ describe('tgs-gallary mini app', () => {
             "const byPack = filterFiles(files, 'cats').map((f) => f.id);",
             "const groups = groupByPack(filterFiles(files, 'cat')).map((g) => [g.pack, g.items.length]);",
             "const labels = [fileLabel('Cats', '🐱', 0), fileLabel('Cats', '', 0), fileLabel('Cats', '', 11)];",
-            "const metrics = [formatMetrics(42.4, 0.304), formatMetrics(0, 0)];",
+            "const metrics = [formatMetrics(42.4, 1.5, 0.304), formatMetrics(0, 0, 0)];",
             "console.log(JSON.stringify([byEmoji, byPack, groups, clampInt('128', 32, 320, 96), clampInt('9999', 32, 320, 96), clampInt('x', 32, 320, 96), labels, metrics, [parseSize('10', 96), parseSize('1000', 96), parseSize('x', 96), parseSize('0', 96), parseSize('1', 96)]]));",
         ]);
         assert.deepEqual(JSON.parse(stdout), [
             ['2'], ['1', '3'], [['Cats', 2]], 128, 320, 96,
             ['🐱', 'Cats 01', 'Cats 12'],
-            ['load 42 ms\nrender 0.30 ms', 'load 0 ms\nrender —'],
+            ['load 42 ms\nparse 1.50 ms\nrender 0.30 ms', 'load 0 ms\nparse —\nrender —'],
             [10, 1000, 96, 96, 1],
         ]);
     });

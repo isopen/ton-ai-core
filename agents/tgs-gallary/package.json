@@ -1,6 +1,6 @@
 {
   "name": "@ton-ai/tgs-gallary",
-  "version": "0.1.62",
+  "version": "0.1.111",
   "description": "Telegram Serverless Mini App gallery rendering TGS fixtures with the @ton-ai/tgs WASM renderer on the ton-ai-core agent + Atom UI",
   "author": "TON AI Core Team",
   "license": "Boost Software License 1.0",

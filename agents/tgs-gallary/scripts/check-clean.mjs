@@ -6,6 +6,7 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const agent = join(root, '..');
 const VENDORED = new Set([
   join(agent, 'app', 'vendor', 'tgs', 'tgs_wasm.js'),
+  join(agent, 'app', 'vendor', 'tgs-c', 'tgs_wasm.js'),
   join(agent, 'app', 'vendor', 'fflate', 'fflate.js'),
 ]);
 

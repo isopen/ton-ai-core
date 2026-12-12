@@ -49,7 +49,7 @@ describe('programmatic benchmark API', () => {
             sampleRenders: 16,
             interleaveChunk: 64,
             phaseRepeats: 5,
-            backends: ['tgs', 'tlottie'],
+            backends: ['tgs', 'tgs-c', 'tgs-ts', 'tgs-ts-gl', 'tlottie'],
             backendOrder: 'auto',
             files: [],
             metrics: [],
@@ -91,7 +91,7 @@ describe('programmatic benchmark API', () => {
             'console.log(JSON.stringify({ empty, filled, untouched: buildEnvironment().wasm.tgs.actual }));',
         ]);
         const result = JSON.parse(stdout);
-        assert.deepEqual(result.empty, { tgs: null, tlottie: null });
+        assert.deepEqual(result.empty, { tgs: null, 'tgs-c': null, 'tgs-ts': null, 'tgs-ts-gl': null, tlottie: null });
         assert.equal(result.filled.tgs.actual, '9afb7e49e0501590');
         assert.equal(result.filled.tgs.match, true);
         assert.equal(result.untouched, '9afb7e49e0501590', 'callers cannot mutate the stored identity');
@@ -272,6 +272,23 @@ describe('programmatic benchmark API', () => {
         assert.ok(result.summary.includes('tgs +33.3% vs tlottie (parse+render)'));
         assert.ok(result.summary.includes('wins 2/0'));
         assert.ok(result.summary.includes('render'));
+    });
+
+    test('compares the two selected engines when tlottie is not part of the run', () => {
+        const stdout = runModule([
+            `import { formatReportSummary, makeReport } from ${JSON.stringify(REPORT)};`,
+            'const row = (file, ms) => ({ file, pack: "P", unpackMs: 1, parseMs: 1, renderMs: ms, totalMs: 1 + ms });',
+            'const mk = (ms) => ({ done: 2, summary: { render: { median: ms }, parse: { median: 1 }, unpack: { median: 1 }, total: { median: 1 + ms } }, perFile: [row("a", ms), row("b", ms)], perPack: [{ pack: "P", files: 2, parse: { median: 1 }, render: { median: ms }, unpack: { median: 1 }, total: { median: 1 + ms } }] });',
+            'const results = { tgs: mk(1), "tgs-c": mk(2) };',
+            'const config = { mode: "packs", px: 64, frames: 12, backends: ["tgs", "tgs-c"], basis: "render", label: "" };',
+            'const report = makeReport({ config, fileCount: 2, results, environment: {}, startedAt: "a", finishedAt: "b", durationMs: 5 });',
+            'console.log(JSON.stringify({ pair: report.comparison.backends, faster: report.comparison.faster, row: report.comparison.perPack[0].faster, summary: formatReportSummary(report) }));',
+        ]);
+        const result = JSON.parse(stdout);
+        assert.deepEqual(result.pair, ['tgs', 'tgs-c']);
+        assert.equal(result.faster, 'tgs');
+        assert.equal(result.row, 'tgs');
+        assert.ok(result.summary.includes('tgs +50.0% vs tgs-c (render)'), result.summary);
     });
 
     test('a single-backend summary shows the total and keeps render separate', () => {

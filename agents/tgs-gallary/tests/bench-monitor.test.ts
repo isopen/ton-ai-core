@@ -555,9 +555,9 @@ describe('cloud benchmark monitor', () => {
         assert.ok(css.includes('min-height: 36px'), 'the cancel control keeps a touch-sized target');
         assert.ok(css.includes('.monitor .nav {'), 'the header navigation wraps instead of overflowing');
         assert.ok(view.includes("class: 'monitor-metrics'"));
-        for (const label of ['tgs', 'tlottie', 'wins']) {
-            assert.ok(view.includes(`'data-label': '${label}'`), label + ' has a mobile label');
-        }
+        assert.ok(view.includes("'data-label': runPair(run)[0]"), 'first engine has a mobile label');
+        assert.ok(view.includes("'data-label': runPair(run)[1]"), 'second engine has a mobile label');
+        assert.ok(view.includes("'data-label': 'wins'"), 'wins has a mobile label');
     });
 
     test('the monitor shows local runs without the init-data error in a plain browser', () => {

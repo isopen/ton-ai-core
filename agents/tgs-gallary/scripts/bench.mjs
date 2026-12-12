@@ -56,7 +56,7 @@ Options:
   --px <n>             render size in pixels (default 64)
   --frames <n>         frames per file, 1..120 (default 12)
   --samples <n>        render repetitions per file (default 16)
-  --backends a,b       subset of tgs,tlottie (default both)
+  --backends a,b       subset of tgs,tgs-c,tgs-ts,tgs-ts-gl,tlottie (default all)
   --backend-order auto|default|reverse
                        execution order (default auto, rotated by run id)
   --basis engine|render
@@ -544,7 +544,11 @@ async function main() {
         });
         if (!report || report.schema !== 'tgs-bench/2') throw new Error('the page returned an invalid benchmark report');
         const warnings = (report.warnings || []).concat(registryWarnings, cdp.diagnostics);
-        const clean = { ...report, warnings };
+        let pageStats = null;
+        try {
+            pageStats = await cdp.evaluate('globalThis.__TGS_BENCH_STATS__ ?? null', { timeout: 5000 });
+        } catch {}
+        const clean = { ...report, warnings, ...(pageStats ? { stats: pageStats } : {}) };
         const json = JSON.stringify(clean, null, opts.pretty ? 2 : 0);
         process.stderr.write('[bench] ' + reportModule.formatReportSummary(clean) + '\n');
         process.stderr.write('[bench] duration ' + Math.round(clean.durationMs) + ' ms\n');

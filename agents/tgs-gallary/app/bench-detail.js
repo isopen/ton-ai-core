@@ -168,6 +168,7 @@ export function makeDetail(report, max = DETAIL_MAX_CHARS) {
         cancelled: Boolean(report.cancelled),
         backends: names.map((name) => backend(name, results[name])),
         comparison: {
+            backends: Array.isArray(comparison.backends) ? comparison.backends.slice(0, 2).map((name) => text(name, 16)) : [],
             wins: number(comparison.wins),
             losses: number(comparison.losses),
             basis: text(comparison.comparisonBasis, 16),

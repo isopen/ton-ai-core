@@ -20,6 +20,7 @@ const coreSrc = join(coreDir, 'src');
 const atomDir = join(root, 'plugins', 'atom');
 const atomSrc = join(atomDir, 'src');
 const tgsWasmDir = join(root, 'plugins', 'tgs', 'src', 'rust', 'wasm');
+const tgsCWasmDir = join(root, 'plugins', 'tgs', 'src', 'c', 'wasm');
 const tlottieUrl = 'https://raw.githubusercontent.com/dkaraush/tlottie/a9164a08318bec7451cb78b79ef1d8660e2f737e/examples/web/tlottie.wasm';
 const tlottieSha256 = '06b84879a0db5a6e629fe5b7367d8285166b54ca5cbf5ec9a9b8fa4a117bb602';
 const fixturesSrc = process.env.TGS_FIXTURES_DIR
@@ -193,6 +194,45 @@ try {
     ].join('\n'));
     console.log(`atom tree synced (${atomRels.length} files + logger stub)`);
 
+    const tgsPkg = JSON.parse(readFileSync(join(root, 'plugins', 'tgs', 'package.json'), 'utf8'));
+    const tgsTsEsm = join(tmp, 'tgs-ts-esm');
+    execFileSync(
+        process.execPath,
+        [
+            resolve(root, 'node_modules', 'typescript', 'bin', 'tsc'),
+            '-p', join(root, 'plugins', 'tgs', 'tsconfig.json'),
+            '--module', 'es2022',
+            '--moduleResolution', 'bundler',
+            '--target', 'es2022',
+            '--outDir', tgsTsEsm,
+            '--declaration', 'false',
+            '--declarationMap', 'false',
+            '--sourceMap', 'false',
+        ],
+        { stdio: 'inherit' },
+    );
+    const tgsTsDest = join(appDir, 'vendor', 'tgs-ts');
+    rmSync(tgsTsDest, { recursive: true, force: true });
+    const tgsTsRels = collectJsFiles(join(tgsTsEsm, 'ts')).filter((rel) => rel !== 'index.js');
+    for (const rel of tgsTsRels) {
+        const body = addJsExtensions(
+            readFileSync(join(tgsTsEsm, 'ts', rel), 'utf8'),
+            join(tgsTsEsm, 'ts', dirname(rel)),
+        );
+        guard(`tgs-ts/${rel}`, body);
+        writeTree(join(tgsTsDest, 'ts'), rel, body, [
+            '// GENERATED from plugins/tgs/src/ts ESM build - do not edit by hand.',
+            `// tgs: ${tgsPkg.name}@${tgsPkg.version}`,
+            '// Regenerate: npm run sync -w @ton-ai/tgs-gallary',
+        ].join('\n'));
+    }
+    writeTree(tgsTsDest, 'rust/wasm.js', [
+        'export function isTgsWasmActive() { return false; }',
+        'export function wasmParseTgs() { return null; }',
+        '',
+    ].join('\n'));
+    console.log(`tgs-ts tree synced (${tgsTsRels.length} files + wasm stub)`);
+
     for (const name of ['tgs_wasm.js', 'tgs_wasm_bg.wasm']) {
         const src = join(tgsWasmDir, name);
         if (!existsSync(src)) {
@@ -200,25 +240,43 @@ try {
             process.exit(1);
         }
     }
+    const tgsCWasmSrc = join(tgsCWasmDir, 'tgs_c_wasm_bg.wasm');
+    if (!existsSync(tgsCWasmSrc)) {
+        console.error(`sync failed: missing ${tgsCWasmSrc} — build the tgs C wasm first`);
+        process.exit(1);
+    }
     const tgsDest = join(appDir, 'vendor', 'tgs');
     rmSync(tgsDest, { recursive: true, force: true });
     mkdirSync(tgsDest, { recursive: true });
     const glue = readFileSync(join(tgsWasmDir, 'tgs_wasm.js'), 'utf8');
-    writeFileSync(join(tgsDest, 'tgs_wasm.js'), [
+    const glueHeader = [
         `// GENERATED from plugins/tgs/src/rust/wasm/tgs_wasm.js@${shaFile(join(tgsWasmDir, 'tgs_wasm.js'))}`,
+        '// Regenerate: npm run sync -w @ton-ai/tgs-gallary',
+    ].join('\n');
+    writeFileSync(join(tgsDest, 'tgs_wasm.js'), [glueHeader, glue].join('\n'));
+    writeFileSync(join(tgsDest, 'tgs_wasm_bg.wasm'), readFileSync(join(tgsWasmDir, 'tgs_wasm_bg.wasm')));
+    const tgsCDest = join(appDir, 'vendor', 'tgs-c');
+    rmSync(tgsCDest, { recursive: true, force: true });
+    mkdirSync(tgsCDest, { recursive: true });
+    writeFileSync(join(tgsCDest, 'tgs_wasm.js'), [
+        `// GENERATED from plugins/tgs/src/rust/wasm/tgs_wasm.js@${shaFile(join(tgsWasmDir, 'tgs_wasm.js'))} + tgs C wasm`,
         '// Regenerate: npm run sync -w @ton-ai/tgs-gallary',
         glue,
     ].join('\n'));
-    writeFileSync(join(tgsDest, 'tgs_wasm_bg.wasm'), readFileSync(join(tgsWasmDir, 'tgs_wasm_bg.wasm')));
+    writeFileSync(join(tgsCDest, 'tgs_wasm_bg.wasm'), readFileSync(tgsCWasmSrc));
     const wasmSha = shaFile(join(tgsWasmDir, 'tgs_wasm_bg.wasm'));
+    const wasmCSha = shaFile(tgsCWasmSrc);
     writeFileSync(join(appDir, 'wasm-identity.js'), [
-        '// GENERATED from plugins/tgs/src/rust/wasm/tgs_wasm_bg.wasm — do not edit by hand.',
+        '// GENERATED from plugins/tgs/src/rust/wasm/tgs_wasm_bg.wasm and plugins/tgs/src/c/wasm/tgs_c_wasm_bg.wasm — do not edit by hand.',
         '// Regenerate: npm run sync -w @ton-ai/tgs-gallary',
         `export const WASM_SHA256 = '${wasmSha}';`,
         `export const WASM_CACHE_KEY = '${wasmSha.slice(0, 12)}';`,
+        `export const WASM_C_SHA256 = '${wasmCSha}';`,
+        `export const WASM_C_CACHE_KEY = '${wasmCSha.slice(0, 12)}';`,
         '',
     ].join('\n'));
     console.log(`tgs wasm vendored (${statSync(join(tgsDest, 'tgs_wasm_bg.wasm')).size} bytes, sha256 ${wasmSha.slice(0, 12)})`);
+    console.log(`tgs C wasm vendored (${statSync(join(tgsCDest, 'tgs_wasm_bg.wasm')).size} bytes, sha256 ${wasmCSha.slice(0, 12)})`);
 
     const tlResponse = await fetch(tlottieUrl);
     if (!tlResponse.ok) {
