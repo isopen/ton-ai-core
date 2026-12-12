@@ -1,4 +1,4 @@
-.PHONY: build build-core build-plugins build-agents clean build-% rebuild-% rebuild-quick-% rebuild-all-% rebuild-gram-browser-wasm install
+.PHONY: build build-core build-plugins build-agents clean build-% rebuild-% rebuild-quick-% rebuild-all-% rebuild-gram-browser-wasm test-crypton-asan test-tgs-miri bench-tgs install
 
 install:
 	npm install --no-audit --no-fund --prefer-offline
@@ -36,6 +36,15 @@ rebuild-all-%:
 
 rebuild-gram-browser-wasm:
 	BUILD_WASM=1 node scripts/run-config.cjs rebuild:quick
+
+test-crypton-asan:
+	plugins/crypton/src/c/test-asan.sh
+
+test-tgs-miri:
+	plugins/tgs/src/rust/test-miri.sh
+
+bench-tgs:
+	cd plugins/tgs/src/rust && cargo run --release --example parse_bench -- tests/fixtures/emoji_wink.json && cargo run --release --example native_render_bench -- tests/fixtures/emoji_wink.tgs
 
 clean:
 	npm run clean -ws --if-present

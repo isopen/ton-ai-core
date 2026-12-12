@@ -1,5 +1,5 @@
 {
-  "enabled": false,
+  "enabled": true,
   "level": "info",
   "noMediaCache": false,
   "noDialogsCache": false,
@@ -126,6 +126,18 @@
       "level": "debug"
     },
     "gram-ui:qr": {
+      "enabled": false,
+      "level": "info"
+    },
+    "gram-ui:stories": {
+      "enabled": true,
+      "level": "info"
+    },
+    "gram-browser:stories": {
+      "enabled": true,
+      "level": "info"
+    },
+    "gram-browser:media": {
       "enabled": true,
       "level": "info"
     }
