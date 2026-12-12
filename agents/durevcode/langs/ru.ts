@@ -141,6 +141,7 @@ export const MODE_SWITCH_FAILED = `${icon('fail')} Не удалось смен�
 export const MODE_SWITCH_GONE = `${icon('fail')} Не удалось сменить режим, сессия исчезла.`;
 export const SETTINGS_RESET_ALL = `${EMOJI.gears} Сбросить всё`;
 export const STOPPED_AGAIN = `${icon('stop')} Остановлено, отправьте задачу заново.`;
+export const FINISHED_AGAIN = `${checkIcon()} Готово, отправьте следующую задачу.`;
 export const TOPIC_RESTORE_FAILED = `${icon('fail')} Не удалось восстановить сессию для этого топика, попробуйте ещё раз.`;
 export const TOPIC_SESSION_CREATE_FAILED = `${icon('fail')} Не удалось создать сессию для этого топика, попробуйте ещё раз.`;
 export const ADMIN_GATE_GENERIC = `${icon('denied')} Менять это могут только админы форума.`;
@@ -221,12 +222,20 @@ export function switchedTo(title: string, tag: string): string {
     return `${checkIcon()} Переключено на <b>${escapeHtml(title)}</b> · ${escapeHtml(tag)}`;
 }
 
+export const SESSION_RESET_CREATE_FAILED = `${icon('fail')} Не удалось создать новую сессию.`;
+export const SESSION_RESET_ATTACH_FAILED = `${icon('fail')} Не удалось подключить новую сессию.`;
+export const NO_SKILLS_LOADED = 'Для этого проекта из .opencode не загружено ни одного скилла.';
+
 export function rateLimitedRetry(waitSec: number | string): string {
     return `${hourglassIcon()} Лимит запросов, повтор примерно через ${waitSec} с — ваш запрос остаётся в очереди.`;
 }
 
 export function promptFailed(errText: string): string {
-    return `${icon('fail')} Запрос не удался: ${errText}`;
+    return `${icon('fail')} Запрос не удался: ${escapeHtml(errText)}`;
+}
+
+export function outputDropped(count: number): string {
+    return `${icon('warn')} ${count} ранних событий потеряно, пока доставка в Telegram была заблокирована.`;
 }
 
 export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
@@ -293,7 +302,7 @@ export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'):
     const raw = text.trim();
     const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\n${engineErrorName(engine)} сказал: ${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} сказал: ${escapeHtml(truncate(raw, 400))}`;
 }
 
 export function mediaUnparsed(label: string): string {

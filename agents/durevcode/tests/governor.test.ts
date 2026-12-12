@@ -190,6 +190,26 @@ describe('telegram chat pacer', () => {
         assert.equal(pacer.backlog(-100), 0, 'the backlog drains with the queue');
     });
 
+    test('a reset does not lose a queued run task', async () => {
+        const t = pacerClock();
+        const pacer = new TelegramChatPacer(t.now, t.sleep, { groupLimit: 10, groupGapMs: 1000 });
+        let markStarted: () => void = () => undefined;
+        const started = new Promise<void>((resolve) => { markStarted = resolve; });
+        let release: () => void = () => undefined;
+        const blocker = new Promise<void>((resolve) => { release = resolve; });
+        const first = pacer.run(-100, 'background', undefined, async () => {
+            markStarted();
+            await blocker;
+            return 'first';
+        });
+        await started;
+        const second = pacer.run(-100, 'background', undefined, async () => 'second');
+        pacer.reset();
+        release();
+        assert.equal(await first, 'first');
+        assert.equal(await second, 'second', 'the queued task still runs after the reset');
+    });
+
     test('an interactive caller overtakes queued background work', async () => {
         const t = pacerClock();
         const pacer = new TelegramChatPacer(t.now, t.sleep, { groupLimit: 10, groupGapMs: 1000 });

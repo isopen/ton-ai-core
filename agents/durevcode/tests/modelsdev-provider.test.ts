@@ -203,10 +203,7 @@ describe('DurevEngine Models Dev provider adapter', () => {
         const prompt = (plugin.sendPrompt as jest.Mock).mock.calls[0][1] as string;
         expect(prompt).toContain('[USER]\nпривет');
         expect(prompt).toContain('tools are executed by DurevEngine, never by OpenCode');
-        expect(plugin.setSessionPermissions).toHaveBeenNthCalledWith(1, 'ses_existing_topic', [
-            { permission: '*', pattern: '*', action: 'deny' },
-        ]);
-        expect(plugin.setSessionPermissions).toHaveBeenNthCalledWith(2, 'ses_existing_topic', []);
+        expect(plugin.setSessionPermissions).toHaveBeenCalledTimes(0);
     });
 
     test('restores the session permission snapshot taken before the deny override', async () => {
@@ -246,6 +243,123 @@ describe('DurevEngine Models Dev provider adapter', () => {
             signal: controller.signal,
         })).rejects.toThrow(/aborted/);
         expect(plugin.setSessionPermissions).toHaveBeenLastCalledWith('ses_existing_topic', snapshot);
+    });
+
+    test('applies in-place text part updates instead of truncating the reply', async () => {
+        const plugin = mockPlugin({
+            readEvents: jest.fn()
+                .mockResolvedValueOnce([])
+                .mockResolvedValueOnce([
+                    { key: 'db:p1', event: { kind: 'text', text: 'Hel', time: 2 } },
+                ])
+                .mockResolvedValueOnce([
+                    { key: 'db:p1', event: { kind: 'text', text: 'Hello', time: 3 } },
+                    { key: 'db:s1', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: 4 } },
+                ]),
+        });
+        const deltas: string[] = [];
+
+        const response = await provider(plugin).chat(
+            [{ role: 'user', content: 'hi' }],
+            {
+                sessionId: 'ses_update',
+                onDelta: (delta) => { if (delta.text) deltas.push(delta.text); },
+            },
+        );
+
+        expect(response.text).toBe('Hello');
+        expect(deltas).toEqual(['Hel', 'lo']);
+    });
+
+    test('pre-existing text parts are not replayed into the reply', async () => {
+        const plugin = mockPlugin({
+            readEvents: jest.fn()
+                .mockResolvedValueOnce([
+                    { key: 'db:old', event: { kind: 'text', text: 'old answer', time: 1 } },
+                ])
+                .mockResolvedValueOnce([
+                    { key: 'db:old', event: { kind: 'text', text: 'old answer extended', time: 2 } },
+                    { key: 'db:new', event: { kind: 'text', text: 'fresh', time: 3 } },
+                    { key: 'step-1', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: 4 } },
+                ]),
+        });
+        const instance = provider(plugin);
+
+        const response = await instance.chat([{ role: 'user', content: 'hi' }], { sessionId: 'ses_pre' });
+
+        expect(response.text).toBe('fresh');
+    });
+
+    test('a timed-out turn interrupts the session and restores the permission snapshot', async () => {
+        const snapshot = [{ permission: 'bash', pattern: '*', action: 'allow' as const }];
+        const plugin = mockPlugin({
+            readEvents: jest.fn(async () => []),
+            getSessionPermissions: jest.fn(async () => snapshot),
+        });
+        const instance = provider(plugin, mockCatalog(), { timeoutMs: 60, inferenceModels: async () => [] });
+
+        await expect(instance.chat([{ role: 'user', content: 'hi' }], { sessionId: 'ses_timeout' }))
+            .rejects.toThrow(/timeout/);
+        expect(plugin.interruptSession).toHaveBeenCalledWith('ses_timeout');
+        expect(plugin.setSessionPermissions).toHaveBeenLastCalledWith('ses_timeout', snapshot);
+    });
+
+    test('a timed-out turn that cannot be interrupted drops the provider session', async () => {
+        const snapshot = [{ permission: 'bash', pattern: '*', action: 'allow' as const }];
+        const plugin = mockPlugin({
+            getSession: jest.fn(async () => null),
+            readEvents: jest.fn(async () => []),
+            getSessionPermissions: jest.fn(async () => snapshot),
+            interruptSession: jest.fn(async () => false),
+            deleteSession: jest.fn(async () => true),
+        });
+        const instance = provider(plugin, mockCatalog(), { timeoutMs: 60, inferenceModels: async () => [] });
+
+        await expect(instance.chat([{ role: 'user', content: 'hi' }], { sessionId: 'ses_timeout_hard' }))
+            .rejects.toThrow(/timeout/);
+        expect(plugin.deleteSession).toHaveBeenCalledWith('ses_temporary');
+        expect(plugin.setSessionPermissions).toHaveBeenLastCalledWith('ses_temporary', [
+            { permission: '*', pattern: '*', action: 'deny' },
+        ]);
+    });
+
+    test('a carried session keeps its original rules after a failed interrupt', async () => {
+        const snapshot = [{ permission: 'bash', pattern: '*', action: 'allow' as const }];
+        const deny = [{ permission: '*', pattern: '*', action: 'deny' as const }];
+        let sends = 0;
+        const plugin = mockPlugin({
+            readEvents: jest.fn(async () => (sends >= 2
+                ? [
+                    { key: 'text-2', event: { kind: 'text', text: 'ok', time: 5 } },
+                    { key: 'step-2', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: 6 } },
+                ]
+                : [])),
+            sendPrompt: jest.fn(async () => {
+                sends += 1;
+                return { admitted: true, busy: false, messageId: `msg_${sends}` };
+            }),
+            getSessionPermissions: jest.fn()
+                .mockResolvedValueOnce(snapshot)
+                .mockResolvedValue(deny),
+            interruptSession: jest.fn(async () => false),
+        });
+        const instance = provider(plugin, mockCatalog(), { timeoutMs: 60, inferenceModels: async () => [] });
+
+        await expect(instance.chat([{ role: 'user', content: 'hi' }], { sessionId: 'ses_carried' }))
+            .rejects.toThrow(/timeout/);
+        const reply = await instance.chat([{ role: 'user', content: 'hi again' }], { sessionId: 'ses_carried' });
+
+        expect(reply.text).toBe('ok');
+        expect(plugin.setSessionPermissions).toHaveBeenLastCalledWith('ses_carried', snapshot);
+    });
+
+    test('a missing session fails before the prompt instead of using a stale model', async () => {
+        const plugin = mockPlugin({ setModel: jest.fn(async () => false) });
+        const instance = provider(plugin);
+
+        await expect(instance.chat([{ role: 'user', content: 'hi' }], { sessionId: 'ses_missing' }))
+            .rejects.toThrow(/session is gone/);
+        expect(plugin.sendPrompt).not.toHaveBeenCalled();
     });
 
     test('a finished turn with reasoning but no text returns the reasoning instead of timing out', async () => {
@@ -347,7 +461,7 @@ describe('DurevEngine Models Dev provider adapter', () => {
             providerID: 'opencode',
         });
         expect(plugin.deleteSession).not.toHaveBeenCalled();
-        expect(plugin.setSessionPermissions).toHaveBeenCalledTimes(2);
+        expect(plugin.setSessionPermissions).toHaveBeenCalledTimes(0);
     });
 
     test('keeps one OpenCode session per DurevEngine session and sends only new messages', async () => {

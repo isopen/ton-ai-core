@@ -106,7 +106,7 @@ describe('auto-continue verification', () => {
                 getModelLimit: async () => null,
                 readContextSnapshot: async () => null,
                 sendPrompt: async (_id: string, text: string) => {
-                    sent.push(text);
+                    sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                     return { admitted: true, busy: false, messageId: 'm1' };
                 },
             });
@@ -140,7 +140,7 @@ describe('auto-continue verification', () => {
             getModelLimit: async () => null,
             readContextSnapshot: async () => null,
             sendPrompt: async (_id: string, text: string) => {
-                sent.push(text);
+                sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: 'm1' };
             },
         });
@@ -164,7 +164,7 @@ describe('auto-continue verification', () => {
             getModelLimit: async () => null,
             readContextSnapshot: async () => null,
             sendPrompt: async (_id: string, text: string) => {
-                sent.push(text);
+                sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: `m${sent.length}` };
             },
         });
@@ -217,7 +217,7 @@ describe('auto-continue verification', () => {
             getModelLimit: async () => null,
             readContextSnapshot: async () => null,
             sendPrompt: async (_id: string, text: string) => {
-                sent.push(text);
+                sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: `m${sent.length}` };
             },
         });
@@ -257,7 +257,7 @@ describe('auto-continue verification', () => {
             getModelLimit: async () => null,
             readContextSnapshot: async () => null,
             sendPrompt: async (_id: string, text: string) => {
-                sent.push(text);
+                sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: `m${sent.length}` };
             },
         });
@@ -298,7 +298,7 @@ test('a new user message re-arms the nudge after a finished turn', async () => {
             getModelLimit: async () => null,
             readContextSnapshot: async () => null,
             sendPrompt: async (_id: string, text: string) => {
-                sent.push(text);
+                sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: `m${sent.length}` };
             },
         });
@@ -415,7 +415,7 @@ test('DurevEngine stale preamble does not close the session after tool rounds', 
         assert.equal(state.turnComplete, true);
         assert.equal(state.answerSinceTool, false);
         assert.equal(state.finalized, false, 'a stale preamble must not end a task that only started');
-        assert.equal(sent.some((text) => text.includes('Stopped, send the task again.')), false);
+        assert.equal(sent.some((text) => text.includes('Done, send the next task.')), false);
     });
 
 test('DurevEngine closes only on a fresh answer after tool rounds', async () => {
@@ -476,7 +476,7 @@ test('a new DurevEngine task does not inherit the previous turn completion', asy
         await update(telegram, state);
         assert.equal(state.finalized, false, 'no stale turn marker may close a freshly sent task');
         assert.equal(state.turnPending, true);
-        assert.equal(sent.some((text) => text.includes('Stopped, send the task again.')), false);
+        assert.equal(sent.some((text) => text.includes('Done, send the next task.')), false);
 
         live.readEvents = async () => [
             { key: 'srv:stop', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: Date.now() } },
@@ -485,7 +485,7 @@ test('a new DurevEngine task does not inherit the previous turn completion', asy
         assert.equal(state.turnComplete, true);
         assert.equal(state.lastText, '', 'a stop without new answer text cannot reuse the previous answer');
         assert.equal(state.finalized, false, 'an empty stop still produces no result and no finish notice');
-        assert.equal(sent.some((text) => text.includes('Stopped, send the task again.')), false);
+        assert.equal(sent.some((text) => text.includes('Done, send the next task.')), false);
 });
 
 test('auto-finish can be switched off', async () => {
@@ -522,7 +522,7 @@ test('manual and auto nudge share one queue path', async () => {
             getModelLimit: async () => null,
             readContextSnapshot: async () => null,
             sendPrompt: async (_id: string, text: string) => {
-                sent.push(text);
+                sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: `m${sent.length}` };
             },
         });
@@ -536,11 +536,15 @@ test('manual and auto nudge share one queue path', async () => {
         await pump.call(agent, telegram, opencode, state);
         assert.deepEqual(sent, ['Continue']);
         assert.equal(state.promptQueue.length, 0);
+        assert.match(state.confirming?.key ?? '', /^[0-9a-f]{16}$/);
         assert.deepEqual(state.confirming, {
             messageId: 'm1',
             text: 'Continue',
             since: state.confirming.since,
             notified: false,
+            lane: { replyTo: null, mention: '', uid: 0, chatId: 1 },
+            key: state.confirming.key,
+            at: state.confirming.at,
         });
     });
 });

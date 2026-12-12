@@ -99,7 +99,7 @@ function stubContended(
     const deleted: string[] = [];
     const opencode = {
         sendPrompt: async (sessionId: string, text: string) => {
-            prompts.push({ sessionId, text });
+            prompts.push({ sessionId, text: text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '') });
             return { admitted: true, busy: false, messageId: `m_${sessionId}` };
         },
         createSession: async () => {
@@ -459,6 +459,23 @@ describe('contended prompts run as parallel subagents', () => {
         assert.ok(note, 'the lane gets a stop confirmation');
     });
 
+    test('/stop routes to the lane subagent instead of the main session', async () => {
+        const agent = makeAgent();
+        const { telegram } = stubTelegram();
+        const fake = stubContended();
+        const state = await attachWatched(agent, telegram);
+        (agent as unknown as { getPlugin: (n: string) => unknown }).getPlugin = () => fake.opencode;
+        await spawnContended(agent, telegram, state, fake, 'dm task', 7);
+        state.laneChatId = 7;
+
+        await (agent as unknown as {
+            dispatchInboxCommand: (t: unknown, o: unknown, s: unknown, text: string, replyTo?: number) => Promise<boolean>;
+        }).dispatchInboxCommand(telegram, fake.opencode, state, '/stop', undefined);
+
+        assert.deepEqual(fake.interrupts, [CHILD_ID], 'the lane subagent is the only interrupted session');
+        assert.notEqual(state.stopping, true, 'the main session keeps running');
+    });
+
     test('the digest turn reply is suppressed, not posted', async () => {
         const agent = makeAgent();
         const stub = stubTelegram();
@@ -542,6 +559,42 @@ describe('contended prompts run as parallel subagents', () => {
         );
     });
 
+    test('a mid-send flood wait keeps the undelivered parts for a retry', async () => {
+        const agent = makeAgent();
+        const stub = stubTelegram();
+        const fake = stubContended();
+        const state = await attachWatched(agent, stub.telegram);
+        const run = await spawnContended(agent, stub.telegram, state, fake, 'dm task', 7);
+        const long = Array.from({ length: 240 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n');
+        let attempts = 0;
+        stub.setSendImpl(async () => {
+            attempts += 1;
+            if (attempts === 2) throw new Error('Telegram API error: Too Many Requests: retry after 1');
+            return { message_id: 700 + attempts };
+        });
+        const before = stub.calls.length;
+        const first = await (agent as unknown as {
+            subagentSend: (t: unknown, r: unknown, text: string) => Promise<{ delivered: number; total: number; remaining?: string }>;
+        }).subagentSend(stub.telegram, run, long);
+
+        assert.equal(first.delivered, 1, 'the prefix goes out before the flood wait');
+        assert.ok(first.total > 1, 'the answer needs several messages');
+        assert.ok(first.remaining && first.remaining.length > 0, 'the undelivered tail is kept for a retry');
+        const firstBatch = stub.calls.slice(before).filter((c) => c.op === 'send');
+        assert.equal(firstBatch.length, 2, 'the flood wait stops the batch after the failed part');
+
+        stub.setSendImpl(async () => ({ message_id: 900 }));
+        const retryBefore = stub.calls.length;
+        const second = await (agent as unknown as {
+            subagentSend: (t: unknown, r: unknown, text: string) => Promise<{ delivered: number; total: number; remaining?: string }>;
+        }).subagentSend(stub.telegram, run, first.remaining as string);
+        const retry = stub.calls.slice(retryBefore).filter((c) => c.op === 'send');
+
+        assert.equal(second.delivered, second.total, 'the retry delivers every remaining part');
+        assert.equal(retry.length, first.total - first.delivered, 'only the tail is sent again');
+        assert.ok(!retry.some((c) => String(c.params.text) === String(firstBatch[0].params.text)), 'the sent prefix is not duplicated');
+    });
+
     test('a subagent inherits the selected model together with its provider', async () => {
         const agent = makeAgent();
         const stub = stubTelegram();
@@ -611,6 +664,7 @@ describe('contended prompts run as parallel subagents', () => {
         const fake = stubContended();
         const state = await attachWatched(agent, stub.telegram);
         const run = await spawnContended(agent, stub.telegram, state, fake, 'dm task', 7);
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => fake.opencode;
         stub.calls.length = 0;
 
         await (agent as unknown as {
@@ -624,6 +678,7 @@ describe('contended prompts run as parallel subagents', () => {
         });
 
         assert.equal(run.finished, true, 'the failed run is not left hanging');
+        assert.deepEqual(fake.interrupts, [CHILD_ID], 'the failed child session is stopped');
         const sends = stub.calls.filter((c) => c.op === 'send');
         assert.ok(
             sends.some((c) => String((c.params as Record<string, unknown>).text).includes('trains on request data')),

@@ -131,6 +131,7 @@ export const MODE_SWITCH_FAILED = `${icon('fail')} Could not switch mode, try ag
 export const MODE_SWITCH_GONE = `${icon('fail')} Could not switch mode, session is gone.`;
 export const SETTINGS_RESET_ALL = `${EMOJI.gears} Reset all`;
 export const STOPPED_AGAIN = `${icon('stop')} Stopped, send the task again.`;
+export const FINISHED_AGAIN = `${checkIcon()} Done, send the next task.`;
 export const TOPIC_RESTORE_FAILED = `${icon('fail')} Could not restore the session for this topic, try again.`;
 export const TOPIC_SESSION_CREATE_FAILED = `${icon('fail')} Could not create a session for this topic, try again.`;
 export const ADMIN_GATE_GENERIC = `${icon('denied')} Only forum admins can change this.`;
@@ -210,12 +211,20 @@ export function switchedTo(title: string, tag: string): string {
     return `${checkIcon()} Switched to <b>${escapeHtml(title)}</b> · ${escapeHtml(tag)}`;
 }
 
+export const SESSION_RESET_CREATE_FAILED = `${icon('fail')} Could not create a fresh session.`;
+export const SESSION_RESET_ATTACH_FAILED = `${icon('fail')} Could not attach the fresh session.`;
+export const NO_SKILLS_LOADED = 'No skills are loaded from .opencode for this project.';
+
 export function rateLimitedRetry(waitSec: number | string): string {
     return `${hourglassIcon()} Rate limited, retry in ~${waitSec}s — your prompt stays queued.`;
 }
 
 export function promptFailed(errText: string): string {
-    return `${icon('fail')} Prompt failed: ${errText}`;
+    return `${icon('fail')} Prompt failed: ${escapeHtml(errText)}`;
+}
+
+export function outputDropped(count: number): string {
+    return `${icon('warn')} ${count} earlier event(s) were dropped while Telegram delivery was blocked.`;
 }
 
 export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
@@ -282,7 +291,7 @@ export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'):
     const raw = text.trim();
     const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\n${engineErrorName(engine)} said: ${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} said: ${escapeHtml(truncate(raw, 400))}`;
 }
 
 export function mediaUnparsed(label: string): string {

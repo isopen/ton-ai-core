@@ -141,6 +141,7 @@ export const MODE_SWITCH_FAILED = `${icon('fail')} 无法切换模式，请重�
 export const MODE_SWITCH_GONE = `${icon('fail')} 无法切换模式，会话已消失。`;
 export const SETTINGS_RESET_ALL = `${EMOJI.gears} 全部重置`;
 export const STOPPED_AGAIN = `${icon('stop')} 已停止，请重新发送任务。`;
+export const FINISHED_AGAIN = `${checkIcon()} 完成，请发送下一个任务。`;
 export const TOPIC_RESTORE_FAILED = `${icon('fail')} 无法为该主题恢复会话，请重试。`;
 export const TOPIC_SESSION_CREATE_FAILED = `${icon('fail')} 无法为该主题创建会话，请重试。`;
 export const ADMIN_GATE_GENERIC = `${icon('denied')} 只有论坛管理员可以更改此项。`;
@@ -220,12 +221,20 @@ export function switchedTo(title: string, tag: string): string {
     return `${checkIcon()} 已切换到 <b>${escapeHtml(title)}</b> · ${escapeHtml(tag)}`;
 }
 
+export const SESSION_RESET_CREATE_FAILED = `${icon('fail')} 无法创建新会话。`;
+export const SESSION_RESET_ATTACH_FAILED = `${icon('fail')} 无法接入新会话。`;
+export const NO_SKILLS_LOADED = '此项目未从 .opencode 加载任何技能。';
+
 export function rateLimitedRetry(waitSec: number | string): string {
     return `${hourglassIcon()} 请求受限，约 ${waitSec} 秒后重试 — 你的请求仍在队列中。`;
 }
 
 export function promptFailed(errText: string): string {
-    return `${icon('fail')} 请求失败：${errText}`;
+    return `${icon('fail')} 请求失败：${escapeHtml(errText)}`;
+}
+
+export function outputDropped(count: number): string {
+    return `${icon('warn')} Telegram 投递受阻期间，${count} 条较早的事件已丢失。`;
 }
 
 export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
@@ -292,7 +301,7 @@ export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'):
     const raw = text.trim();
     const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\n${engineErrorName(engine)} 的回复：${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} 的回复：${escapeHtml(truncate(raw, 400))}`;
 }
 
 export function mediaUnparsed(label: string): string {

@@ -7,6 +7,7 @@ import {
     formatBenchProgress,
     parseBenchProgress,
     readBenchProgress,
+    sharedBenchProgressPath,
 } from '../bench-progress';
 
 describe('durevcode bench progress', () => {
@@ -15,7 +16,10 @@ describe('durevcode bench progress', () => {
         expect(paths[0]).toBe('/tmp/explicit.json');
         expect(paths.some((path) => path.endsWith('tgs-bench-progress-ses_a_b.json'))).toBe(true);
         expect(paths.some((path) => path.endsWith('tgs-bench-progress.json'))).toBe(true);
+        expect(paths[1]).toContain('tgs-bench-progress-ses_a_b.json');
+        expect(paths[2]).toBe(sharedBenchProgressPath());
         expect(new Set(paths).size).toBe(paths.length);
+        expect(benchProgressPaths('', {} as NodeJS.ProcessEnv).some((path) => path.endsWith('tgs-bench-progress.json'))).toBe(true);
     });
 
     test('parses only numeric progress fields', () => {

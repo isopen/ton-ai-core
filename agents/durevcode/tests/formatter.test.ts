@@ -319,6 +319,12 @@ describe('formatter', () => {
         assert.ok(!markdownToTelegramHtml('**bold**').includes('**'));
     });
 
+    test('markdownToTelegramHtml keeps non-word language tags out of the code body', () => {
+        const block = markdownToTelegramHtml('```c++\nint main() {}\n```');
+        assert.ok(block.includes('int main() {}'), 'the code body does not start with the language suffix');
+        assert.ok(!block.includes('++\nint'), 'the ++ from the fence language is not leaked into the code');
+    });
+
     test('markdownToTelegramHtml keeps stars inside code literal', () => {
         assert.equal(markdownToTelegramHtml('`a * b **c**`'), '<code>a * b **c**</code>');
         const block = markdownToTelegramHtml('```\n**x**\n```');

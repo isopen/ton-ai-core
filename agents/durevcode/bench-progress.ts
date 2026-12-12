@@ -17,6 +17,10 @@ function numberValue(value: unknown): number {
     return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
+export function sharedBenchProgressPath(): string {
+    return join(tmpdir(), 'opencode', 'tgs-bench-progress.json');
+}
+
 export function benchProgressPaths(sessionId: string, env: NodeJS.ProcessEnv = process.env): string[] {
     const paths: string[] = [];
     const explicit = String(env.TGS_BENCH_PROGRESS_FILE || '').trim();
@@ -24,7 +28,7 @@ export function benchProgressPaths(sessionId: string, env: NodeJS.ProcessEnv = p
     const dir = join(tmpdir(), 'opencode');
     const safe = String(sessionId || '').replace(/[^A-Za-z0-9_.-]/g, '_');
     if (safe) paths.push(join(dir, `tgs-bench-progress-${safe}.json`));
-    paths.push(join(dir, 'tgs-bench-progress.json'));
+    paths.push(sharedBenchProgressPath());
     return [...new Set(paths)];
 }
 

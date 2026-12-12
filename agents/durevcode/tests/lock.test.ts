@@ -43,6 +43,34 @@ describe('durevcode single-instance lock', () => {
         releaseDurevcodeLock(lock);
     });
 
+    test('a stale release claim is cleaned up on acquire', () => {
+        const path = lockPath();
+        const claim = `${path}.2147483647.1.release`;
+        writeFileSync(claim, JSON.stringify({ pid: 2147483647, startedAt: 1 }));
+        const lock = acquireDurevcodeLock(path);
+        assert.equal(lock.pid, process.pid);
+        assert.equal(existsSync(claim), false, 'the crashed release claim is removed');
+        releaseDurevcodeLock(lock);
+    });
+
+    test('a stale tmp file from a crashed acquire is cleaned up', () => {
+        const path = lockPath();
+        const tmp = `${path}.2147483647.1.0.tmp`;
+        writeFileSync(tmp, JSON.stringify({ pid: 2147483647, startedAt: 1 }));
+        const lock = acquireDurevcodeLock(path);
+        assert.equal(existsSync(tmp), false, 'the crashed acquire tmp is removed');
+        releaseDurevcodeLock(lock);
+    });
+
+    test('a stale takeover file is cleaned up on acquire', () => {
+        const path = lockPath();
+        const stale = `${path}.2147483647.1.stale`;
+        writeFileSync(stale, JSON.stringify({ pid: 2147483647, startedAt: 1 }));
+        const lock = acquireDurevcodeLock(path);
+        assert.equal(existsSync(stale), false, 'the crashed takeover file is removed');
+        releaseDurevcodeLock(lock);
+    });
+
     test('release keeps a foreign lock file', () => {
         const path = lockPath();
         const mine = acquireDurevcodeLock(path);

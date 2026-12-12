@@ -65,6 +65,8 @@ describe('OpenCode inference catalog', () => {
         expect(tokenFromAuthPayload({ providers: { opencode: { key: 'api-key' } } })).toBe('api-key');
         expect(tokenFromAuthPayload({ opencode: { type: 'oauth' } })).toBe('');
         expect(tokenFromAuthPayload({})).toBe('');
+        expect(tokenFromAuthPayload({ anthropic: { key: 'sk-ant-secret' } })).toBe('');
+        expect(tokenFromAuthPayload({ providers: { openai: { access: 'sk-openai-secret' } } })).toBe('');
     });
 
     test('merges inference models over local ones and keeps local-only models', () => {

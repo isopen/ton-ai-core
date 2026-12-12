@@ -160,12 +160,7 @@ export function tokenFromAuthPayload(payload: unknown): string {
         if (token) return token;
     }
     if (record.providers && typeof record.providers === 'object' && !Array.isArray(record.providers)) {
-        const nested = tokenFromAuthPayload(record.providers);
-        if (nested) return nested;
-    }
-    for (const value of Object.values(record)) {
-        const token = tokenFromCredentialValue(value);
-        if (token) return token;
+        return tokenFromAuthPayload(record.providers);
     }
     return '';
 }

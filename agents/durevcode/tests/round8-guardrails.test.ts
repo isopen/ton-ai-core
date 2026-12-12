@@ -184,6 +184,99 @@ describe('round-8 guardrails', () => {
         assert.equal(sends.some((t) => t.includes('free text fits single questions only')), false, 'single restored question must resolve by text');
     });
 
+    test('a restored question keeps its author binding and skips a duplicate card', async () => {
+        const agent = makeAgent();
+        const { stub, sends } = telegramStub();
+        (agent as unknown as { persisted: Record<string, unknown> }).persisted['ses_round8_restore_author'] = {
+            threadId: 77,
+            lastSeen: Date.now(),
+            questMsgs: [{ msgId: 4243, reqId: 'req_round8_author', questions: ['Approve deploy?'], authorUid: 42 }],
+        };
+        const session = { ...BASE_SESSION, id: 'ses_round8_restore_author' };
+        const state = await attach(agent, stub, session);
+        const internals = agent as unknown as {
+            questReplies: Map<number, { sessionId: string; reqId: string; questions: Array<{ question: string; options: string[]; multiple: boolean }>; authorUid?: number }>;
+            knownQuestions: string[];
+            answerQuestionText: (t: unknown, o: unknown, s: State, r: unknown, x: string) => Promise<void>;
+        };
+        const ref = internals.questReplies.get(4243);
+        assert.ok(ref, 'question ref restored');
+        assert.equal(ref.authorUid, 42, 'author binding survives the restart');
+        assert.equal(state.laneUserId, 0);
+        assert.ok((state.knownQuestions as string[]).includes('req_round8_author'), 'the restored card is not posted twice');
+        const replies: Array<Array<string[]>> = [];
+        const opencode = {
+            replyQuestion: async (_sid: string, _req: string, answers: Array<string[]>) => {
+                replies.push(answers);
+                return true;
+            },
+        };
+        state.laneUserId = 99;
+        await internals.answerQuestionText(stub, opencode, state, ref, 'yes');
+        assert.deepEqual(replies, [], 'a non-author cannot answer the restored question');
+        assert.ok(sends.length > 0, 'the non-author gets a rejection notice');
+        state.laneUserId = 42;
+        await internals.answerQuestionText(stub, opencode, state, ref, 'yes');
+        assert.deepEqual(replies, [[['yes']]], 'the author can still answer');
+    });
+
+    test('poll voters survive a persisted restore', async () => {
+        const agent = makeAgent();
+        const { stub } = telegramStub();
+        (agent as unknown as { persisted: Record<string, unknown> }).persisted['ses_round8_poll'] = {
+            threadId: 77,
+            lastSeen: Date.now(),
+            questMsgs: [{
+                msgId: 4244,
+                reqId: 'req_round8_poll',
+                questions: ['Pick one?'],
+                pollId: 'poll_round8',
+                pollLabels: ['Alpha', 'Beta'],
+                finToken: '1',
+                votersTracked: true,
+                voters: [[42, [1]]],
+            }],
+        };
+        await attach(agent, stub, { ...BASE_SESSION, id: 'ses_round8_poll' });
+        const internals = agent as unknown as {
+            questPolls: Map<string, { votersTracked?: boolean; voters?: Map<number, number[]> }>;
+            pollVoteLabels: (ref: unknown) => string[];
+        };
+        const poll = internals.questPolls.get('poll_round8');
+        assert.ok(poll, 'poll ref restored');
+        assert.equal(poll.votersTracked, true, 'filtered voting survives the restart');
+        assert.deepEqual(poll.voters?.get(42), [1], 'the allowed voter is restored');
+        assert.deepEqual(internals.pollVoteLabels(poll), ['Beta'], 'restored votes resolve without aggregate data');
+    });
+
+    test('a restricted poll falls back to aggregate votes when tracking was lost', async () => {
+        const agent = makeAgent({ allowedUsers: [42] });
+        const { stub } = telegramStub();
+        (agent as unknown as { persisted: Record<string, unknown> }).persisted['ses_round8_poll_lost'] = {
+            threadId: 77,
+            lastSeen: Date.now(),
+            questMsgs: [{
+                msgId: 4245,
+                reqId: 'req_round8_poll_lost',
+                questions: ['Pick one?'],
+                pollId: 'poll_round8_lost',
+                pollLabels: ['Alpha', 'Beta'],
+                finToken: '1',
+                votersTracked: true,
+                votes: [2, 1],
+            }],
+        };
+        await attach(agent, stub, { ...BASE_SESSION, id: 'ses_round8_poll_lost' });
+        const internals = agent as unknown as {
+            questPolls: Map<string, { votersTracked?: boolean; votes?: number[] }>;
+            pollVoteLabels: (ref: unknown) => string[];
+        };
+        const poll = internals.questPolls.get('poll_round8_lost');
+        assert.ok(poll, 'poll ref restored');
+        assert.notEqual(poll.votersTracked, true, 'tracking is disabled when no voters survived');
+        assert.deepEqual(internals.pollVoteLabels(poll), ['Alpha'], 'aggregate counts resolve the poll');
+    });
+
     test('persisted snapshot caps long signatures and question texts', async () => {
         const agent = makeAgent();
         const { stub } = telegramStub();
@@ -425,7 +518,7 @@ describe('round-8 guardrails', () => {
             pumpPrompts: (t: unknown, o: unknown, s: State) => Promise<void>;
         }).pumpPrompts(stub, {
             sendPrompt: async (_id: string, text: string) => {
-                prompts.push(text);
+                prompts.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: 'm1' };
             },
         }, state);
@@ -607,7 +700,7 @@ describe('round-8 guardrails', () => {
             pumpPrompts: (t: unknown, o: unknown, s: State) => Promise<void>;
         }).pumpPrompts(stub, {
             sendPrompt: async (sessionId: string, text: string) => {
-                prompts.push(`${sessionId}:${text}`);
+                prompts.push(`${sessionId}:${text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '')}`);
                 return { admitted: true, busy: false, messageId: 'm1' };
             },
         }, state);
@@ -647,7 +740,7 @@ describe('round-8 guardrails', () => {
             pumpPrompts: (t: unknown, o: unknown, s: State) => Promise<void>;
         }).pumpPrompts(stub, {
             sendPrompt: async (_id: string, text: string) => {
-                prompts.push(text);
+                prompts.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
                 return { admitted: true, busy: false, messageId: 'm1' };
             },
         }, state);

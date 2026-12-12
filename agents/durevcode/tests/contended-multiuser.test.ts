@@ -81,7 +81,7 @@ function stubContended(mainBusy = false) {
     const created: string[] = [];
     const opencode = {
         sendPrompt: async (sessionId: string, text: string) => {
-            prompts.push({ sessionId, text });
+            prompts.push({ sessionId, text: text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '') });
             if (mainBusy && sessionId === SESSION.id) return { admitted: true, busy: true };
             return { admitted: true, busy: false, messageId: `m_${sessionId}` };
         },

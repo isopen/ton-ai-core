@@ -37,6 +37,7 @@ const POLL_INTERVAL_MS = 120;
 const DEFAULT_PROVIDER_TIMEOUT_MS = 180000;
 const FINISH_GRACE_MS = 600;
 const BRIDGE_SETTLE_MS = 150;
+const BRIDGE_CALLS_WAIT_MS = 700;
 const DENY_OPENCODE_TOOLS: SessionPermissionRule[] = [
     { permission: '*', pattern: '*', action: 'deny' },
 ];
@@ -48,60 +49,101 @@ interface TurnLockMarker {
     rules: SessionPermissionRule[] | null;
 }
 
-function turnLockDir(): string {
-    return process.env.DUREVCODE_TURN_LOCK_DIR || join(homedir(), '.local', 'share', 'durevcode', 'turn-locks');
+function turnLockFallbackDir(): string {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+    return join(tmpdir(), `durevcode-turn-locks-${uid}`);
 }
 
-function turnLockPath(sessionId: string): string {
-    return join(turnLockDir(), `${safeBridgeName(sessionId)}.json`);
+function turnLockDirs(): string[] {
+    const explicit = (process.env.DUREVCODE_TURN_LOCK_DIR || '').trim();
+    if (explicit) return [explicit, turnLockFallbackDir()];
+    const primary = join(homedir(), '.local', 'share', 'durevcode', 'turn-locks');
+    const fallback = turnLockFallbackDir();
+    return primary === fallback ? [primary] : [primary, fallback];
 }
 
-async function writeTurnLock(sessionId: string, rules: SessionPermissionRule[] | null): Promise<void> {
-    try {
-        const dir = turnLockDir();
-        await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-        const marker: TurnLockMarker = { sessionId, pid: process.pid, at: Date.now(), rules };
-        await fs.writeFile(turnLockPath(sessionId), JSON.stringify(marker), { mode: 0o600 });
-    } catch {
+function turnLockRepairDirs(): string[] {
+    const legacy = join(tmpdir(), 'durevcode-turn-locks');
+    return [...new Set([...turnLockDirs(), legacy])];
+}
+
+function turnLockPath(dir: string, sessionId: string): string {
+    return join(dir, `${safeBridgeName(sessionId)}.json`);
+}
+
+async function writeTurnLock(sessionId: string, rules: SessionPermissionRule[] | null): Promise<boolean> {
+    const marker: TurnLockMarker = { sessionId, pid: process.pid, at: Date.now(), rules };
+    for (const dir of turnLockDirs()) {
+        try {
+            await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+            await fs.writeFile(turnLockPath(dir, sessionId), JSON.stringify(marker), { mode: 0o600 });
+            return true;
+        } catch {
+        }
     }
+    return false;
 }
 
 async function clearTurnLock(sessionId: string): Promise<void> {
-    await fs.rm(turnLockPath(sessionId), { force: true }).catch(() => undefined);
+    for (const dir of turnLockRepairDirs()) {
+        await fs.rm(turnLockPath(dir, sessionId), { force: true }).catch(() => undefined);
+    }
+}
+
+function isDenyAllRules(rules: SessionPermissionRule[] | null): boolean {
+    return rules !== null && rules.length === 1
+        && rules[0].permission === '*' && rules[0].pattern === '*' && rules[0].action === 'deny';
+}
+
+function isDenyOnlyRules(rules: SessionPermissionRule[] | null): boolean {
+    return rules !== null && rules.length > 0 && rules.every((rule) => rule.action === 'deny');
+}
+
+async function readOwnTurnLockRules(sessionId: string): Promise<SessionPermissionRule[] | null> {
+    for (const dir of turnLockRepairDirs()) {
+        try {
+            const raw = JSON.parse(await fs.readFile(turnLockPath(dir, sessionId), 'utf8')) as Partial<TurnLockMarker>;
+            if (raw.pid !== process.pid) continue;
+            if (Array.isArray(raw.rules)) return raw.rules as SessionPermissionRule[];
+        } catch {
+        }
+    }
+    return null;
 }
 
 async function repairStaleTurnLocks(transport: PermissionTransport): Promise<void> {
-    const dir = turnLockDir();
-    let names: string[];
-    try {
-        names = await fs.readdir(dir);
-    } catch {
-        return;
-    }
-    for (const name of names) {
-        if (!name.endsWith('.json')) continue;
-        const path = join(dir, name);
-        let marker: TurnLockMarker | null = null;
+    for (const dir of turnLockRepairDirs()) {
+        let names: string[];
         try {
-            const raw = JSON.parse(await fs.readFile(path, 'utf8')) as Partial<TurnLockMarker>;
-            if (typeof raw.sessionId !== 'string' || !raw.sessionId) continue;
-            marker = {
-                sessionId: raw.sessionId,
-                pid: typeof raw.pid === 'number' ? raw.pid : 0,
-                at: typeof raw.at === 'number' ? raw.at : 0,
-                rules: Array.isArray(raw.rules) ? raw.rules : null,
-            };
+            names = await fs.readdir(dir);
         } catch {
             continue;
         }
-        const alive = marker.pid > 0 && isPidAlive(marker.pid);
-        if (alive) continue;
-        try {
-            if (typeof transport.setSessionPermissions === 'function') {
-                await transport.setSessionPermissions(marker.sessionId, marker.rules ?? []);
+        for (const name of names) {
+            if (!name.endsWith('.json')) continue;
+            const path = join(dir, name);
+            let marker: TurnLockMarker | null = null;
+            try {
+                const raw = JSON.parse(await fs.readFile(path, 'utf8')) as Partial<TurnLockMarker>;
+                if (typeof raw.sessionId !== 'string' || !raw.sessionId) continue;
+                marker = {
+                    sessionId: raw.sessionId,
+                    pid: typeof raw.pid === 'number' ? raw.pid : 0,
+                    at: typeof raw.at === 'number' ? raw.at : 0,
+                    rules: Array.isArray(raw.rules) ? raw.rules : null,
+                };
+            } catch {
+                continue;
             }
-            await fs.rm(path, { force: true });
-        } catch {
+            const alive = marker.pid > 0 && isPidAlive(marker.pid);
+            if (alive) continue;
+            try {
+                if (typeof transport.setSessionPermissions === 'function') {
+                    await transport.setSessionPermissions(marker.sessionId, marker.rules ?? []);
+                }
+                await fs.rm(path, { force: true });
+            } catch {
+            }
         }
     }
 }
@@ -272,7 +314,7 @@ async function readProviderSessionUsage(
 
 async function consumeBridgeCalls(sessionId: string, turnId: string): Promise<ProviderToolCall[]> {    await ensureBridgeDir().catch(() => undefined);
     const path = bridgePaths(sessionId).calls;
-    const attempts = Math.max(20, Math.ceil(2500 / Math.max(10, BRIDGE_SETTLE_MS / 5)));
+    const attempts = Math.max(4, Math.ceil(BRIDGE_CALLS_WAIT_MS / Math.max(10, BRIDGE_SETTLE_MS / 5)));
     let calls: ProviderToolCall[] = [];
     for (let attempt = 0; attempt < attempts; attempt += 1) {
         let raw = '';
@@ -319,7 +361,6 @@ async function consumeBridgeCalls(sessionId: string, turnId: string): Promise<Pr
             await fs.rm(path, { force: true }).catch(() => undefined);
             return calls;
         }
-        if (!raw && attempt >= 4) return [];
         await sleepAbort(Math.ceil(BRIDGE_SETTLE_MS / 5));
     }
     if (calls.length > 0) await fs.rm(path, { force: true }).catch(() => undefined);
@@ -583,7 +624,8 @@ export function createModelsDevProvider(
 
     async function waitForReply(
         sessionId: string,
-        seenKeys: Set<string>,
+        seenTimes: Map<string, number>,
+        preKeys: Set<string>,
         signal: AbortSignal | undefined,
         timeoutMs: number,
         onDelta: ProviderChatOptions['onDelta'],
@@ -591,23 +633,39 @@ export function createModelsDevProvider(
         const deadline = Date.now() + timeoutMs;
         let finishedAt = 0;
         let finishReason = '';
-        let text = '';
         let reasoning = '';
         let emittedReasoning = '';
         let tokensIn = 0;
         let tokensOut = 0;
         let cost = 0;
+        const textParts: string[] = [];
+        const textIndex = new Map<string, number>();
+        const applyText = (key: string, next: string): string => {
+            const index = textIndex.get(key);
+            if (index === undefined) {
+                textIndex.set(key, textParts.length);
+                textParts.push(next);
+                return next;
+            }
+            const previous = textParts[index];
+            textParts[index] = next;
+            if (next === previous) return '';
+            if (next.startsWith(previous)) return next.slice(previous.length);
+            return '';
+        };
 
         for (;;) {
             if (signal?.aborted) throw new Error('aborted');
-            const pairs: SessionEvent[] = await transport.readEvents(sessionId, 200);
+            const pairs: SessionEvent[] = await transport.readEvents(sessionId, 500);
             let finished = false;
             for (const { key, event } of pairs) {
-                if (seenKeys.has(key)) continue;
-                seenKeys.add(key);
+                if (preKeys.has(key)) continue;
+                const known = seenTimes.get(key);
+                if (known !== undefined && known >= event.time) continue;
+                seenTimes.set(key, event.time);
                 if (event.kind === 'text' && event.text) {
-                    text += event.text;
-                    if (onDelta) await onDelta({ text: event.text });
+                    const delta = applyText(key, event.text);
+                    if (delta && onDelta) await onDelta({ text: delta });
                 } else if (event.kind === 'reasoning' && event.text) {
                     if (event.delta) {
                         reasoning += event.text;
@@ -616,7 +674,7 @@ export function createModelsDevProvider(
                         const next = event.text;
                         const delta = next.startsWith(emittedReasoning)
                             ? next.slice(emittedReasoning.length)
-                            : next;
+                            : '';
                         reasoning = next;
                         emittedReasoning = next;
                         if (delta && onDelta) await onDelta({ reasoning: delta });
@@ -634,12 +692,12 @@ export function createModelsDevProvider(
                 }
             }
             if (finished && finishedAt === 0) finishedAt = Date.now();
-            if (finishedAt > 0 && (text.trim() || Date.now() - finishedAt >= FINISH_GRACE_MS)) break;
+            if (finishedAt > 0 && (textParts.join('').trim() || Date.now() - finishedAt >= FINISH_GRACE_MS)) break;
             if (finishedAt === 0 && Date.now() >= deadline) throw new Error('chat failed: opencode prompt timeout');
             await sleepAbort(POLL_INTERVAL_MS, signal);
         }
         return {
-            text,
+            text: textParts.join(''),
             ...(reasoning ? { reasoning } : {}),
             calls: [],
             usage: { in: tokensIn, out: tokensOut },
@@ -767,7 +825,9 @@ export function createModelsDevProvider(
             const promptMessages = messages.slice(start);
 
             let interrupted = false;
+            let settled = false;
             let restoreRules: SessionPermissionRule[] | null = null;
+            let permissionSnapshotReady = false;
             const turnId = randomUUID();
             const tools = chatOptions.tools || [];
             let supportsTools = true;
@@ -807,28 +867,45 @@ export function createModelsDevProvider(
                     const permissions = transport as PermissionTransport;
                     if (typeof permissions.getSessionPermissions === 'function') {
                         restoreRules = await permissions.getSessionPermissions(sessionId);
+                        permissionSnapshotReady = restoreRules !== null;
                     }
                 } catch {
                     restoreRules = null;
+                    permissionSnapshotReady = false;
                 }
-                await writeTurnLock(sessionId, restoreRules);
-                try {
-                    await transport.setSessionPermissions(sessionId, DENY_OPENCODE_TOOLS);
-                } catch (error) {
-                    throw new Error(`chat failed: cannot lock OpenCode tools (${error instanceof Error ? error.message : String(error)})`);
+                if (permissionSnapshotReady && isDenyOnlyRules(restoreRules) && !isDenyAllRules(restoreRules)) {
+                    const markerRules = await readOwnTurnLockRules(sessionId);
+                    if (markerRules !== null && !isDenyOnlyRules(markerRules)) restoreRules = markerRules;
+                } else if (permissionSnapshotReady && isDenyAllRules(restoreRules)) {
+                    const markerRules = await readOwnTurnLockRules(sessionId);
+                    if (markerRules !== null && !isDenyAllRules(markerRules)) restoreRules = markerRules;
                 }
-                await transport.setModel(sessionId, {
+                if (!(await writeTurnLock(sessionId, restoreRules))) {
+                    throw new Error('chat failed: cannot write the turn lock');
+                }
+                if (permissionSnapshotReady) {
+                    try {
+                        await transport.setSessionPermissions(sessionId, DENY_OPENCODE_TOOLS);
+                    } catch (error) {
+                        throw new Error(`chat failed: cannot lock OpenCode tools (${error instanceof Error ? error.message : String(error)})`);
+                    }
+                }
+                const modelApplied = await transport.setModel(sessionId, {
                     id: ref.id,
                     providerID: ref.providerID,
                     ...(ref.variant ? { variant: ref.variant } : {}),
                 });
+                if (modelApplied === false) throw new Error('chat failed: session is gone');
                 if (useBridge) await writeBridgeConfig(sessionId, turnId, tools);
-                let seenKeys = new Set<string>();
+                let seenTimes = new Map<string, number>();
+                let preKeys = new Set<string>();
                 try {
-                    const before = await transport.readEvents(sessionId, 200);
-                    seenKeys = new Set(before.map((pair) => pair.key));
+                    const before = await transport.readEvents(sessionId, 500);
+                    seenTimes = new Map(before.map((pair) => [pair.key, pair.event.time]));
+                    preKeys = new Set(before.map((pair) => pair.key));
                 } catch {
-                    seenKeys = new Set();
+                    seenTimes = new Map();
+                    preKeys = new Set();
                 }
                 const receipt = await transport.sendPrompt(
                     sessionId,
@@ -851,16 +928,19 @@ export function createModelsDevProvider(
                 }
                 let reply = await waitForReply(
                     sessionId,
-                    seenKeys,
+                    seenTimes,
+                    preKeys,
                     chatOptions.signal,
                     options.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS,
                     forwardDelta,
                 );
+                settled = true;
                 const cacheUsage = await readProviderSessionUsage(transport, sessionId);
                 if (cacheUsage.reasoning !== undefined || cacheUsage.cacheRead !== undefined || cacheUsage.cacheWrite !== undefined) {
                     reply = { ...reply, usage: { ...reply.usage, ...cacheUsage } };
                 }
                 const calls = useBridge ? await consumeBridgeCalls(sessionId, turnId) : [];
+                if (persistent) settled = true;
                 const flushed = textFilter?.flush() ?? '';
                 if (flushed) {
                     visibleText += flushed;
@@ -881,27 +961,65 @@ export function createModelsDevProvider(
                 }
                 return { ...reply, calls };
             } catch (error) {
-                if (chatOptions.signal?.aborted && !interrupted) {
+                if (!interrupted) {
                     interrupted = true;
                     try {
-                        await transport.interruptSession(sessionId);
+                        const stopped = await transport.interruptSession(sessionId);
+                        if (stopped === false) interrupted = false;
                     } catch {
+                        interrupted = false;
                     }
                 }
                 throw error;
             } finally {
                 await clearBridgeFiles(sessionId);
+                const canRestore = settled || interrupted;
                 let restored = true;
-                if (persistent) {
-                    try {
-                        await transport.setSessionPermissions(sessionId, restoreRules ?? []);
-                    } catch {
+                if (persistent && permissionSnapshotReady && restoreRules !== null) {
+                    const discard = !settled && !carried;
+                    if (discard) {
                         restored = false;
+                        if (typeof transport.deleteSession === 'function') {
+                            let removed = false;
+                            try {
+                                await transport.deleteSession(sessionId);
+                                removed = true;
+                            } catch {
+                                removed = false;
+                            }
+                            if (removed) {
+                                const sessions = await loadProviderSessions();
+                                let changed = false;
+                                for (const [key, entry] of sessions) {
+                                    if (entry.sessionId === sessionId) {
+                                        sessions.delete(key);
+                                        changed = true;
+                                    }
+                                }
+                                if (changed) await persistProviderSessions();
+                                await clearTurnLock(sessionId);
+                                restored = true;
+                            } else {
+                                console.warn(`Durevcode provider session ${sessionId} could not be deleted after a failed turn; keeping its map entry and turn lock.`);
+                            }
+                        }
+                    } else if (canRestore) {
+                        try {
+                            await transport.setSessionPermissions(sessionId, restoreRules);
+                        } catch {
+                            restored = false;
+                        }
+                    } else {
+                        restored = false;
+                        console.warn(
+                            `Durevcode carried provider session ${sessionId} was not restored after an interrupted turn; ` +
+                                'keeping deny rules until the next repair.',
+                        );
                     }
                 }
                 if (restored) await clearTurnLock(sessionId);
                 if (!persistent) {
-                    if (!chatOptions.signal?.aborted) {
+                    if (!settled && !interrupted && !chatOptions.signal?.aborted) {
                         try {
                             await transport.interruptSession(sessionId);
                         } catch {

@@ -170,25 +170,55 @@ export class TelegramChatPacer {
         }
     }
 
-    private async enqueue(key: string, chatId: number | string, priority: ChatPacerPriority, method?: ChatMutationClass): Promise<void> {
+    async run<T>(
+        chatId: number | string,
+        priority: ChatPacerPriority,
+        method: ChatMutationClass | undefined,
+        task: () => Promise<T>,
+    ): Promise<T> {
+        const key = this.key(chatId);
+        if (!key) return task();
+        this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+        try {
+            if (priority === 'background') await this.acquireBackground(key, chatId);
+            else this.interactiveWaiting.set(key, (this.interactiveWaiting.get(key) ?? 0) + 1);
+            const result = await this.enqueue(key, chatId, priority, method, task);
+            return result as T;
+        } finally {
+            if (priority === 'background') this.releaseBackground(key);
+            else this.releaseInteractive(key);
+            const left = (this.pending.get(key) ?? 1) - 1;
+            if (left > 0) this.pending.set(key, left);
+            else this.pending.delete(key);
+        }
+    }
+
+    private async enqueue<T>(
+        key: string,
+        chatId: number | string,
+        priority: ChatPacerPriority,
+        method?: ChatMutationClass,
+        task?: () => Promise<T>,
+    ): Promise<T | void> {
         const generation = this.generation;
         const previous = this.queues.get(key) ?? Promise.resolve();
         const run = previous.then(async () => {
             for (;;) {
-                if (generation !== this.generation) return;
+                if (generation !== this.generation) return task ? task() : undefined;
                 const delay = this.delayMs(chatId, priority, method);
                 if (delay <= 0) break;
                 await this.sleep(delay);
             }
-            if (generation !== this.generation) return;
+            if (generation !== this.generation) return task ? task() : undefined;
             const now = this.now();
             this.record(key, method, now);
             if ((this.penalties.get(key) ?? 0) <= now) this.penalties.delete(key);
+            if (task) return task();
         });
         const tail = run.then(() => undefined, () => undefined);
         this.queues.set(key, tail);
         try {
-            await run;
+            return await run;
         } finally {
             if (this.queues.get(key) === tail) this.queues.delete(key);
         }

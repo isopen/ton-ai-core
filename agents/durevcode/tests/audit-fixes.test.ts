@@ -2,7 +2,7 @@ import { strict as assert } from 'assert';
 import { DurevcodeAgent, DurevcodeConfig } from '../agent';
 import { markdownToTelegramHtml } from '../formatter';
 
-function makeAgent(): DurevcodeAgent {
+function makeAgent(over: Record<string, unknown> = {}): DurevcodeAgent {
     const config = {
         name: 'durevcode-audit',
         plugins: {},
@@ -17,6 +17,7 @@ function makeAgent(): DurevcodeAgent {
             statePath: '/tmp/durevcode-audit-state.json',
             pollMs: 1000,
             idleSec: 90,
+            ...over,
         },
     } as unknown as DurevcodeConfig;
     return new DurevcodeAgent(config);
@@ -58,9 +59,42 @@ describe('durevcode audit fixes', () => {
         assert.equal(firstId, 101, 'the first delivered message id is preserved');
     });
 
+    test('a native child waiting on a permission stays active', async () => {
+        const agent = makeAgent() as unknown as {
+            nativeSubagentRunning: (opencode: unknown, row: unknown) => Promise<boolean>;
+        };
+        const old = Date.now() - 31 * 60 * 1000;
+        const row = { id: 'ses_child', parent_id: 'ses_parent', time_updated: old };
+        const pending = {
+            readEvents: async () => [{
+                key: 'p1',
+                event: { kind: 'tool', tool: 'bash', status: 'pending', summary: 'make rebuild', output: '', time: old },
+            }],
+        };
+        assert.equal(await agent.nativeSubagentRunning(pending, row), true, 'a pending tool is still an active child');
+        const stopped = {
+            readEvents: async () => [{
+                key: 's1',
+                event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: old },
+            }],
+        };
+        assert.equal(await agent.nativeSubagentRunning(stopped, row), false, 'a stop step ends the child');
+    });
+
     test('markdownToTelegramHtml strips private-use placeholder injection', () => {
         const html = markdownToTelegramHtml('A\uE000C99\uE000B\uE000Z');
         assert.equal(html.includes('<code>'), false, 'no injected code tag');
         assert.equal(html, 'AC99BZ', 'marker chars stripped, text preserved');
+    });
+
+    test('a member of a bot-chat group is not an administrator', async () => {
+        const agent = makeAgent({ botChatId: -1001234567890 }) as unknown as {
+            isForumAdmin: (tg: unknown, id: number) => Promise<boolean>;
+        };
+        const telegram = {
+            getChatMember: async () => ({ status: 'member', user: { id: 42 } }),
+            getChat: async () => ({ id: -1001234567890, type: 'supergroup' }),
+        };
+        assert.equal(await agent.isForumAdmin(telegram, 42), false, 'group membership must not grant admin');
     });
 });

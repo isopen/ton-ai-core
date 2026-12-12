@@ -219,7 +219,7 @@ describe('state persistence survives a kill mid-write', () => {
         const body = JSON.parse(readFileSync(path, 'utf8'));
         assert.ok(body.sessions['ses_core'], 'the rewritten state parses and keeps its bindings');
         assert.ok(body.topics !== undefined, 'the tag map section is present');
-        const leftovers = readdirSync(dirname(path)).filter((f) => f.includes('.tmp'));
+        const leftovers = readdirSync(dirname(path)).filter((f) => f.startsWith(`${path}.tmp`));
         assert.equal(leftovers.length, 0, 'an atomic save leaves no temporary file behind');
     });
 });

@@ -362,7 +362,7 @@ export function markdownToTelegramHtml(text: string): string {
     const source = text.replace(/[\uE000-\uF8FF]/g, '');
     const blocks: Array<{ code: string; lang: string }> = [];
     const codes: string[] = [];
-    let body = source.replace(/```(\w*)\n?([\s\S]*?)```/g, (_match: string, lang: string, code: string): string => {
+    let body = source.replace(/```([^\s`]*)[^\n]*\n?([\s\S]*?)```/g, (_match: string, lang: string, code: string): string => {
         blocks.push({ code: code ?? '', lang: lang ?? '' });
         return `\uE000B${blocks.length - 1}\uE000`;
     });
@@ -790,6 +790,7 @@ function closingTags(stack: ReadonlyArray<{ name: string }>): string {
 
 export function toolStateIcon(state: string): string {
     if (state === 'ok') return toolIcon('ok');
+    if (state === 'stopped') return icon('stop');
     return toolIcon(toToolState(state));
 }
 

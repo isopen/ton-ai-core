@@ -87,7 +87,7 @@ function livePlugin(sent: string[]): Record<string, unknown> {
         getModelLimit: async () => null,
         readContextSnapshot: async () => null,
         sendPrompt: async (_id: string, text: string) => {
-            sent.push(text);
+            sent.push(text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, ''));
             return { admitted: true, busy: false, messageId: 'msg_auto01' };
         },
     };
@@ -267,6 +267,26 @@ test('does not nudge while a live tool is still running', async () => {
             lastText: '',
             lastEditAt: 0,
             startedAt: Date.now(),
+            failCount: 0,
+        };
+        await tick(agent, telegram, state);
+        assert.deepEqual((agent as unknown as { __sent: string[] }).__sent, []);
+    });
+
+    test('does not nudge while a live tool runs past the five minute window', async () => {
+        const agent = makeAgent();
+        (agent as unknown as { __sent: string[] }).__sent = [];
+        const telegram = stubTelegram();
+        const state = await attach(agent, telegram);
+        prime(state, 61_000);
+        state.liveTool = {
+            key: 'srv:m1:0',
+            messageId: 5,
+            event: { kind: 'tool', tool: 'bash', summary: 'bench', status: 'running', time: Date.now() },
+            done: false,
+            lastText: '',
+            lastEditAt: 0,
+            startedAt: Date.now() - 7 * 60_000,
             failCount: 0,
         };
         await tick(agent, telegram, state);

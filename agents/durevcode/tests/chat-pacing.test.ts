@@ -121,6 +121,30 @@ function decorate(agent: DurevcodeAgent, telegram: unknown): void {
 }
 
 describe('telegram chat pacing in the agent', () => {
+    test('a newer card edit supersedes an older queued edit to the same message', async () => {
+        const agent = makeAgent();
+        const clock = pacingClock();
+        withPacer(agent, clock, { groupLimit: 10, groupGapMs: 1000 });
+        const { telegram, sent } = telegramStub();
+        decorate(agent, telegram);
+        const edit = (text: string): Promise<unknown> => (agent as unknown as {
+            interactiveEditMessageText: (t: unknown, params: unknown) => Promise<unknown>;
+        }).interactiveEditMessageText(telegram, {
+            chat_id: -100,
+            message_id: 5,
+            text,
+            parse_mode: 'HTML',
+        });
+
+        const first = edit('old card');
+        const second = edit('new card');
+        await Promise.all([first, second]);
+
+        const edits = sent.filter((entry) => entry.method === 'edit');
+        assert.equal(edits.length, 1, 'the two edits coalesce into one paced call');
+        assert.ok(String(edits[0].params.text).includes('new card'), 'the latest content wins');
+    });
+
     test('send and edit calls to one chat are spaced by the pacer', async () => {
         const agent = makeAgent();
         const clock = pacingClock();
@@ -157,10 +181,10 @@ describe('telegram chat pacing in the agent', () => {
             attachSession: (t: unknown, s: unknown, ...rest: unknown[]) => Promise<{ threadId: number | null }>;
         }).attachSession(telegram, SESSION, 601, undefined, undefined, false);
         const priorities: Array<string | undefined> = [];
-        const originalWait = pacer.wait.bind(pacer);
-        pacer.wait = async (chatId, priority, method) => {
+        const originalRun = pacer.run.bind(pacer);
+        pacer.run = async (chatId, priority, method, task) => {
             priorities.push(priority);
-            return originalWait(chatId, priority, method);
+            return originalRun(chatId, priority, method, task);
         };
         sent.length = 0;
         await (agent as unknown as {

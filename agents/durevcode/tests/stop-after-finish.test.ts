@@ -1,5 +1,6 @@
 import { strict as assert } from 'assert';
 import { DurevcodeAgent } from '../agent';
+import * as enPack from '../langs/en';
 
 const SESSION = {
     id: 'ses_stop01',
@@ -309,7 +310,7 @@ test('auto-finish announces the stop so the user knows the session closed', asyn
             updateSession: (t: unknown, s: unknown) => Promise<void>;
         }).updateSession(telegram, state);
 
-        const notices = calls.filter((c) => c.text.includes('Stopped, send the task again'));
+        const notices = calls.filter((c) => c.text.includes(enPack.FINISHED_AGAIN));
         assert.equal(notices.length, 1, 'auto-finish must announce the close exactly once');
         assert.equal(state.finalized, true);
     });

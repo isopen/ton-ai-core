@@ -942,7 +942,7 @@ function stubOpencode() {
             return null;
         },
         sendPrompt: async (sessionId: string, text: string) => {
-            prompts.push({ sessionId, text });
+            prompts.push({ sessionId, text: text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '') });
             if (promptImpl) return promptImpl(sessionId, text);
             return { admitted: true, busy: false };
         },
@@ -1333,6 +1333,71 @@ describe('durevcode forum control', () => {
         assert.deepEqual(edits, [], 'the hand-made topic name must survive ticks');
     });
 
+    test('a persisted prompt queue is restored with its lane attribution', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        (agent as unknown as { persisted: Record<string, unknown> }).persisted[SESSION.id] = {
+            threadId: 8,
+            contextMessageId: null,
+            pinnedThreadId: 8,
+            lastSeen: Date.now(),
+            promptQueue: ['survive me'],
+            promptLane: [{ replyTo: 77, mention: '', uid: 42, chatId: 1 }],
+        };
+        const state = await attachWatched(agent, telegram) as unknown as {
+            promptQueue: string[];
+            turnPending: boolean;
+        };
+
+        assert.deepEqual(state.promptQueue, ['survive me'], 'the queued prompt is restored');
+        assert.equal(state.turnPending, true, 'the restored prompt keeps the session busy');
+        const lane = (agent as unknown as { promptLane: Map<string, Array<{ replyTo: number | null }>> }).promptLane.get(SESSION.id);
+        assert.equal(lane?.[0]?.replyTo, 77, 'the prompt keeps its reply target');
+    });
+
+    test('a restored queue ignores older copies of the same prompt text', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        (state as unknown as { promptQueue: string[] }).promptQueue = ['repeat me'];
+        (state as unknown as { promptQueueAt: number[] }).promptQueueAt = [10_000];
+        (agent as unknown as { promptLane: Map<string, unknown> }).promptLane.set(SESSION.id, [{ replyTo: null, mention: '', uid: 42, chatId: 1 }]);
+        const drop = (agent as unknown as {
+            dropQueueEchoes: (s: unknown, events: unknown[], since?: number) => void;
+        }).dropQueueEchoes.bind(agent);
+
+        drop(state, [
+            { key: 'old', event: { kind: 'user', text: 'repeat me', time: 100 } },
+        ], 10_000);
+        assert.deepEqual((state as unknown as { promptQueue: string[] }).promptQueue, ['repeat me'], 'an old identical prompt does not swallow the new one');
+
+        drop(state, [
+            { key: 'new', event: { kind: 'user', text: 'repeat me', time: 12_000 } },
+        ], 10_000);
+        assert.deepEqual((state as unknown as { promptQueue: string[] }).promptQueue, [], 'the prompt sent after the enqueue is pruned');
+
+        (state as unknown as { promptQueue: string[] }).promptQueue = ['repeat me'];
+        (state as unknown as { promptQueueAt: number[] }).promptQueueAt = [];
+        (agent as unknown as { promptLane: Map<string, unknown> }).promptLane.set(SESSION.id, [{ replyTo: null, mention: '', uid: 42, chatId: 1 }]);
+        drop(state, [
+            { key: 'legacy', event: { kind: 'user', text: 'repeat me', time: 12_000 } },
+        ], 10_000);
+        assert.deepEqual((state as unknown as { promptQueue: string[] }).promptQueue, ['repeat me'], 'legacy prompts without a timestamp are kept');
+    });
+
+    test('the same inbound message cannot enqueue a prompt twice', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        const enqueue = (agent as unknown as {
+            enqueuePrompt: (s: unknown, text: string, lane?: number | null, key?: string) => void;
+        }).enqueuePrompt.bind(agent);
+
+        enqueue(state, 'one task', null, '1:77');
+        enqueue(state, 'one task', null, '1:77');
+        assert.deepEqual((state as unknown as { promptQueue: string[] }).promptQueue, ['one task'], 'a retried update is ignored');
+    });
+
     test('pump sends queued prompt silently', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls } = stubTelegram();
@@ -1372,6 +1437,20 @@ describe('durevcode forum control', () => {
         now += 9000;
         await agent.pumpPrompts(telegram, fake.opencode, state);
         assert.deepEqual(state.promptQueue, []);
+    });
+
+    test('an unadmitted prompt is reported and dropped instead of silently lost', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = stubOpencode();
+        fake.setPromptImpl(async () => ({ admitted: false, busy: false }));
+        const state = await attachWatched(agent, telegram);
+        await agent.handleInbound(telegram, fake.opencode, inboundMsg({}, now));
+        await agent.pumpPrompts(telegram, fake.opencode, state);
+
+        assert.deepEqual(state.promptQueue, [], 'the prompt leaves the queue');
+        const notice = calls.filter((c) => c.op === 'send').pop() as { params: Record<string, unknown> };
+        assert.ok(String(notice.params.text).includes('Prompt failed'), 'the user hears about the dropped prompt');
     });
 
     test('transient prompt failure stays queued with backoff instead of dropping', async () => {
@@ -3046,7 +3125,7 @@ describe('durevcode forum control', () => {
         assert.ok(!text.includes('another task'), 'children of other sessions stay out of this card');
         const markup = card.params.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
         assert.deepEqual(markup.inline_keyboard, [[{
-            text: enPack.SUBAGENT_STOP_BUTTON,
+            text: `${enPack.SUBAGENT_STOP_BUTTON} · child1`,
             callback_data: 'substop:ses_child1',
         }]], 'an engine child gets a stop button without a continue action');
     });
@@ -3068,6 +3147,50 @@ describe('durevcode forum control', () => {
         await agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_id: 4605, text: '/subagents' }, now));
         const notice = calls.filter((c) => c.op === 'send').pop() as { params: Record<string, unknown> };
         assert.ok(String(notice.params.text).includes(enPack.SUBAGENTS_EMPTY), 'a stale child is not reported as active');
+    });
+
+    test('a running engine child is stopped without stopping the main session', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as { stoppedByUser: boolean };
+        const fake = stubOpencode();
+        fake.setSessions([{
+            ...SESSION,
+            id: 'ses_child_run',
+            parent_id: SESSION.id,
+            title: 'running child',
+            time_created: now - 60_000,
+            time_updated: now - 5_000,
+        }]);
+
+        await (agent as unknown as {
+            stopActiveTarget: (t: unknown, o: unknown, s: unknown) => Promise<void>;
+        }).stopActiveTarget(telegram, fake.opencode, state);
+
+        assert.deepEqual(fake.interrupts, ['ses_child_run'], 'the running child is interrupted');
+        assert.equal(state.stoppedByUser, false, 'the main session keeps running');
+    });
+
+    test('a stale engine child does not swallow the main session stop', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as { stoppedByUser: boolean };
+        const fake = stubOpencode();
+        fake.setSessions([{
+            ...SESSION,
+            id: 'ses_child_old',
+            parent_id: SESSION.id,
+            title: 'finished long ago',
+            time_created: now - 3_600_000,
+            time_updated: now - 31 * 60 * 1000,
+        }]);
+
+        await (agent as unknown as {
+            stopActiveTarget: (t: unknown, o: unknown, s: unknown) => Promise<void>;
+        }).stopActiveTarget(telegram, fake.opencode, state);
+
+        assert.ok(!fake.interrupts.includes('ses_child_old'), 'the finished engine child is not interrupted');
+        assert.equal(state.stoppedByUser, true, 'the main session is stopped instead');
     });
 
     test('the stop button interrupts an engine child session', async () => {
@@ -3133,6 +3256,103 @@ describe('durevcode forum control', () => {
             calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes(enPack.SUBAGENT_STOPPED)),
             'the lane confirms the stop',
         );
+    });
+
+    test('a settled callback keeps the callback chat as its lane', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as Record<string, unknown>;
+        const fake = stubOpencode();
+        state.laneChatId = null;
+        state.finalized = true;
+        let seenLane: unknown;
+        (agent as unknown as { handleCallbackInner: (...args: unknown[]) => Promise<void> }).handleCallbackInner = async () => {
+            seenLane = state.laneChatId;
+        };
+        await (agent as unknown as {
+            handleCallback: (t: unknown, o: unknown, q: unknown) => Promise<void>;
+        }).handleCallback(telegram, fake.opencode, {
+            id: 'cb_lane_settled',
+            from: { id: 42, is_bot: false, first_name: 'Owner' },
+            message: { message_id: 900, chat: { id: 7, type: 'private' }, message_thread_id: state.threadId },
+            data: 'noop',
+        });
+
+        assert.equal(seenLane, 7, 'the callback body runs in the callback chat');
+        assert.equal(state.laneChatId, 7, 'a settled session keeps the callback lane for deferred work');
+    });
+
+    test('a streaming callback uses the callback chat only for its own body', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as Record<string, unknown>;
+        const fake = stubOpencode();
+        state.laneChatId = null;
+        state.finalized = false;
+        state.stopping = false;
+        state.stoppedByUser = false;
+        state.stoppedAt = 0;
+        state.liveTool = {
+            key: 'live',
+            messageId: null,
+            event: { kind: 'tool', tool: 'bash', status: 'running', summary: 'make', output: '', time: Date.now() },
+            done: false,
+            lastText: '',
+            lastEditAt: 0,
+            startedAt: Date.now(),
+            failCount: 0,
+        };
+        let seenLane: unknown;
+        (agent as unknown as { handleCallbackInner: (...args: unknown[]) => Promise<void> }).handleCallbackInner = async () => {
+            seenLane = state.laneChatId;
+        };
+        await (agent as unknown as {
+            handleCallback: (t: unknown, o: unknown, q: unknown) => Promise<void>;
+        }).handleCallback(telegram, fake.opencode, {
+            id: 'cb_lane_streaming',
+            from: { id: 42, is_bot: false, first_name: 'Owner' },
+            message: { message_id: 901, chat: { id: 7, type: 'private' }, message_thread_id: state.threadId },
+            data: 'noop',
+        });
+
+        assert.equal(seenLane, 7, 'the callback body still edits cards in the callback chat');
+        assert.equal(state.laneChatId, null, 'the running turn keeps its own lane');
+    });
+
+    test('a newer lane change wins over the temporary callback lane', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as Record<string, unknown>;
+        const fake = stubOpencode();
+        state.laneChatId = null;
+        state.finalized = false;
+        state.stopping = false;
+        state.stoppedByUser = false;
+        state.stoppedAt = 0;
+        state.liveTool = {
+            key: 'live',
+            messageId: null,
+            event: { kind: 'tool', tool: 'bash', status: 'running', summary: 'make', output: '', time: Date.now() },
+            done: false,
+            lastText: '',
+            lastEditAt: 0,
+            startedAt: Date.now(),
+            failCount: 0,
+        };
+        (agent as unknown as { handleCallbackInner: (...args: unknown[]) => Promise<void> }).handleCallbackInner = async () => {
+            state.laneChatId = 9;
+            state.laneStamp = Number(state.laneStamp) + 1;
+        };
+        await (agent as unknown as {
+            handleCallback: (t: unknown, o: unknown, q: unknown) => Promise<void>;
+        }).handleCallback(telegram, fake.opencode, {
+            id: 'cb_lane_newer',
+            from: { id: 42, is_bot: false, first_name: 'Owner' },
+            message: { message_id: 902, chat: { id: 7, type: 'private' }, message_thread_id: state.threadId },
+            data: 'noop',
+        });
+
+        assert.equal(state.laneChatId, 9, 'a concurrent interaction must not be rolled back by the callback');
     });
 
     test('the chat language row switches texts for its own topic only', async () => {
@@ -3374,11 +3594,29 @@ describe('durevcode forum control', () => {
             'head plus tail directives vanish together',
         );
         assert.equal(stripPromptDirectiveEcho('do it'), 'do it', 'plain prompts pass through untouched');
+        assert.equal(
+            stripPromptDirectiveEcho(`do it\n\n[${ruPack.promptLangDirective()}]\n\n[0123456789abcdef]`),
+            'do it',
+            'the idempotency marker after the directive is stripped too',
+        );
+        assert.equal(
+            stripPromptDirectiveEcho('do it\n\n[0123456789abcdef]'),
+            'do it',
+            'a bare marker is stripped from short prompt echoes',
+        );
+        assert.equal(
+            stripPromptDirectiveEcho(`do it\n\n[${ruPack.promptLangDirective()}]\n\n[durevcode:0123456789abcdef]`),
+            'do it',
+            'a prefixed marker after the directive is stripped too',
+        );
         const holder = {} as { turnComplete: boolean; lastText: string };
         const event = { kind: 'text', text: `Готово.\n\n[${ruPack.promptLangDirective()}]` } as { kind: string; text: string };
         (makeAgent() as unknown as { applyEvent: (s: unknown, e: unknown) => void }).applyEvent(holder, event);
         assert.equal(event.text, 'Готово.', 'a directive line the model echoed back is dropped from the answer');
         assert.equal(holder.lastText, 'Готово.', 'the live edit text is cleaned too');
+        const echoed = { kind: 'text', text: 'answer\n[durevcode:0123456789abcdef]\nmore' } as { kind: string; text: string };
+        (makeAgent() as unknown as { applyEvent: (s: unknown, e: unknown) => void }).applyEvent(holder, echoed);
+        assert.equal(echoed.text, 'answer\n[durevcode:0123456789abcdef]\nmore', 'a mid-answer marker-like line is preserved');
     });
 
     test('thinking and thought labels render in the chat language', async () => {
@@ -5028,6 +5266,7 @@ describe('durevcode new topics', () => {
         fake.setCreateImpl(() => new Promise<typeof SESSION>((resolve) => { release = resolve; }));
         const first = agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_thread_id: 999, message_id: 705, text: 'one' }, now));
         const second = agent.handleInbound(telegram, fake.opencode, inboundMsg({ message_thread_id: 999, message_id: 706, text: 'two' }, now));
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
         release({ ...SESSION, id: 'ses_new01' });
@@ -7040,14 +7279,14 @@ describe('durevcode thread binding survival', () => {
             throw new Error('Too Many Requests: retry after 1');
         });
         await (agent as unknown as { clearThinkingMessage: (t: unknown, s: unknown) => Promise<void> }).clearThinkingMessage(telegram, state);
-        const archives = (agent as unknown as { thoughtArchives: Map<number, unknown> }).thoughtArchives;
-        assert.equal(archives.has(45000), false, 'the fold button is not attached while the chat is penalized');
+        const archives = (agent as unknown as { thoughtArchives: Map<string, unknown> }).thoughtArchives;
+        assert.equal(archives.has('1:45000'), false, 'the fold button is not attached while the chat is penalized');
         setEditImpl(null);
         await new Promise((resolve) => setTimeout(resolve, 3400));
         const retryEdit = calls.filter((c) => c.op === 'edit').pop();
         assert.ok(retryEdit, 'the archive retry lands after the penalty');
         assert.ok(String((retryEdit.params as Record<string, unknown>).text).includes('Thought'), 'the retry keeps the folded header');
-        assert.ok(archives.has(45000), 'the retry archives the folded default with its doc knob');
+        assert.ok(archives.has('1:45000'), 'the retry archives the folded default with its doc knob');
         assert.ok(String((retryEdit.params as Record<string, unknown>).text).includes('Thought'), 'the retry keeps the folded header');
     }, 9000);
 
@@ -7588,7 +7827,7 @@ describe('durevcode poll fanout', () => {
         const opencode = {
             ...fake.opencode,
             spawnRun: (sessionId: string, text: string) => {
-                spawned.push({ sessionId, text });
+                spawned.push({ sessionId, text: text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '') });
                 return { pid: 4242, kill: () => true, on: () => undefined };
             },
         };
@@ -8154,6 +8393,31 @@ describe('durevcode prompt confirm', () => {
         };
     }
 
+    test('a per-topic engine switch is refused while a long tool is still running', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram) as unknown as Record<string, unknown>;
+        state.liveTool = {
+            key: 'live-long',
+            messageId: null,
+            event: { kind: 'tool', tool: 'bash', status: 'running', summary: 'make', output: '', time: now - 600_000 },
+            done: false,
+            lastText: '',
+            lastEditAt: 0,
+            startedAt: now - 600_000,
+            failCount: 0,
+        };
+        const notes: string[] = [];
+        const switched = await (agent as unknown as {
+            switchSessionEngine: (t: unknown, s: unknown, target: string, note: (text?: string) => Promise<void>) => Promise<boolean>;
+        }).switchSessionEngine(telegram, state, 'claudecode', async (text?: string) => {
+            notes.push(text ?? '');
+        });
+
+        assert.equal(switched, false, 'the switch is refused');
+        assert.equal(notes.length, 1, 'the refusal is reported once');
+    });
+
     test('admitted prompt is verified on the next tick', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
@@ -8162,11 +8426,16 @@ describe('durevcode prompt confirm', () => {
         const state = await attachWatched(agent, telegram);
         await agent.handleInbound(telegram, fake.opencode, inboundMsg({}, now));
         await agent.pumpPrompts(telegram, fake.opencode, state);
+        const confirming = (state as unknown as { confirming: { key?: string; at?: number } }).confirming;
+        assert.match(confirming.key ?? '', /^[0-9a-f]{16}$/);
         assert.deepEqual((state as unknown as { confirming: unknown }).confirming, {
             messageId: 'msg_new01',
             text: 'do it',
             since: now,
             notified: false,
+            lane: { replyTo: 700, mention: 'Owner', uid: 42, chatId: 1 },
+            key: confirming.key,
+            at: now,
         });
     });
 
@@ -8438,7 +8707,7 @@ describe('durevcode thinking state', () => {
         (agent as unknown as { watched: Map<string, unknown> }).watched.set(SESSION.id as string, state);
         await agent.updateSession(telegram, state);
         assert.equal(state.finalized, true);
-        assert.ok(calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text ?? '').includes('Stopped, send the task again')));
+        assert.ok(calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text ?? '').includes(enPack.FINISHED_AGAIN)));
     });
 
     test('context pin shows stats without status line', async () => {
@@ -8701,8 +8970,13 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => telegram;
         const questPolls = (agent as unknown as { questPolls: Map<string, { msgId: number }> }).questPolls;
         assert.equal(questPolls.size, 1);
+        const pollId = [...questPolls.keys()][0];
+        const vote = (agent as unknown as { handlePollAnswer: (answer: unknown) => Promise<void> }).handlePollAnswer.bind(agent);
+        await vote({ poll_id: pollId, user: { id: 77, is_bot: false }, option_ids: [0] });
+        await vote({ poll_id: pollId, user: { id: 78, is_bot: false }, option_ids: [0] });
         const token = pollFinToken(agent);
         assert.ok(token, 'the poll carries a finish token');
         setStopPollImpl(async () => stopPollResult([2, 1]));
@@ -8735,15 +9009,22 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => telegram;
         const params = (calls.filter((c) => c.op === 'poll')[0].params) as Record<string, unknown>;
         assert.equal(params.allows_multiple_answers, true);
+        const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
+        await (agent as unknown as { handlePollAnswer: (answer: unknown) => Promise<void> }).handlePollAnswer({
+            poll_id: pollId,
+            user: { id: 77, is_bot: false },
+            option_ids: [0, 1],
+        });
         setStopPollImpl(async () => stopPollResult([1, 2]));
         await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_multi', data: `pollfin:${pollFinToken(agent)}` }));
         assert.deepEqual(answered, [{ sessionId: 'ses_test01', reqId: 'que_1', answers: [['Alpha', 'Beta']] }], 'a checkbox poll collects every voted option');
     });
 
     test('a tied single-choice poll lands as free text with per-option counts', async () => {
-        const agent = makeAgent({ nativeQuestions: true }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const agent = makeAgent({ nativeQuestions: true, allowedUsers: [77, 78] }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls, setStopPollImpl } = stubTelegram();
         const state = await attachWatched(agent, telegram);
         const answered: Array<{ sessionId: string; reqId: string; answers: string[][] }> = [];
@@ -8757,15 +9038,23 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
+        const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
+        const handle = (agent as unknown as { handlePollAnswer: (answer: unknown) => Promise<void> }).handlePollAnswer.bind(agent);
+        await handle({ poll_id: pollId, user: { id: 77, is_bot: false }, option_ids: [0] });
+        await handle({ poll_id: pollId, user: { id: 78, is_bot: false }, option_ids: [1] });
         setStopPollImpl(async () => stopPollResult([1, 1]));
-        await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_tie', data: `pollfin:${pollFinToken(agent)}` }));
+        await agent.handleCallback(telegram, fake, finishMsg({
+            id: 'cb_tie',
+            from: { id: 77, is_bot: false, first_name: 'Author' },
+            data: `pollfin:${pollFinToken(agent)}`,
+        }));
         assert.equal(answered.length, 1);
         const tie = answered[0].answers[0][0];
         assert.ok(tie.includes('Alpha (1)') && tie.includes('Beta (1)'), 'a tie lands as free text with per-option counts');
     });
 
-    test('the finish falls back to live vote counts when the stop reply has none', async () => {
-        const agent = makeAgent({ nativeQuestions: true }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+    test('the finish uses tracked votes when the stop reply has none', async () => {
+        const agent = makeAgent({ nativeQuestions: true, allowedUsers: [77] }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls } = stubTelegram();
         const state = await attachWatched(agent, telegram);
         const answered: Array<{ sessionId: string; reqId: string; answers: string[][] }> = [];
@@ -8780,10 +9069,41 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
-        (agent as unknown as { handlePollCount: (poll: unknown) => void }).handlePollCount({ id: pollId, options: [{ voter_count: 0 }, { voter_count: 3 }] });
-        await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_live', data: `pollfin:${pollFinToken(agent)}` }));
-        assert.deepEqual(answered, [{ sessionId: 'ses_test01', reqId: 'que_1', answers: [['Beta']] }], 'live counts resolve when the stop reply carries none');
+        await (agent as unknown as { handlePollAnswer: (answer: unknown) => Promise<void> }).handlePollAnswer({
+            poll_id: pollId,
+            user: { id: 77, is_bot: false },
+            option_ids: [1],
+        });
+        await agent.handleCallback(telegram, fake, finishMsg({
+            id: 'cb_live',
+            from: { id: 77, is_bot: false, first_name: 'Author' },
+            data: `pollfin:${pollFinToken(agent)}`,
+        }));
+        assert.deepEqual(answered, [{ sessionId: 'ses_test01', reqId: 'que_1', answers: [['Beta']] }], 'tracked votes resolve when the stop reply carries none');
         assert.equal(calls.filter((c) => c.op === 'stoppoll').length, 1);
+    });
+
+    test('poll answers from outside allowedUsers do not count', async () => {
+        const agent = makeAgent({ nativeQuestions: true, allowedUsers: [42] }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        const fake = {
+            listQuestions: async () => [QUEST],
+            replyQuestion: async () => true,
+        };
+        await agent.pollQuestions(telegram, fake, state);
+        await agent.pollQuestions(telegram, fake, state);
+        await agent.pollQuestions(telegram, fake, state);
+        const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
+        const handle = (agent as unknown as {
+            handlePollAnswer: (answer: unknown) => Promise<void>;
+            pollVoteLabels: (ref: unknown) => string[];
+            questPolls: Map<string, unknown>;
+        });
+        await handle.handlePollAnswer({ poll_id: pollId, user: { id: 99, is_bot: false }, option_ids: [1] });
+        assert.equal(handle.pollVoteLabels(handle.questPolls.get(pollId)).length, 0, 'an outsider vote is ignored');
+        await handle.handlePollAnswer({ poll_id: pollId, user: { id: 42, is_bot: false }, option_ids: [1] });
+        assert.deepEqual(handle.pollVoteLabels(handle.questPolls.get(pollId)), ['Beta'], 'the allowed user vote counts');
     });
 
     test('finishing without votes closes the question with a no-votes answer', async () => {
@@ -8846,6 +9166,13 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => telegram;
+        const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
+        await (agent as unknown as { handlePollAnswer: (answer: unknown) => Promise<void> }).handlePollAnswer({
+            poll_id: pollId,
+            user: { id: 77, is_bot: false },
+            option_ids: [0],
+        });
         const tracked = [...(agent as unknown as { questPolls: Map<string, { authorUid?: number }> }).questPolls.values()][0];
         assert.equal(tracked.authorUid, 77, 'the poll snapshots the turn author');
         setStopPollImpl(async () => stopPollResult([2, 1]));
@@ -8880,6 +9207,13 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = () => telegram;
+        const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
+        await (agent as unknown as { handlePollAnswer: (answer: unknown) => Promise<void> }).handlePollAnswer({
+            poll_id: pollId,
+            user: { id: 77, is_bot: false },
+            option_ids: [0],
+        });
         setStopPollImpl(async () => stopPollResult([2, 1]));
         await agent.handleCallback(telegram, fake, finishMsg({
             id: 'cb_admin_finish',
@@ -9181,7 +9515,7 @@ describe('durevcode stop control', () => {
         const notice = calls
             .filter((c) => c.op === 'send')
             .map((c) => String((c.params as Record<string, unknown>).text));
-        assert.ok(notice.some((text) => text.includes('Stopped, send the task again.')), `the finish notice must be sent, got ${JSON.stringify(notice)}`);
+        assert.ok(notice.some((text) => text.includes(enPack.FINISHED_AGAIN)), `the finish notice must be sent, got ${JSON.stringify(notice)}`);
 
         await agent.syncStopKeyboard(telegram, state);
         assert.equal(state.stopButtonOn, false, 'the button must stay hidden while the session stays finished');
@@ -9195,7 +9529,7 @@ describe('durevcode stop control', () => {
             finishNotice: (t: unknown, s: unknown, at: number) => Promise<void>;
         }).finishNotice(t, s, at);
         const finishSends = () => calls
-            .filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Stopped, send the task again')).length;
+            .filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes(enPack.FINISHED_AGAIN)).length;
         await finishNotice(telegram, state, now);
         await finishNotice(telegram, state, now + 10_000);
         assert.equal(finishSends(), 1, 'a second notice inside the window is suppressed');
@@ -9227,7 +9561,7 @@ describe('durevcode stop control', () => {
         await agent.updateSession(telegram, state);
         assert.equal(state.finalized, true, 'an idle session with prior work must be finalized');
         const finishSends = calls
-            .filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Stopped, send the task again')).length;
+            .filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes(enPack.FINISHED_AGAIN)).length;
         assert.equal(finishSends, 1, `the idle finalize must notify, got ${JSON.stringify(calls.filter((c) => c.op === 'send'))}`);
     });
 
@@ -11648,6 +11982,10 @@ describe('durevcode typing indicator', () => {
         assert.equal(hasUnfinishedLiveTool({ liveTool: liveTool(stale) }, now), true);
         assert.equal(hasUnfinishedLiveTool({ liveTool: liveTool(stale, true) }, now), false);
         assert.equal(hasUnfinishedLiveTool({ liveTool: null }, now), false);
+        const pastActiveWindow = now - 10 * 60 * 1000;
+        assert.equal(hasUnfinishedLiveTool({ liveTool: liveTool(pastActiveWindow) }, now), true);
+        const pastAbandonWindow = now - 31 * 60 * 1000;
+        assert.equal(hasUnfinishedLiveTool({ liveTool: liveTool(pastAbandonWindow) }, now), false);
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const probe = agent.isSessionActive.bind(agent) as unknown as (s: unknown) => boolean;
         assert.equal(probe({ ...base, liveTool: liveTool(stale) }), true);

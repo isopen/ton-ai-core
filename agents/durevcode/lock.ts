@@ -1,6 +1,6 @@
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 export interface DurevcodeLock {
     path: string;
@@ -35,8 +35,33 @@ function readHolder(lockPath: string): number {
     return 0;
 }
 
+function cleanupStaleLockClaims(lockPath: string): void {
+    try {
+        const prefix = `${basename(lockPath)}.`;
+        for (const name of readdirSync(dirname(lockPath))) {
+            if (!name.startsWith(prefix)) continue;
+            const claimPath = join(dirname(lockPath), name);
+            if (name.endsWith('.release')) {
+                const pid = readHolder(claimPath);
+                if (pid > 0 && pid !== process.pid && isPidAlive(pid)) continue;
+            } else if (name.endsWith('.tmp') || name.endsWith('.stale')) {
+                const pid = Number(name.slice(prefix.length).split('.')[0]);
+                if (Number.isFinite(pid) && pid > 0 && pid !== process.pid && isPidAlive(pid)) continue;
+            } else {
+                continue;
+            }
+            try {
+                unlinkSync(claimPath);
+            } catch {
+            }
+        }
+    } catch {
+    }
+}
+
 export function acquireDurevcodeLock(lockPath: string): DurevcodeLock {
     mkdirSync(dirname(lockPath), { recursive: true });
+    cleanupStaleLockClaims(lockPath);
     const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now() });
     for (let attempt = 0; attempt < 2; attempt += 1) {
         const tmp = `${lockPath}.${process.pid}.${Date.now()}.${attempt}.tmp`;
@@ -92,10 +117,27 @@ export function acquireDurevcodeLock(lockPath: string): DurevcodeLock {
 
 export function releaseDurevcodeLock(lock: DurevcodeLock | null): void {
     if (!lock) return;
+    const claim = `${lock.path}.${lock.pid}.${Date.now()}.release`;
     try {
-        const raw = JSON.parse(readFileSync(lock.path, 'utf8')) as { pid?: unknown };
-        if (raw.pid !== lock.pid) return;
-        rmSync(lock.path, { force: true });
+        renameSync(lock.path, claim);
+    } catch {
+        return;
+    }
+    let ours = false;
+    try {
+        const raw = JSON.parse(readFileSync(claim, 'utf8')) as { pid?: unknown };
+        ours = raw.pid === lock.pid;
+    } catch {
+        ours = false;
+    }
+    if (!ours) {
+        try {
+            linkSync(claim, lock.path);
+        } catch {
+        }
+    }
+    try {
+        unlinkSync(claim);
     } catch {
     }
 }

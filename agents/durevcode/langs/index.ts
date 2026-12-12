@@ -37,7 +37,7 @@ export function shortUptime(ms: number): string {
 }
 
 export function opencodeSourceDisplay(baseUrl: string): string {
-    const trimmed = baseUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const trimmed = baseUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '').replace(/^[^/@]+@/, '');
     return trimmed || 'unknown';
 }
 

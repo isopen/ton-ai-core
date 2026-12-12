@@ -141,6 +141,7 @@ export const MODE_SWITCH_FAILED = `${icon('fail')} मोड नहीं बद
 export const MODE_SWITCH_GONE = `${icon('fail')} मोड नहीं बदला जा सका, सेशन गायब है।`;
 export const SETTINGS_RESET_ALL = `${EMOJI.gears} सब कुछ रीसेट करें`;
 export const STOPPED_AGAIN = `${icon('stop')} रुक गया, कार्य दोबारा भेजें।`;
+export const FINISHED_AGAIN = `${checkIcon()} पूरा हुआ, अगला कार्य भेजें।`;
 export const TOPIC_RESTORE_FAILED = `${icon('fail')} इस टॉपिक के लिए सेशन बहाल नहीं हो सका, फिर कोशिश करें।`;
 export const TOPIC_SESSION_CREATE_FAILED = `${icon('fail')} इस टॉपिक के लिए सेशन नहीं बना, फिर कोशिश करें।`;
 export const ADMIN_GATE_GENERIC = `${icon('denied')} यह केवल फोरम एडमिन ही बदल सकते हैं।`;
@@ -220,12 +221,20 @@ export function switchedTo(title: string, tag: string): string {
     return `${checkIcon()} <b>${escapeHtml(title)}</b> · ${escapeHtml(tag)} पर स्विच हो गया`;
 }
 
+export const SESSION_RESET_CREATE_FAILED = `${icon('fail')} नया सत्र नहीं बनाया जा सका।`;
+export const SESSION_RESET_ATTACH_FAILED = `${icon('fail')} नए सत्र को जोड़ा नहीं जा सका।`;
+export const NO_SKILLS_LOADED = 'इस प्रोजेक्ट के लिए .opencode से कोई स्किल लोड नहीं है।';
+
 export function rateLimitedRetry(waitSec: number | string): string {
     return `${hourglassIcon()} रेट लिमिट, ~${waitSec}s में फिर कोशिश — आपका प्रॉम्प्ट कतार में बना रहता है।`;
 }
 
 export function promptFailed(errText: string): string {
-    return `${icon('fail')} प्रॉम्प्ट असफल: ${errText}`;
+    return `${icon('fail')} प्रॉम्प्ट असफल: ${escapeHtml(errText)}`;
+}
+
+export function outputDropped(count: number): string {
+    return `${icon('warn')} Telegram डिलीवरी ब्लॉक रहने के दौरान ${count} पुराने इवेंट छोड़ दिए गए।`;
 }
 
 export function opencodeRetry(errText: string, engine: EngineKind = 'opencode'): string {
@@ -292,7 +301,7 @@ export function modelErrorNotice(text: string, engine: EngineKind = 'opencode'):
     const raw = text.trim();
     const explanation = explainModelError(raw, engine);
     if (!raw) return explanation;
-    return `${explanation}\n\n${engineErrorName(engine)} ने कहा: ${truncate(raw, 400)}`;
+    return `${explanation}\n\n${engineErrorName(engine)} ने कहा: ${escapeHtml(truncate(raw, 400))}`;
 }
 
 export function mediaUnparsed(label: string): string {

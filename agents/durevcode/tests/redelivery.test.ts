@@ -137,7 +137,7 @@ function liveFake(rows: FakeRow[], pairs: Array<{ key: string; event: Record<str
         setAgent: async () => true,
         setSessionPermissions: async () => true,
         sendPrompt: async (sessionId: string, text: string) => {
-            prompts.push({ sessionId, text });
+            prompts.push({ sessionId, text: text.replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '') });
             return { admitted: true, busy: false };
         },
         interruptSession: async () => true,
@@ -156,7 +156,7 @@ function answerSends(calls: Array<{ op: string; params: Record<string, unknown> 
 
 function finishNotices(calls: Array<{ op: string; params: Record<string, unknown> }>): number {
     return calls.filter(
-        (c) => c.op === 'send' && String((c.params as { text?: string }).text ?? '').includes(enPack.STOPPED_AGAIN),
+        (c) => c.op === 'send' && String((c.params as { text?: string }).text ?? '').includes(enPack.FINISHED_AGAIN),
     ).length;
 }
 

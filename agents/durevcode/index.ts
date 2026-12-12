@@ -21,7 +21,7 @@ function loadDotEnv(): void {
         if (!trimmed || trimmed.startsWith('#')) continue;
         const eq = trimmed.indexOf('=');
         if (eq <= 0) continue;
-        const key = trimmed.slice(0, eq).trim();
+        const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, '');
         let value = trimmed.slice(eq + 1).trim();
         if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
             value = value.slice(1, -1);
@@ -67,7 +67,10 @@ function optionalFloat(name: string, fallback: number, min?: number, max?: numbe
 function optionalFlag(name: string, fallback: boolean): boolean {
     const raw = process.env[name];
     if (raw === undefined || raw.trim() === '') return fallback;
-    return !['0', 'false', 'no', 'off'].includes(raw.trim().toLowerCase());
+    const value = raw.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(value)) return true;
+    if (['0', 'false', 'no', 'off'].includes(value)) return false;
+    return fallback;
 }
 
 function engineKind(): DurevengineKind | undefined {
@@ -120,8 +123,10 @@ function chatLang(): 'bot' | 'en' | 'ru' | 'zh' | 'hi' {
 function userIdList(): number[] {
     return (process.env.DUREVCODE_ALLOWED_USERS ?? '')
         .split(',')
-        .map((id) => Number.parseInt(id.trim(), 10))
-        .filter((id) => Number.isFinite(id));
+        .map((id) => id.trim())
+        .filter((id) => /^-?\d+$/.test(id))
+        .map((id) => Number.parseInt(id, 10))
+        .filter((id) => Number.isSafeInteger(id));
 }
 
 function sessionIdList(): string[] {
@@ -181,7 +186,7 @@ const config: DurevcodeConfig = {
     },
     durevcode: {
         chatId: Number.parseInt(process.env.DUREVCODE_CHAT_ID || '', 10),
-        botChatId: optionalInt('DUREVCODE_BOT_CHAT_ID', 0, -1_000_000_000_000, 1_000_000_000_000) || undefined,
+        botChatId: optionalInt('DUREVCODE_BOT_CHAT_ID', 0, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) || undefined,
         directory: process.env.DUREVCODE_DIR || process.cwd(),
         allowedUsers: userIdList(),
         sessionId: process.env.DUREVCODE_SESSION_ID || undefined,
@@ -312,7 +317,7 @@ async function main(): Promise<void> {
     console.log('Starting durevcode agent...');
     required('TELEGRAM_BOT_API_TOKEN');
     const chatIdRaw = required('DUREVCODE_CHAT_ID');
-    if (!Number.isFinite(Number.parseInt(chatIdRaw, 10))) {
+    if (!/^-?\d+$/.test(chatIdRaw.trim()) || !Number.isSafeInteger(Number.parseInt(chatIdRaw, 10))) {
         console.error('Error: DUREVCODE_CHAT_ID must be an integer chat id');
         process.exit(1);
     }
