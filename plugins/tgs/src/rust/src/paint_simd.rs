@@ -112,6 +112,38 @@ mod simd {
     }
 
     #[target_feature(enable = "simd128")]
+    pub(crate) unsafe fn src_over_span(d: *mut u8, s: *const u32, n: usize) {
+        let arep_pat = wa::v128_load(SEL_AREP.as_ptr() as *const wa::v128);
+        let m256 = wa::u16x8_splat(256);
+        let nvec = n & !3;
+        let mut p = 0usize;
+        while p < nvec {
+            let sv = wa::v128_load(s.add(p) as *const wa::v128);
+            let arep = wa::i8x16_swizzle(sv, arep_pat);
+            let inv_lo = wa::u16x8_sub(m256, wa::u16x8_extend_low_u8x16(arep));
+            let inv_hi = wa::u16x8_sub(m256, wa::u16x8_extend_high_u8x16(arep));
+            let dv = wa::v128_load(d.add(p * 4) as *const wa::v128);
+            let d_lo = wa::u16x8_extend_low_u8x16(dv);
+            let d_hi = wa::u16x8_extend_high_u8x16(dv);
+            let o_lo = wa::u16x8_add(wa::u16x8_extend_low_u8x16(sv), wa::u16x8_shr(wa::u16x8_mul(d_lo, inv_lo), 8));
+            let o_hi = wa::u16x8_add(wa::u16x8_extend_high_u8x16(sv), wa::u16x8_shr(wa::u16x8_mul(d_hi, inv_hi), 8));
+            wa::v128_store(d.add(p * 4) as *mut wa::v128, wa::u8x16_narrow_i16x8(o_lo, o_hi));
+            p += 4;
+        }
+        while p < n {
+            let px = core::ptr::read_unaligned(s.add(p));
+            let a = (px >> 24) & 0xff;
+            let q = d.add(p * 4);
+            let inv = 256 - a;
+            *q = ((px & 0xff) + (u32::from(*q) * inv >> 8)).min(255) as u8;
+            *q.add(1) = (((px >> 8) & 0xff) + (u32::from(*q.add(1)) * inv >> 8)).min(255) as u8;
+            *q.add(2) = (((px >> 16) & 0xff) + (u32::from(*q.add(2)) * inv >> 8)).min(255) as u8;
+            *q.add(3) = (a + (u32::from(*q.add(3)) * inv >> 8)).min(255) as u8;
+            p += 1;
+        }
+    }
+
+    #[target_feature(enable = "simd128")]
     pub(crate) unsafe fn blit_srover(s: *const u8, d: *mut u8, n: usize, op: f64, full: bool) {
         if n == 0 {
             return;
@@ -644,7 +676,7 @@ mod simd {
         one16: wa::v128,
         m127: wa::v128,
         m256: wa::v128,
-    ) -> wa::v128 {
+    ) -> (wa::v128, wa::v128) {
         let (s_lo, s_hi, s8) = if cov4 == 0xFFFF_FFFF {
             (
                 wa::u16x8_extend_low_u8x16(pv),
@@ -678,7 +710,7 @@ mod simd {
         let dh = wa::u16x8_extend_high_u8x16(d);
         let o_lo = wa::u16x8_add(s_lo, wa::u16x8_shr(wa::u16x8_mul(dl, inv_lo), 8));
         let o_hi = wa::u16x8_add(s_hi, wa::u16x8_shr(wa::u16x8_mul(dh, inv_hi), 8));
-        wa::u8x16_narrow_i16x8(o_lo, o_hi)
+        (wa::u8x16_narrow_i16x8(o_lo, o_hi), s8)
     }
 
     #[target_feature(enable = "simd128")]
@@ -689,6 +721,7 @@ mod simd {
         n: usize,
         lut: *const u32,
         cov: *const u8,
+        out: *mut u32,
     ) {
         if n == 0 {
             return;
@@ -720,8 +753,11 @@ mod simd {
             let idx = wa::u32x4_trunc_sat_f32x4(wa::f32x4_add(wa::f32x4_mul(tc, f255), half_f));
             let pv = grad_gather4(idx, lut);
             let d = wa::v128_load(data.add(p * 4) as *const wa::v128);
-            let out = cov_blend4(pv, d, cov4, sel_dup, sel_arep, one16, m127, m256);
-            wa::v128_store(data.add(p * 4) as *mut wa::v128, out);
+            let (blended, src) = cov_blend4(pv, d, cov4, sel_dup, sel_arep, one16, m127, m256);
+            wa::v128_store(data.add(p * 4) as *mut wa::v128, blended);
+            if !out.is_null() {
+                wa::v128_store(out.add(p) as *mut wa::v128, src);
+            }
             kf = wa::f32x4_add(kf, four);
             p += 4;
         }
@@ -738,6 +774,7 @@ mod simd {
         n: usize,
         lut: *const u32,
         cov: *const u8,
+        out: *mut u32,
     ) {
         if n == 0 {
             return;
@@ -777,8 +814,11 @@ mod simd {
             let idx = wa::u32x4_trunc_sat_f32x4(wa::f32x4_add(wa::f32x4_mul(tc, f255), half_f));
             let pv = grad_gather4(idx, lut);
             let d = wa::v128_load(data.add(p * 4) as *const wa::v128);
-            let out = cov_blend4(pv, d, cov4, sel_dup, sel_arep, one16, m127, m256);
-            wa::v128_store(data.add(p * 4) as *mut wa::v128, out);
+            let (blended, src) = cov_blend4(pv, d, cov4, sel_dup, sel_arep, one16, m127, m256);
+            wa::v128_store(data.add(p * 4) as *mut wa::v128, blended);
+            if !out.is_null() {
+                wa::v128_store(out.add(p) as *mut wa::v128, src);
+            }
             kf = wa::f32x4_add(kf, four);
             p += 4;
         }
@@ -1299,6 +1339,19 @@ mod fallback {
         (v * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
     }
 
+    pub(crate) unsafe fn src_over_span(d: *mut u8, s: *const u32, n: usize) {
+        for p in 0..n {
+            let px = core::ptr::read_unaligned(s.add(p));
+            let a = (px >> 24) & 0xff;
+            let q = d.add(p * 4);
+            let inv = 256 - a;
+            *q = ((px & 0xff) + (u32::from(*q) * inv >> 8)).min(255) as u8;
+            *q.add(1) = (((px >> 8) & 0xff) + (u32::from(*q.add(1)) * inv >> 8)).min(255) as u8;
+            *q.add(2) = (((px >> 16) & 0xff) + (u32::from(*q.add(2)) * inv >> 8)).min(255) as u8;
+            *q.add(3) = (a + (u32::from(*q.add(3)) * inv >> 8)).min(255) as u8;
+        }
+    }
+
     pub(crate) unsafe fn blit_srover(s: *const u8, d: *mut u8, n: usize, op: f64, full: bool) {
         if full {
             for i in (0..n).step_by(4) {
@@ -1374,13 +1427,13 @@ mod fallback {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use simd::{blit_dest_in, blit_dest_in_u8, blit_dest_out, blit_srover, blend_prem_span, grad_lut_cov_span, grad_lut_fill, grad_lut_span, over_prem_px, paint_solid_row, rgrad_lut_cov_span, rgrad_lut_fill, rgrad_lut_span, solid_cov_row, solid_span_small};
+pub(crate) use simd::{blit_dest_in, blit_dest_in_u8, blit_dest_out, blit_srover, blend_prem_span, grad_lut_cov_span, grad_lut_fill, grad_lut_span, over_prem_px, paint_solid_row, rgrad_lut_cov_span, rgrad_lut_fill, rgrad_lut_span, solid_cov_row, solid_span_small, src_over_span};
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub use simd::{solid_grad_span};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use fallback::{blit_dest_in, blit_dest_in_u8, blit_dest_out, blit_srover, blend_prem_span, over_prem_px, paint_solid_row, solid_cov_row, solid_span_small};
+pub(crate) use fallback::{blit_dest_in, blit_dest_in_u8, blit_dest_out, blit_srover, blend_prem_span, over_prem_px, paint_solid_row, solid_cov_row, solid_span_small, src_over_span};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use fallback::{solid_grad_span};

@@ -975,9 +975,22 @@ pub fn fill_pix(
         prof::count(prof::DUPKEY, 1);
     }
     let t0r = prof::now();
+    let src_key = src_key_of(key, style, blend, mult);
+    if let Some(sk) = src_key {
+        if crate::cov_cache::hit(sk, &mut |e| replay_src(dst, e)) {
+            prof::add(prof::REPC, t0r);
+            prof::add(prof::FRAS, t0r);
+            return;
+        }
+    }
     let mut cov = crate::cov_cache::take_cov_buf();
-    let hit = crate::cov_cache::hit(key, &mut |e| replay_cov(dst, e, &mut cov, style, blend, mult));
+    let capture_enabled = crate::cov_cache::capture_enabled();
+    let mut src_entry = None;
+    let hit = crate::cov_cache::hit(key, &mut |e| src_entry = replay_cov(dst, e, &mut cov, style, blend, mult, capture_enabled));
     if hit {
+        if let (Some(sk), Some(entry)) = (src_key, src_entry) {
+            crate::cov_cache::insert(sk, entry);
+        }
         crate::cov_cache::stow_cov_buf(cov);
         #[cfg(feature = "prof")]
         prof::count(prof::COVHIT, 1);
@@ -1091,6 +1104,117 @@ fn cmds_key(kind: u32, even_odd: bool, w: usize, h: usize, cmds: &[Pc], extra: &
     hs.finish()
 }
 
+fn src_key_of(key: u128, style: &PaintStyle, blend: Blend, mult: f64) -> Option<u128> {
+    if blend != Blend::SrcOver || mult != 1.0 {
+        return None;
+    }
+    let mut hs = crate::cov_cache::Hasher128::new();
+    hs.mix_u64(key as u64);
+    hs.mix_u64((key >> 64) as u64);
+    match style {
+        PaintStyle::Solid(_) => return None,
+        PaintStyle::Linear { x0, y0, x1, y1, stops } => {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            if dx * dx + dy * dy <= 1e-9 {
+                return None;
+            }
+            hs.mix(3);
+            hs.mix(x0.to_bits());
+            hs.mix(y0.to_bits());
+            hs.mix(x1.to_bits());
+            hs.mix(y1.to_bits());
+            let sk = crate::gradlut::stops_key(stops);
+            hs.mix_u64(sk as u64);
+            hs.mix_u64((sk >> 64) as u64);
+        }
+        PaintStyle::Radial { map, stops } => {
+            if map.inv_r == 0.0 {
+                return None;
+            }
+            hs.mix(4);
+            for v in [map.ia, map.ib, map.ic, map.id, map.ox, map.oy, map.inv_r] {
+                hs.mix(v.to_bits());
+            }
+            let sk = crate::gradlut::stops_key(stops);
+            hs.mix_u64(sk as u64);
+            hs.mix_u64((sk >> 64) as u64);
+        }
+    }
+    Some(hs.finish())
+}
+
+fn replay_src(dst: &mut PixBuf, entry: &crate::cov_cache::CovEntry) {
+    let crate::cov_cache::PlaneData::Src(data) = &entry.data else {
+        return;
+    };
+    let w = dst.width as usize;
+    let h = dst.height as usize;
+    let mut off = 0usize;
+    for &(ry, rx0, rlen) in &entry.rows {
+        let (y, x0, len) = (ry as usize, rx0 as usize, rlen as usize);
+        if y >= h || x0 > w || len > w - x0 || len > data.len() || off > data.len() - len {
+            break;
+        }
+        dst.mark(y, x0, x0 + len);
+        unsafe {
+            crate::paint_simd::src_over_span(
+                dst.data.as_mut_ptr().add((y * w + x0) * 4),
+                data.as_ptr().add(off),
+                len,
+            );
+        }
+        off += len;
+    }
+}
+
+fn new_src_entry(entry: &crate::cov_cache::CovEntry, style: &PaintStyle, blend: Blend, mult: f64, capture_enabled: bool) -> Option<crate::cov_cache::CovEntry> {
+    if blend != Blend::SrcOver || mult != 1.0 || !capture_enabled {
+        return None;
+    }
+    match style {
+        PaintStyle::Solid(_) => return None,
+        PaintStyle::Linear { x0, y0, x1, y1, .. } => {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            if dx * dx + dy * dy <= 1e-9 {
+                return None;
+            }
+        }
+        PaintStyle::Radial { map, .. } if map.inv_r == 0.0 => return None,
+        PaintStyle::Radial { .. } => {}
+    }
+    let (px, rows) = match &entry.data {
+        crate::cov_cache::PlaneData::Spans(spans) => (
+            spans.iter().fold(0usize, |n, &s| n.saturating_add(crate::cov_cache::unpack_span(s).2)),
+            spans.len(),
+        ),
+        crate::cov_cache::PlaneData::Cov(data) => (data.len(), entry.rows.len()),
+        crate::cov_cache::PlaneData::Src(_) => return None,
+    };
+    let size = px.checked_mul(4)?.checked_add(rows.checked_mul(12)? + 64)?;
+    if size > crate::cov_cache::COV_ENTRY_MAX {
+        return None;
+    }
+    Some(crate::cov_cache::CovEntry {
+        rows: Vec::with_capacity(rows),
+        data: crate::cov_cache::PlaneData::Src(Vec::with_capacity(px)),
+    })
+}
+
+fn src_span_out(entry: &mut Option<crate::cov_cache::CovEntry>, y: usize, x0: usize, len: usize) -> *mut u32 {
+    let Some(entry) = entry else {
+        return core::ptr::null_mut();
+    };
+    entry.rows.push((y as u32, x0 as u32, len as u32));
+    let crate::cov_cache::PlaneData::Src(data) = &mut entry.data else {
+        return core::ptr::null_mut();
+    };
+    let base = data.len();
+    data.resize(base + len, 0);
+    unsafe { data.as_mut_ptr().add(base) }
+}
+
 fn replay_cov(
     dst: &mut PixBuf,
     entry: &crate::cov_cache::CovEntry,
@@ -1098,7 +1222,9 @@ fn replay_cov(
     style: &PaintStyle,
     blend: Blend,
     mult: f64,
-) {
+    capture_enabled: bool,
+) -> Option<crate::cov_cache::CovEntry> {
+    let mut src_entry = new_src_entry(entry, style, blend, mult, capture_enabled);
     let w = dst.width as usize;
     if w == 0 || cov.len() < w {
         cov.resize(w, 0.0f32);
@@ -1146,7 +1272,7 @@ fn replay_cov(
                 }
                 prof::count(prof::FROWX, pxsum);
                 prof::add(prof::FROWUS, t0c);
-                return;
+                return src_entry;
             }
         }
         if let PaintStyle::Linear { x0, y0, x1, y1, stops } = style {
@@ -1186,7 +1312,8 @@ fn replay_cov(
                             mk0 = mk0.min(x0s);
                             mk1 = mk1.max(e1);
                         }
-                        paint_grad_span_bias(dst, y, x0s, e1, cv, row_bias, gdtx, &lut, grad_opaque);
+                        let out = src_span_out(&mut src_entry, y, x0s, len);
+                        paint_grad_span_bias(dst, y, x0s, e1, cv, row_bias, gdtx, &lut, grad_opaque, out);
                     }
                     if mk_y != usize::MAX {
                         dst.mark(mk_y, mk0, mk1);
@@ -1194,7 +1321,7 @@ fn replay_cov(
                     prof::count(prof::FROWU, spans.len() as u64);
                     prof::count(prof::RS, pxsum);
                     prof::add(prof::FROWUL, t0c);
-                    return;
+                    return src_entry;
                 }
             }
         }
@@ -1223,7 +1350,8 @@ fn replay_cov(
                         mk0 = mk0.min(x0s);
                         mk1 = mk1.max(e1);
                     }
-                    paint_rgrad_span(dst, y, x0s, e1, cv, map, &lut, rad_opaque);
+                    let out = src_span_out(&mut src_entry, y, x0s, len);
+                    paint_rgrad_span(dst, y, x0s, e1, cv, map, &lut, rad_opaque, out);
                 }
                 if mk_y != usize::MAX {
                     dst.mark(mk_y, mk0, mk1);
@@ -1231,7 +1359,7 @@ fn replay_cov(
                 prof::count(prof::FROWU, spans.len() as u64);
                 prof::count(prof::RW, pxsum);
                 prof::add(prof::FROWUR, t0c);
-                return;
+                return src_entry;
             }
         }
     }
@@ -1247,7 +1375,8 @@ fn replay_cov(
                 for col in x0..e1 {
                     cov[col] = a;
                 }
-                paint_span_row(dst, y, x0, e1, cv, cov, style, blend, mult);
+                let out = src_span_out(&mut src_entry, y, x0, len);
+                paint_span_row(dst, y, x0, e1, cv, cov, style, blend, mult, out);
             }
         }
         crate::cov_cache::PlaneData::Cov(data) => {
@@ -1278,7 +1407,7 @@ fn replay_cov(
                     }
                     prof::count(prof::RZC, entry.rows.len() as u64);
                     prof::add(prof::COVROW, t0c);
-                    return;
+                    return src_entry;
                 }
                 if let PaintStyle::Linear { x0, y0, x1, y1, stops } = style {
                     let dx = x1 - x0;
@@ -1313,6 +1442,7 @@ fn replay_cov(
                     let t0 = (x0 as f32 + 0.5 - *gx0) * gdnx + (y as f32 + 0.5 - gy0) * gdny;
                     let base = y * 4 * w;
                     let n = len;
+                    let out = src_span_out(&mut src_entry, y, x0, len);
                     #[cfg(target_arch = "wasm32")]
                     let mut i = {
                         let nvec = n & !3;
@@ -1325,6 +1455,7 @@ fn replay_cov(
                                     nvec,
                                     lut.as_ptr(),
                                     span.as_ptr(),
+                                    out,
                                 );
                             }
                         }
@@ -1334,6 +1465,9 @@ fn replay_cov(
                     let mut i = 0usize;
                     while i < n {
                         let px = lut[crate::gradlut::lut_index(t0 + i as f32 * gdnx)];
+                        if !out.is_null() {
+                            unsafe { core::ptr::write_unaligned(out.add(i), grad_prem_px(px, u32::from(span[i]))) };
+                        }
                         if (px >> 24) != 0 {
                             grad_blend_px(&mut dst.data, base + (x0 + i) * 4, px, u32::from(span[i]));
                         }
@@ -1347,6 +1481,7 @@ fn replay_cov(
                     let (ax, ay, inv_r) = (map.ia, map.ib, map.inv_r);
                     let base = y * 4 * w;
                     let n = len;
+                    let out = src_span_out(&mut src_entry, y, x0, len);
                     #[cfg(target_arch = "wasm32")]
                     let mut i = {
                         let nvec = n & !3;
@@ -1362,6 +1497,7 @@ fn replay_cov(
                                     nvec,
                                     lut.as_ptr(),
                                     span.as_ptr(),
+                                    out,
                                 );
                             }
                         }
@@ -1374,6 +1510,9 @@ fn replay_cov(
                         let ly = by + (x0 + i) as f32 * ay;
                         let t = (lx * lx + ly * ly).sqrt() * inv_r;
                         let px = lut[crate::gradlut::lut_index(t)];
+                        if !out.is_null() {
+                            unsafe { core::ptr::write_unaligned(out.add(i), grad_prem_px(px, u32::from(span[i]))) };
+                        }
                         if (px >> 24) != 0 {
                             grad_blend_px(&mut dst.data, base + (x0 + i) * 4, px, u32::from(span[i]));
                         }
@@ -1392,7 +1531,9 @@ fn replay_cov(
             prof::count(prof::RINIT, npxc);
             prof::add(prof::COVROW, t0c);
         }
+        crate::cov_cache::PlaneData::Src(_) => {}
     }
+    src_entry
 }
 
 fn capture_insert(key: u128, spans: Vec<u64>, px_total: usize, as_plane: bool) {
@@ -1627,7 +1768,7 @@ impl RowSink for RowPainter<'_> {
             let xs0 = x0 + s;
             let xe = x0 + i;
             if let Some(p) = painter_ref {
-                paint_span_fast(p, dst, y, xs0, xe, cv);
+                paint_span_fast(p, dst, y, xs0, xe, cv, core::ptr::null_mut());
             } else {
                 let a = cv as f32 / 255.0;
                 cov[xs0..xe].fill(a);
@@ -1875,11 +2016,11 @@ fn raster_cells(
                             }
                         } else if let Some(p) = painter_ref {
                             prof::count(prof::PAINTF, len as u64);
-                            paint_span_fast(p, dst, y, x0, x0 + len, cv);
+                            paint_span_fast(p, dst, y, x0, x0 + len, cv, core::ptr::null_mut());
                         }
                     } else if let Some(p) = painter_ref {
                         prof::count(prof::PAINTF, len as u64);
-                        paint_span_fast(p, dst, y, x0, x0 + len, cv);
+                        paint_span_fast(p, dst, y, x0, x0 + len, cv, core::ptr::null_mut());
                     } else {
                         prof::count(prof::PAINTSP, len as u64);
                         let a = cv as f32 / 255.0;
@@ -2075,7 +2216,7 @@ fn raster_accum(
                             let e1 = px0 + plen;
                             if skip_paint {
                             } else if let Some(p) = painter.as_ref() {
-                                paint_span_fast(p, dst, y, px0, e1, pcov);
+                                paint_span_fast(p, dst, y, px0, e1, pcov, core::ptr::null_mut());
                             } else {
                                 let a = pcov as f32 / 255.0;
                                 cov[px0..e1].fill(a);
@@ -2092,7 +2233,7 @@ fn raster_accum(
                 let e1 = px0 + plen;
                 if skip_paint {
                 } else if let Some(p) = painter.as_ref() {
-                    paint_span_fast(p, dst, y, px0, e1, pcov);
+                    paint_span_fast(p, dst, y, px0, e1, pcov, core::ptr::null_mut());
                 } else {
                     let a = pcov as f32 / 255.0;
                     cov[px0..e1].fill(a);
@@ -2188,7 +2329,7 @@ fn span_paint_of(style: &PaintStyle, blend: Blend, mult: f64) -> Option<SpanPain
     }
 }
 
-fn paint_span_fast(p: &SpanPaint, dst: &mut PixBuf, row: usize, c0: usize, c1: usize, cova8: u8) {
+fn paint_span_fast(p: &SpanPaint, dst: &mut PixBuf, row: usize, c0: usize, c1: usize, cova8: u8, out: *mut u32) {
     #[cfg(feature = "prof")]
     match p {
         SpanPaint::Solid(_) => {
@@ -2220,10 +2361,10 @@ fn paint_span_fast(p: &SpanPaint, dst: &mut PixBuf, row: usize, c0: usize, c1: u
         }
         SpanPaint::Linear { gx0, gy0, gdy, gdtn, gdinv, lut, opaque } => {
             let gc = (row as f32 + 0.5 - *gy0) * *gdy;
-            paint_grad_span(dst, row, c0, c1, cova8, *gx0, *gdtn, gc * *gdinv, lut, *opaque);
+            paint_grad_span(dst, row, c0, c1, cova8, *gx0, *gdtn, gc * *gdinv, lut, *opaque, out);
         }
         SpanPaint::Radial { map, lut, opaque } => {
-            paint_rgrad_span(dst, row, c0, c1, cova8, map, lut, *opaque);
+            paint_rgrad_span(dst, row, c0, c1, cova8, map, lut, *opaque, out);
         }
     }
 }
@@ -2238,6 +2379,7 @@ fn paint_span_row(
     style: &PaintStyle,
     blend: Blend,
     mult: f64,
+    out: *mut u32,
 ) {
     if c0 >= c1 {
         return;
@@ -2266,20 +2408,20 @@ fn paint_span_row(
                 let dinv = 1.0 / len2;
                 let gc = (row as f32 + 0.5 - *y0) * dy;
                 let (lut, opaque) = crate::gradlut::lut_pix_and_opaque(stops);
-                paint_grad_span(dst, row, c0, c1, cova8, *x0, dx * dinv, gc * dinv, &lut, opaque);
+                paint_grad_span(dst, row, c0, c1, cova8, *x0, dx * dinv, gc * dinv, &lut, opaque, out);
                 return;
             }
         }
         if let PaintStyle::Radial { map, stops } = style {
             let (lut, opaque) = crate::gradlut::lut_pix_and_opaque(stops);
-            paint_rgrad_span(dst, row, c0, c1, cova8, map, &lut, opaque);
+            paint_rgrad_span(dst, row, c0, c1, cova8, map, &lut, opaque, out);
             return;
         }
     }
     paint_row(dst, row, c0, c1, cov, style, blend, mult);
 }
 
-fn grad_blend_px(data: &mut [u8], p: usize, px: u32, cov: u32) {
+fn grad_prem_px(px: u32, cov: u32) -> u32 {
     let f = |n: u32| -> u32 {
         let t = n + 127;
         (t + 1 + (t >> 8)) >> 8
@@ -2288,8 +2430,12 @@ fn grad_blend_px(data: &mut [u8], p: usize, px: u32, cov: u32) {
     let s_r = f(u32::from(px & 0xff) * cov);
     let s_g = f(u32::from((px >> 8) & 0xff) * cov);
     let s_b = f(u32::from((px >> 16) & 0xff) * cov);
-    let prem = s_r | (s_g << 8) | (s_b << 16) | (sa << 24);
-    unsafe { crate::paint_simd::over_prem_px(data.as_mut_ptr().add(p), prem, 256 - sa) };
+    s_r | (s_g << 8) | (s_b << 16) | (sa << 24)
+}
+
+fn grad_blend_px(data: &mut [u8], p: usize, px: u32, cov: u32) {
+    let prem = grad_prem_px(px, cov);
+    unsafe { crate::paint_simd::over_prem_px(data.as_mut_ptr().add(p), prem, 256 - (prem >> 24)) };
 }
 
 fn paint_rgrad_span(
@@ -2301,6 +2447,7 @@ fn paint_rgrad_span(
     map: &RadialMap,
     lut: &[u32],
     lut_opaque: bool,
+    out: *mut u32,
 ) {
     let base = row * 4 * dst.width as usize;
     let data = &mut dst.data;
@@ -2317,7 +2464,6 @@ fn paint_rgrad_span(
         let n = c1 - c0;
         if n >= 4 {
             let head = n & !3;
-            let out = core::ptr::null_mut();
             let x0 = c0 as f32;
             unsafe {
                 if direct {
@@ -2356,6 +2502,9 @@ fn paint_rgrad_span(
         let t = (lx * lx + ly * ly).sqrt() * inv_r;
         let idx = crate::gradlut::lut_index(t);
         let px = lut[idx];
+        if !out.is_null() {
+            unsafe { core::ptr::write_unaligned(out.add(col - c0), if direct { px } else { grad_prem_px(px, c8) }) };
+        }
         if direct {
             let p = base + col * 4;
             unsafe {
@@ -2381,8 +2530,9 @@ fn paint_grad_span(
     gcn: f32,
     lut: &[u32],
     lut_opaque: bool,
+    out: *mut u32,
 ) {
-    paint_grad_span_bias(dst, row, c0, c1, cova8, gcn - gx0 * gdtn, gdtn, lut, lut_opaque);
+    paint_grad_span_bias(dst, row, c0, c1, cova8, gcn - gx0 * gdtn, gdtn, lut, lut_opaque, out);
 }
 
 fn paint_grad_span_bias(
@@ -2395,6 +2545,7 @@ fn paint_grad_span_bias(
     gdtn: f32,
     lut: &[u32],
     lut_opaque: bool,
+    out: *mut u32,
 ) {
     let base = row * 4 * dst.width as usize;
     let data = &mut dst.data;
@@ -2411,6 +2562,12 @@ fn paint_grad_span_bias(
         let i1 = crate::gradlut::lut_index(t0v + (n - 1) as f32 * gdtn);
         if i0 == i1 {
             let px = lut[i0];
+            if !out.is_null() {
+                let prem = grad_prem_px(px, c8);
+                for i in 0..n {
+                    unsafe { core::ptr::write_unaligned(out.add(i), prem) };
+                }
+            }
             if (px >> 24) != 0 {
                 unsafe {
                     crate::paint_simd::blend_prem_span(
@@ -2427,7 +2584,6 @@ fn paint_grad_span_bias(
     #[cfg(target_arch = "wasm32")]
     if n >= 4 {
         let full = n & !3;
-        let out = core::ptr::null_mut();
         unsafe {
             if direct {
                 crate::paint_simd::grad_lut_fill(
@@ -2456,6 +2612,9 @@ fn paint_grad_span_bias(
         while i < c1 {
             let idx = crate::gradlut::lut_index(t0s + (i - s1) as f32 * gdtn);
             let px = lut[idx];
+            if !out.is_null() {
+                unsafe { core::ptr::write_unaligned(out.add(i - c0), if direct { px } else { grad_prem_px(px, c8) }) };
+            }
             if direct {
                 let p = base + i * 4;
                 unsafe {
@@ -2477,6 +2636,9 @@ fn paint_grad_span_bias(
         let col = c0 + i;
         let idx = crate::gradlut::lut_index(t0 + i as f32 * gdtn);
         let px = lut[idx];
+        if !out.is_null() {
+            unsafe { core::ptr::write_unaligned(out.add(i), if direct { px } else { grad_prem_px(px, c8) }) };
+        }
         if direct {
             let p = base + col * 4;
             unsafe {
@@ -3318,9 +3480,22 @@ pub fn stroke(
     prof::add(prof::KEYS, t0k);
     crate::cov_cache::seen_note(key);
     let t0r = prof::now();
+    let src_key = src_key_of(key, style, blend, 1.0);
+    if let Some(sk) = src_key {
+        if crate::cov_cache::hit(sk, &mut |e| replay_src(dst, e)) {
+            prof::add(prof::REPC, t0r);
+            prof::add(prof::SRAS, t0r);
+            return;
+        }
+    }
     let mut cov = crate::cov_cache::take_cov_buf();
-    let hit = crate::cov_cache::hit(key, &mut |e| replay_cov(dst, e, &mut cov, style, blend, 1.0));
+    let capture_enabled = crate::cov_cache::capture_enabled();
+    let mut src_entry = None;
+    let hit = crate::cov_cache::hit(key, &mut |e| src_entry = replay_cov(dst, e, &mut cov, style, blend, 1.0, capture_enabled));
     if hit {
+        if let (Some(sk), Some(entry)) = (src_key, src_entry) {
+            crate::cov_cache::insert(sk, entry);
+        }
         crate::cov_cache::stow_cov_buf(cov);
         prof::add(prof::REPC, t0r);
         prof::add(prof::SRAS, t0r);

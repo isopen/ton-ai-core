@@ -105,6 +105,7 @@ type CoverageMap = HashMap<u128, CovEntry, KeyHasherBuilder>;
 pub(crate) enum PlaneData {
     Cov(Vec<u8>),
     Spans(Vec<u64>),
+    Src(Vec<u32>),
 }
 
 pub(crate) struct CovEntry {
@@ -116,6 +117,7 @@ fn entry_size(e: &CovEntry) -> usize {
     let data = match &e.data {
         PlaneData::Cov(v) => v.capacity(),
         PlaneData::Spans(v) => v.capacity() * 8,
+        PlaneData::Src(v) => v.capacity() * 4,
     };
     data + e.rows.capacity() * 12 + 64
 }
@@ -179,7 +181,7 @@ pub(crate) fn spans_to_cov_entry(spans: &[u64]) -> CovEntry {
     };
     let data = match &mut entry.data {
         PlaneData::Cov(v) => v,
-        PlaneData::Spans(_) => return entry,
+        PlaneData::Spans(_) | PlaneData::Src(_) => return entry,
     };
     if spans.len() >= 64 {
         pre_size(spans, &mut entry.rows, data);
@@ -303,6 +305,7 @@ impl CovCache {
             match &mut entry.data {
                 PlaneData::Cov(v) => v.shrink_to_fit(),
                 PlaneData::Spans(v) => v.shrink_to_fit(),
+                PlaneData::Src(v) => v.shrink_to_fit(),
             }
         }
         self.inserts = self.inserts.saturating_add(1);
