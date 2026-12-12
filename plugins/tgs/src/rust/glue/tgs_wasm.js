@@ -1,4 +1,6 @@
 let wasm = null;
+let instanceGeneration = 0;
+let liveHandles = 0;
 let memory = null;
 let decode = null;
 let encoder = null;
@@ -79,9 +81,33 @@ function setExports(ex) {
     }
     wasm = ex;
     memory = ex.memory;
+    liveHandles = 0;
     decoder = new TextDecoder('utf-8');
     encoder = new TextEncoder();
     inPool.length = 0;
+    instanceGeneration += 1;
+}
+
+export function recycle() {
+    if (!wasm || liveHandles > 0) return false;
+    invalidate();
+    wasm = null;
+    memory = null;
+    return true;
+}
+
+export function liveCount() {
+    return liveHandles;
+}
+
+export function invalidate() {
+    if (wasm) {
+        for (const b of inPool) {
+            if (b && b.ptr) wasm.tgs_free(b.ptr, b.cap);
+        }
+    }
+    inPool.length = 0;
+    instanceGeneration += 1;
 }
 
 function ensureReady() {
@@ -131,7 +157,7 @@ function parseBinaryCall(json, key, cache, lex) {
     const j = writeString(String(json), 0);
     const k = key ? writeString(String(key), 1) : { ptr: 0, len: 0 };
     try {
-        const r = wasm.tgs_parse_binary(j.ptr, j.len, lex, cache ? 1 : 0);
+        const r = wasm.tgs_parse_binary(j.ptr, j.len, k.ptr, k.len, lex, cache ? 1 : 0);
         const out = readResp(r);
         try { return copyBytes(out.ptr, out.len); } finally { freeString(out); }
     } finally {
@@ -155,6 +181,7 @@ export function measure_parse_parts(json) {
 export class TgsRender {
     constructor(json, w, h, key) {
         ensureReady();
+        this._gen = instanceGeneration;
         const j = writeString(String(json), 0);
         const k = key ? writeString(String(key), 1) : { ptr: 0, len: 0 };
         try {
@@ -174,9 +201,15 @@ export class TgsRender {
         }
         this._ptr = 0;
         this._len = 0;
+        liveHandles += 1;
+    }
+
+    _checkAlive() {
+        if (this._gen !== instanceGeneration) fail('tgs render handle belongs to a released wasm instance');
     }
 
     _renderCall(fn, frame, w, h) {
+        this._checkAlive();
         const r = fn(this._handle, frame, w >>> 0, h >>> 0);
         const out = unpack(r);
         if (!out) {
@@ -197,6 +230,7 @@ export class TgsRender {
     }
 
     renderStraight(frame, w, h) {
+        this._checkAlive();
         const wi = Math.max(1, w >>> 0);
         const hi = Math.max(1, h >>> 0);
         if (typeof wasm.tgs_render_straight_ptr === 'function') {
@@ -214,6 +248,7 @@ export class TgsRender {
             this._len = wi * hi * 4;
             return;
         }
+        if (typeof wasm.tgs_render_straight !== 'function') fail('tgs_render_straight is not available');
         this._renderCall(wasm.tgs_render_straight, frame, w, h);
     }
 
@@ -228,30 +263,38 @@ export class TgsRender {
     }
 
     data_ptr() {
+        this._checkAlive();
         return this._ptr;
     }
 
     data_len() {
+        this._checkAlive();
         return this._len;
     }
 
     in_frame() {
+        this._checkAlive();
         return wasm.tgs_render_in_frame(this._handle);
     }
 
     out_frame() {
+        this._checkAlive();
         return wasm.tgs_render_out_frame(this._handle);
     }
 
     frame_count() {
+        this._checkAlive();
         return wasm.tgs_render_frame_count(this._handle);
     }
 
     free() {
-        if (this._handle) {
-            try { wasm.tgs_render_drop(this._handle); } catch { }
-            this._handle = 0;
+        if (this._handle && this._gen === instanceGeneration) {
+            wasm.tgs_render_drop(this._handle);
+            if (liveHandles > 0) liveHandles -= 1;
         }
+        this._handle = 0;
+        this._ptr = 0;
+        this._len = 0;
     }
 }
 

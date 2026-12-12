@@ -216,7 +216,10 @@ export function interpolateKeyframes(property: ParsedProperty, frame: number): a
             let progress = clamp01((frame - kf.t) / duration);
 
             let easing = kf.easing;
-            if (!easing && (kf.o || kf.i)) easing = buildEasing(kf.o, kf.i);
+            if (!easing && (kf.o || kf.i)) {
+                easing = buildEasing(kf.o, kf.i);
+                kf.easing = easing;
+            }
             if (easing) progress = easingValue(easing, progress);
 
             let result: any;

@@ -69,7 +69,7 @@ function jsonValue(r: Reader): any {
             for (let i = 0; i < n; i++) {
                 const k = r.str();
                 const v = jsonValue(r);
-                o[k] = v;
+                Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
             }
             return o;
         }

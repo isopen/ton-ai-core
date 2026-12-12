@@ -13,7 +13,10 @@ struct RenderSlot {
 }
 
 static mut SLOTS: Option<Vec<Option<RenderSlot>>> = None;
-static mut LAST_ERR: Option<Vec<u8>> = None;
+
+std::thread_local! {
+    static LAST_ERR: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
 
 fn slots() -> &'static mut Vec<Option<RenderSlot>> {
     unsafe {
@@ -23,10 +26,7 @@ fn slots() -> &'static mut Vec<Option<RenderSlot>> {
 }
 
 fn set_err(msg: &str) {
-    unsafe {
-        let p = core::ptr::addr_of_mut!(LAST_ERR);
-        *p = Some(msg.as_bytes().to_vec());
-    }
+    LAST_ERR.with(|e| *e.borrow_mut() = Some(msg.as_bytes().to_vec()));
 }
 
 fn pack(ptr: usize, len: u32) -> u64 {
@@ -41,23 +41,29 @@ fn box_vec(v: Vec<u8>) -> u64 {
 }
 
 fn resp() -> u64 {
-    unsafe {
-        let p = core::ptr::addr_of_mut!(LAST_ERR);
-        match &*p {
-            Some(e) => box_vec(e.clone()),
-            None => 0,
-        }
+    LAST_ERR.with(|e| match e.borrow_mut().take() {
+        Some(v) => box_vec(v),
+        None => 0,
+    })
+}
+
+fn range_ok(ptr: u32, len: u32) -> bool {
+    if len == 0 {
+        return true;
     }
+    if ptr == 0 {
+        return false;
+    }
+    let limit = core::arch::wasm32::memory_size::<0>() << 16;
+    (ptr as usize) <= limit && (len as usize) <= limit - (ptr as usize)
 }
 
 fn json_from(ptr: u32, len: u32) -> Option<&'static str> {
-    if len == 0 {
+    if len == 0 || !range_ok(ptr, len) {
         return None;
     }
-    unsafe {
-        let s = core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr as *const u8, len as usize));
-        Some(s)
-    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    core::str::from_utf8(bytes).ok()
 }
 
 fn key_from(ptr: u32, len: u32) -> Option<String> {
@@ -204,7 +210,7 @@ pub extern "C" fn tgs_alloc(len: u32) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn tgs_free(ptr: u32, len: u32) {
-    if ptr == 0 || len == 0 {
+    if ptr == 0 || len == 0 || !range_ok(ptr, len) {
         return;
     }
     unsafe {
@@ -243,7 +249,8 @@ pub extern "C" fn tgs_parse_json(ptr: u32, len: u32, key_ptr: u32, key_len: u32,
 }
 
 #[no_mangle]
-pub extern "C" fn tgs_parse_binary(ptr: u32, len: u32, lex: u8, cache: u8) -> u64 {
+pub extern "C" fn tgs_parse_binary(ptr: u32, len: u32, key_ptr: u32, key_len: u32, lex: u8, cache: u8) -> u64 {
+    let key = key_from(key_ptr, key_len);
     let json = match json_from(ptr, len) {
         Some(s) => s,
         None => {
@@ -251,7 +258,7 @@ pub extern "C" fn tgs_parse_binary(ptr: u32, len: u32, lex: u8, cache: u8) -> u6
             return 0;
         }
     };
-    let opts = Some(crate::ParseOptions { key: None, cache: cache != 0 });
+    let opts = Some(crate::ParseOptions { key, cache: cache != 0 });
     let model = if lex != 0 {
         crate::parse_tgs_lex(json, opts).ok()
     } else {

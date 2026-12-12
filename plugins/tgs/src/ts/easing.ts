@@ -110,8 +110,7 @@ export class CubicBezier {
     }
 }
 
-const interpolatorCache = new Map<string, CubicBezier>();
-const MAX_INTERPOLATORS = 256;
+const interpolatorCache = new WeakMap<object, CubicBezier>();
 
 function easingComponent(v: number | number[] | undefined): number {
     if (Array.isArray(v)) return Number(v[0] ?? 0);
@@ -133,19 +132,10 @@ function clamp01(v: number): number {
 }
 
 export function easingValue(easing: CubicBezierEasing, t: number): number {
-    const { x1, y1, x2, y2 } = easing;
-    const key = x1 + '_' + y1 + '_' + x2 + '_' + y2;
-    let interp = interpolatorCache.get(key);
-    if (interp) {
-        interpolatorCache.delete(key);
-        interpolatorCache.set(key, interp);
-        return interp.value(t);
-    }
-    interp = new CubicBezier(x1, y1, x2, y2);
-    interpolatorCache.set(key, interp);
-    while (interpolatorCache.size > MAX_INTERPOLATORS) {
-        const oldest = interpolatorCache.keys().next().value as string;
-        interpolatorCache.delete(oldest);
+    let interp = interpolatorCache.get(easing);
+    if (!interp) {
+        interp = new CubicBezier(easing.x1, easing.y1, easing.x2, easing.y2);
+        interpolatorCache.set(easing, interp);
     }
     return interp.value(t);
 }

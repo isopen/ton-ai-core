@@ -15,12 +15,24 @@ function dist(x1: number, y1: number, x2: number, y2: number): number {
     return x > y ? x + 0.375 * y : y + 0.375 * x;
 }
 
+const BEZIER_COORD_LIMIT = 1e9;
+
+function isExtreme(seg: CubicBezierSeg): boolean {
+    return [seg.p0, seg.p1, seg.p2, seg.p3].some(
+        (p) =>
+            !(Number.isFinite(p[0]) && Number.isFinite(p[1])) ||
+            Math.abs(p[0]) > BEZIER_COORD_LIMIT ||
+            Math.abs(p[1]) > BEZIER_COORD_LIMIT,
+    );
+}
+
 export function bezierLength(seg: CubicBezierSeg): number {
     const { p0, p1, p2, p3 } = seg;
     const len =
         dist(p0[0], p0[1], p1[0], p1[1]) +
         dist(p1[0], p1[1], p2[0], p2[1]) +
         dist(p2[0], p2[1], p3[0], p3[1]);
+    if (isExtreme(seg)) return len;
     const chord = dist(p0[0], p0[1], p3[0], p3[1]);
     if (len - chord > 0.01) {
         const [left, right] = bezierSplit(seg, 0.5);

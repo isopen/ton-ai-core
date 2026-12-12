@@ -5,7 +5,19 @@ import type {
     ParsedAnimation, ParsedLayer, ParsedShape, ParsedAsset, ParsedTransform, ParsedProperty, ParsedText, TextKeyframe,
 } from './types.js';
 import { MatteType, LayerType, MaskMode } from './types.js';
+import { hasAnimatedProperties } from './static-check.js';
 import type { ParsedMask } from './types.js';
+
+const TS_PROF = typeof location !== 'undefined' && /[?&]tsprof=1/.test(location.search);
+const tsProf = {
+    frames: 0, ms: 0, walkMs: 0, paintMs: 0, fills: 0, strokes: 0,
+    buffers: 0, layers: 0, shapeHit: 0, shapeMiss: 0, readbacks: 0,
+};
+
+function tsProfFlush() {
+    if (!TS_PROF || tsProf.frames === 0 || tsProf.frames % 1000 !== 0) return;
+    console.error('TSPROF ' + JSON.stringify(tsProf));
+}
 
 const EPSILON = 0.000001;
 const DASH_TOLERANCE = 0.1;
@@ -47,9 +59,9 @@ function colorToStyle(color: any, alpha = 1): string {
     return color || '#000';
 }
 
-type Mat3 = [number, number, number, number, number, number];
+export type Mat3 = [number, number, number, number, number, number];
 
-function matTranslate(x: number, y: number): Mat3 {
+export function matTranslate(x: number, y: number): Mat3 {
     return [1, 0, 0, 1, x, y];
 }
 
@@ -64,7 +76,7 @@ function matRotate(deg: number): Mat3 {
     return [c, s, -s, c, 0, 0];
 }
 
-function matMul(m1: Mat3, m2: Mat3): Mat3 {
+export function matMul(m1: Mat3, m2: Mat3): Mat3 {
     return [
         m1[0] * m2[0] + m1[2] * m2[1],
         m1[1] * m2[0] + m1[3] * m2[1],
@@ -79,12 +91,8 @@ function matApply(m: Mat3, x: number, y: number): [number, number] {
     return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
 }
 
-function matScaleOf(m: Mat3): number {
-    const p1 = matApply(m, 0, 0);
-    const p2 = matApply(m, SQRT_2, SQRT_2);
-    const dx = p2[0] - p1[0];
-    const dy = p2[1] - p1[1];
-    return Math.sqrt(dx * dx + dy * dy) / 2;
+export function matScaleOf(m: Mat3): number {
+    return Math.hypot(m[0] + m[2], m[1] + m[3]) / SQRT_2;
 }
 
 function clamp01(v: number): number {
@@ -144,7 +152,23 @@ function positionAngle(prop: any, frame: number): number {
     return 0;
 }
 
-function matFromTransform(tr: any, frame: number, autoOrient = false): Mat3 {
+const staticTransformCache = new WeakMap<object, Mat3>();
+
+function propIsStatic(prop: any): boolean {
+    if (!prop || typeof prop !== 'object') return true;
+    return !prop.animated && !prop.x && !prop.y;
+}
+
+function transformIsStatic(tr: any): boolean {
+    return propIsStatic(tr?.position) && propIsStatic(tr?.rotation) && propIsStatic(tr?.scale)
+        && propIsStatic(tr?.anchor) && propIsStatic(tr?.skew) && propIsStatic(tr?.skewAxis);
+}
+
+export function matFromTransform(tr: any, frame: number, autoOrient = false): Mat3 {
+    if (!autoOrient && tr && typeof tr === 'object') {
+        const cached = staticTransformCache.get(tr);
+        if (cached) return cached;
+    }
     const pos = resolveProp(tr?.position, frame, [0, 0]);
     let rot = toNumber(resolveProp(tr?.rotation, frame, 0));
     if (autoOrient) rot += positionAngle(tr?.position, frame);
@@ -165,6 +189,7 @@ function matFromTransform(tr: any, frame: number, autoOrient = false): Mat3 {
     }
     m = matMul(m, matScale(sx / 100, sy / 100));
     m = matMul(m, matTranslate(-toNumber(anc[0]), -toNumber(anc[1])));
+    if (!autoOrient && tr && typeof tr === 'object' && transformIsStatic(tr)) staticTransformCache.set(tr, m);
     return m;
 }
 
@@ -189,12 +214,12 @@ function intersectRect(a: Rect, b: Rect): Rect | null {
     return { x, y, w, h };
 }
 
-interface PathCmd {
+export interface PathCmd {
     type: 'M' | 'L' | 'C' | 'Z';
     pts?: number[];
 }
 
-interface Rect {
+export interface Rect {
     x: number;
     y: number;
     w: number;
@@ -424,7 +449,60 @@ function drawCmds(ctx: CanvasRenderingContext2D, cmds: PathCmd[]) {
     }
 }
 
-function transformCmds(cmds: PathCmd[], m: Mat3): PathCmd[] {
+const HAS_PATH2D = typeof Path2D !== 'undefined';
+const PATH2D_PROP = Symbol('tgsPath2D');
+let scratchMatrix: any = null;
+
+function matrixTransform(m: Mat3): any {
+    if (!scratchMatrix) scratchMatrix = typeof DOMMatrix !== 'undefined' ? new DOMMatrix() : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    scratchMatrix.a = m[0];
+    scratchMatrix.b = m[1];
+    scratchMatrix.c = m[2];
+    scratchMatrix.d = m[3];
+    scratchMatrix.e = m[4];
+    scratchMatrix.f = m[5];
+    return scratchMatrix;
+}
+
+function localPath(cmds: PathCmd[]): Path2D {
+    const cached = (cmds as any)[PATH2D_PROP];
+    if (cached) return cached;
+    const path = new Path2D();
+    for (const cmd of cmds) {
+        if (cmd.type === 'M') path.moveTo(cmd.pts![0], cmd.pts![1]);
+        else if (cmd.type === 'L') path.lineTo(cmd.pts![0], cmd.pts![1]);
+        else if (cmd.type === 'C') path.bezierCurveTo(cmd.pts![0], cmd.pts![1], cmd.pts![2], cmd.pts![3], cmd.pts![4], cmd.pts![5]);
+        else if (cmd.type === 'Z') path.closePath();
+    }
+    (cmds as any)[PATH2D_PROP] = path;
+    return path;
+}
+
+function drawCmdsTransformed(ctx: CanvasRenderingContext2D, cmds: PathCmd[], m: Mat3): boolean {
+    let drew = false;
+    for (const cmd of cmds) {
+        if (cmd.type === 'Z') {
+            ctx.closePath();
+            continue;
+        }
+        const p = cmd.pts!;
+        if (cmd.type === 'M') {
+            ctx.moveTo(m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]);
+        } else if (cmd.type === 'L') {
+            ctx.lineTo(m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]);
+        } else if (cmd.type === 'C') {
+            ctx.bezierCurveTo(
+                m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5],
+                m[0] * p[2] + m[2] * p[3] + m[4], m[1] * p[2] + m[3] * p[3] + m[5],
+                m[0] * p[4] + m[2] * p[5] + m[4], m[1] * p[4] + m[3] * p[5] + m[5],
+            );
+        }
+        drew = true;
+    }
+    return drew;
+}
+
+export function transformCmds(cmds: PathCmd[], m: Mat3): PathCmd[] {
     const out: PathCmd[] = [];
     for (const cmd of cmds) {
         if (cmd.type === 'M') {
@@ -454,7 +532,51 @@ function reverseVerts(verts: any[]): any[] {
     return out;
 }
 
+const staticShapeCmds = new WeakMap<ParsedShape, PathCmd[] | null>();
+let animatedShapeFrame = NaN;
+let animatedShapeCmds = new Map<ParsedShape, PathCmd[] | null>();
+
+function shapeIsStatic(shape: ParsedShape): boolean {
+    if (shape.type === 'path') return propIsStatic(shape.vertices);
+    if (shape.type === 'ellipse') return propIsStatic(shape.position) && propIsStatic(shape.size);
+    if (shape.type === 'rect') {
+        return propIsStatic(shape.position) && propIsStatic(shape.size)
+            && (shape.rd ? propIsStatic(shape.rd.radius) : propIsStatic(shape.radius) && propIsStatic(shape.roundness));
+    }
+    if (shape.type === 'star') {
+        return propIsStatic(shape.points) && propIsStatic(shape.innerRadius) && propIsStatic(shape.outerRadius)
+            && propIsStatic(shape.innerRoundness) && propIsStatic(shape.outerRoundness)
+            && propIsStatic(shape.rotation) && propIsStatic(shape.position);
+    }
+    return false;
+}
+
 function shapeCmds(shape: ParsedShape, frame: number): PathCmd[] | null {
+    if (shapeIsStatic(shape)) {
+        if (staticShapeCmds.has(shape)) {
+            tsProf.shapeHit++;
+            return staticShapeCmds.get(shape)!;
+        }
+        const out = shapeCmdsImpl(shape, frame);
+        staticShapeCmds.set(shape, out);
+        tsProf.shapeMiss++;
+        return out;
+    }
+    if (animatedShapeFrame !== frame) {
+        animatedShapeCmds.clear();
+        animatedShapeFrame = frame;
+    }
+    if (animatedShapeCmds.has(shape)) {
+        tsProf.shapeHit++;
+        return animatedShapeCmds.get(shape)!;
+    }
+    const out = shapeCmdsImpl(shape, frame);
+    animatedShapeCmds.set(shape, out);
+    tsProf.shapeMiss++;
+    return out;
+}
+
+function shapeCmdsImpl(shape: ParsedShape, frame: number): PathCmd[] | null {
     const type = shape.type;
 
     if (type === 'roundedCorner') return null;
@@ -522,7 +644,7 @@ function shapeCmds(shape: ParsedShape, frame: number): PathCmd[] | null {
     return null;
 }
 
-function resolveProp(prop: any, frame: number, def?: any): any {
+export function resolveProp(prop: any, frame: number, def?: any): any {
     if (prop && typeof prop === 'object' && 'animated' in prop) {
         const v = interpolateKeyframes(prop, frame);
         return v ?? def;
@@ -530,7 +652,7 @@ function resolveProp(prop: any, frame: number, def?: any): any {
     return prop ?? def;
 }
 
-function toNumber(v: any): number {
+export function toNumber(v: any): number {
     if (typeof v === 'number') return v;
     if (Array.isArray(v)) return v[0] ?? 0;
     return Number(v) || 0;
@@ -595,7 +717,7 @@ function trimSegment(rawStart: number, rawEnd: number, rawOffset: number): [numb
     }
 }
 
-function dasher(cmds: PathCmd[], dash: number[]): PathCmd[] {
+export function dasher(cmds: PathCmd[], dash: number[]): PathCmd[] {
     const result: PathCmd[] = [];
     const size = 2;
     if (!dash || dash.length === 0) return cmds;
@@ -737,17 +859,17 @@ function trimPath(cmds: PathCmd[], start: number, end: number): PathCmd[] {
     return dasher(cmds, dash);
 }
 
-interface CapturedPath {
+export interface CapturedPath {
     cmds: PathCmd[];
     matrix: Mat3;
 }
 
-interface PaintItem {
+export interface PaintItem {
     cmds: PathCmd[];
     matrix: Mat3;
 }
 
-interface PaintRec {
+export interface PaintRec {
     shape: ParsedShape;
     items: PaintItem[];
     trims: ParsedShape[];
@@ -755,13 +877,13 @@ interface PaintRec {
     alpha: number;
 }
 
-interface WalkState {
+export interface WalkState {
     paths: CapturedPath[];
     paints: PaintRec[];
     repeatCopies: RepeatCopyRec[];
 }
 
-interface RepeatCopyRec {
+export interface RepeatCopyRec {
     shape: ParsedShape;
     content: ParsedShape[];
     mat: Mat3;
@@ -828,7 +950,7 @@ function renderRepeatCopies(ctx: CanvasRenderingContext2D, rec: RepeatCopyRec, f
     }
 }
 
-function walkShapeGroup(shapes: ParsedShape[], frame: number, mat: Mat3, alpha: number, walk: WalkState, start: number) {
+export function walkShapeGroup(shapes: ParsedShape[], frame: number, mat: Mat3, alpha: number, walk: WalkState, start: number) {
     for (let i = shapes.length - 1; i >= 0; i--) {
         if (shapes[i].type !== 'repeater') continue;
         walk.repeatCopies.push({ shape: shapes[i], content: shapes.slice(0, i), mat, alpha });
@@ -884,7 +1006,7 @@ function walkShapeGroup(shapes: ParsedShape[], frame: number, mat: Mat3, alpha: 
         const ownCount = p.cutoff - start;
         const items: PaintItem[] = [];
         for (let i = 0; i < ownCount; i++) {
-            items.push({ cmds: walk.paths[start + i].cmds.slice(), matrix: walk.paths[start + i].matrix });
+            items.push({ cmds: walk.paths[start + i].cmds, matrix: walk.paths[start + i].matrix });
         }
         for (const te of trimEntries) {
             if (te.geomCount <= 0) continue;
@@ -983,9 +1105,43 @@ function applyTrimToItems(items: PaintItem[], trim: ParsedShape, frame: number, 
     }
 }
 
+const colorStyleCache = new Map<number, string>();
+
+function cachedColorStyle(color: any, alpha: number): string {
+    let key: number | null = null;
+    let colorAlpha = 1;
+    if (typeof color === 'number') {
+        key = ((color & 0xffffff) << 8) >>> 0;
+    } else if (Array.isArray(color) && color.length >= 3) {
+        const r = Math.round(color[0] * 255);
+        const g = Math.round(color[1] * 255);
+        const b = Math.round(color[2] * 255);
+        if (color.length > 3) colorAlpha = color[3];
+        key = (((r << 16) | (g << 8) | b) << 8) >>> 0;
+    }
+    if (key === null) return colorToStyle(color, alpha);
+    const a = Math.max(0, Math.min(255, Math.round(alpha * colorAlpha * 255)));
+    const full = (key | a) >>> 0;
+    let style = colorStyleCache.get(full);
+    if (style === undefined) {
+        if (colorStyleCache.size >= 4096) colorStyleCache.clear();
+        style = colorToStyle(color, alpha);
+        colorStyleCache.set(full, style);
+    }
+    return style;
+}
+
 function paintColorStyle(paint: PaintRec, frame: number): string {
-    const alpha = paint.alpha;
-    return colorToStyle(resolveProp(paint.shape.color, frame, [0, 0, 0]), alpha);
+    return cachedColorStyle(resolveProp(paint.shape.color, frame, [0, 0, 0]), paint.alpha);
+}
+
+function addGradientStop(grad: CanvasGradient, off: number, r: number, g: number, b: number, a: number): void {
+    if (!Number.isFinite(off) || !Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) return;
+    const cr = Math.max(0, Math.min(255, Math.round(r)));
+    const cg = Math.max(0, Math.min(255, Math.round(g)));
+    const cb = Math.max(0, Math.min(255, Math.round(b)));
+    const ca = Math.max(0, Math.min(1, a));
+    grad.addColorStop(Math.max(0, Math.min(1, off)), `rgba(${cr},${cg},${cb},${ca})`);
 }
 
 function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: number): CanvasGradient | null {
@@ -1012,7 +1168,7 @@ function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: nu
             for (const entry of stops) {
                 const off = toNumber(entry[0]);
                 const a = entry.length > 4 ? toNumber(entry[4]) * alpha : alpha;
-                grad.addColorStop(Math.max(0, Math.min(1, off)), `rgba(${Math.round(entry[1] * 255)},${Math.round(entry[2] * 255)},${Math.round(entry[3] * 255)},${a})`);
+                addGradientStop(grad, off, entry[1] * 255, entry[2] * 255, entry[3] * 255, a);
             }
         } else {
             const pointCount = g.colorPoints && g.colorPoints > 0 ? g.colorPoints : 0;
@@ -1030,7 +1186,7 @@ function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: nu
                     const g2 = Math.round(toNumber(stops[i + 2]) * 255);
                     const b = Math.round(toNumber(stops[i + 3]) * 255);
                     const a = toNumber(stops[i + 4]) * alpha;
-                    grad.addColorStop(Math.max(0, Math.min(1, off)), `rgba(${r},${g2},${b},${a})`);
+                    addGradientStop(grad, off, r, g2, b, a);
                 }
             } else if (colorLen > 0) {
                 const alphaStops: Array<[number, number]> = [];
@@ -1059,7 +1215,7 @@ function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: nu
                     const g2 = Math.round(toNumber(stops[i + 2]) * 255);
                     const b = Math.round(toNumber(stops[i + 3]) * 255);
                     const a = Math.max(0, Math.min(1, sampleAlpha(off))) * alpha;
-                    grad.addColorStop(Math.max(0, Math.min(1, off)), `rgba(${r},${g2},${b},${a})`);
+                    addGradientStop(grad, off, r, g2, b, a);
                 }
             } else {
                 let channels = 4;
@@ -1074,7 +1230,7 @@ function paintGradient(ctx: CanvasRenderingContext2D, paint: PaintRec, frame: nu
                     const g2 = Math.round(toNumber(stops[i + 2]) * 255);
                     const b = Math.round(toNumber(stops[i + 3]) * 255);
                     const a = hasAlpha ? toNumber(stops[i + 4]) * alpha : alpha;
-                    grad.addColorStop(Math.max(0, Math.min(1, off)), `rgba(${r},${g2},${b},${a})`);
+                    addGradientStop(grad, off, r, g2, b, a);
                 }
             }
         }
@@ -1087,17 +1243,27 @@ function drawPaints(ctx: CanvasRenderingContext2D, paints: PaintRec[], frame: nu
         const paint = paints[i];
         const type = paint.shape.type;
 
-        const cmds: PathCmd[] = [];
-        for (const it of paint.items) {
-            if (it.cmds.length === 0) continue;
-            cmds.push(...transformCmds(it.cmds, it.matrix));
+        let path: Path2D | null = null;
+        let drew = false;
+        if (HAS_PATH2D) {
+            path = new Path2D();
+            for (const it of paint.items) {
+                if (it.cmds.length === 0) continue;
+                path.addPath(localPath(it.cmds), matrixTransform(it.matrix));
+                drew = true;
+            }
+        } else {
+            ctx.beginPath();
+            for (const it of paint.items) {
+                if (it.cmds.length === 0) continue;
+                if (drawCmdsTransformed(ctx, it.cmds, it.matrix)) drew = true;
+            }
         }
-        if (cmds.length === 0) continue;
+        if (!drew) continue;
 
         const isFill = type === 'fill' || type === 'gradientFill';
         if (isFill) {
-            ctx.beginPath();
-            drawCmds(ctx, cmds);
+            tsProf.fills++;
             const grad = paintGradient(ctx, paint, frame);
             if (grad) {
                 ctx.fillStyle = grad;
@@ -1105,24 +1271,25 @@ function drawPaints(ctx: CanvasRenderingContext2D, paints: PaintRec[], frame: nu
                 ctx.fillStyle = paintColorStyle(paint, frame);
             }
             const rule = paint.shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
-            ctx.fill(rule);
+            if (path) ctx.fill(path, rule);
+            else ctx.fill(rule);
         } else {
-            ctx.beginPath();
-            drawCmds(ctx, cmds);
+            tsProf.strokes++;
             const grad = paintGradient(ctx, paint, frame);
             if (grad) {
                 ctx.strokeStyle = grad;
             } else {
                 ctx.strokeStyle = paintColorStyle(paint, frame);
             }
-            const width = toNumber(resolveProp(paint.shape.strokeWidth, frame, 0)) * matScaleOf(paint.matrix);
+            const scale = matScaleOf(paint.matrix);
+            const width = toNumber(resolveProp(paint.shape.strokeWidth, frame, 0)) * scale;
+            if (!(width > 0)) continue;
             ctx.lineWidth = width;
             const lc = paint.shape.lineCap;
             if (lc != null) ctx.lineCap = (['butt', 'round', 'square'][lc - 1] || 'butt') as CanvasLineCap;
             const lj = paint.shape.lineJoin;
             if (lj != null) ctx.lineJoin = (['miter', 'round', 'bevel'][lj - 1] || 'miter') as CanvasLineJoin;
             if (paint.shape.miterLimit != null) ctx.miterLimit = paint.shape.miterLimit;
-            const scale = matScaleOf(paint.matrix);
             const dashValues: number[] = [];
             let dashOffset = 0;
             if (paint.shape.dashes) {
@@ -1150,9 +1317,12 @@ function drawPaints(ctx: CanvasRenderingContext2D, paints: PaintRec[], frame: nu
             if (pattern) {
                 ctx.setLineDash(pattern);
                 ctx.lineDashOffset = dashOffset;
-                ctx.stroke();
+                if (path) ctx.stroke(path);
+                else ctx.stroke();
                 ctx.setLineDash([]);
                 ctx.lineDashOffset = 0;
+            } else if (path) {
+                ctx.stroke(path);
             } else {
                 ctx.stroke();
             }
@@ -1160,20 +1330,49 @@ function drawPaints(ctx: CanvasRenderingContext2D, paints: PaintRec[], frame: nu
     }
 }
 
-function renderShapes(ctx: CanvasRenderingContext2D, shapes: ParsedShape[], frame: number, mat: Mat3) {
-    const walk: WalkState = { paths: [], paints: [], repeatCopies: [] };
-    walkShapeGroup(shapes, frame, mat, 1, walk, 0);
-    for (const copy of walk.repeatCopies) renderRepeatCopies(ctx, copy, frame);
-    drawPaints(ctx, walk.paints, frame);
+const walkPool: WalkState[] = [];
+
+function acquireWalk(): WalkState {
+    const walk = walkPool.pop();
+    if (!walk) return { paths: [], paints: [], repeatCopies: [] };
+    walk.paths.length = 0;
+    walk.paints.length = 0;
+    walk.repeatCopies.length = 0;
+    return walk;
 }
 
-function layerVisible(layer: ParsedLayer, frame: number): boolean {
+function releaseWalk(walk: WalkState): void {
+    walk.paths.length = 0;
+    walk.paints.length = 0;
+    walk.repeatCopies.length = 0;
+    if (walkPool.length < 16) walkPool.push(walk);
+}
+
+function renderShapes(ctx: CanvasRenderingContext2D, shapes: ParsedShape[], frame: number, mat: Mat3) {
+    const t0 = TS_PROF ? performance.now() : 0;
+    const walk = acquireWalk();
+    try {
+        walkShapeGroup(shapes, frame, mat, 1, walk, 0);
+        const t1 = TS_PROF ? performance.now() : 0;
+        for (const copy of walk.repeatCopies) renderRepeatCopies(ctx, copy, frame);
+        drawPaints(ctx, walk.paints, frame);
+        if (TS_PROF) {
+            const t2 = performance.now();
+            tsProf.walkMs += t1 - t0;
+            tsProf.paintMs += t2 - t1;
+        }
+    } finally {
+        releaseWalk(walk);
+    }
+}
+
+export function layerVisible(layer: ParsedLayer, frame: number): boolean {
     if (layer.inFrame != null && frame < layer.inFrame) return false;
     if (layer.outFrame != null && frame > layer.outFrame) return false;
     return true;
 }
 
-function layerCombinedMatrix(layer: ParsedLayer, frame: number, layerById: Map<number, ParsedLayer>, base: Mat3): Mat3 {
+export function layerCombinedMatrix(layer: ParsedLayer, frame: number, layerById: Map<number, ParsedLayer>, base: Mat3): Mat3 {
     const chain: Mat3[] = [];
     let parent = layer.parentIndex != null ? layerById.get(layer.parentIndex) : undefined;
     let depth = 0;
@@ -1195,6 +1394,7 @@ const MAX_BUFFER_POOL_PIXELS = 12_000_000;
 let bufferPoolPixels = 0;
 
 function getBuffer(w: number, h: number, tag: string): HTMLCanvasElement {
+    tsProf.buffers++;
     const key = tag + ':' + w + 'x' + h;
     let c = bufferPool.get(key);
     if (c) {
@@ -1247,6 +1447,18 @@ function applyLuma(canvas: HTMLCanvasElement) {
 
 export type LayerOrder = 'default' | 'reversed';
 
+const layerIndexCache = new WeakMap<ParsedLayer[], Map<number, ParsedLayer>>();
+
+function layerIndexMap(layers: ParsedLayer[]): Map<number, ParsedLayer> {
+    let map = layerIndexCache.get(layers);
+    if (!map) {
+        map = new Map<number, ParsedLayer>();
+        for (const l of layers) map.set(l.index, l);
+        layerIndexCache.set(layers, map);
+    }
+    return map;
+}
+
 function renderCompLayers(
     ctx: CanvasRenderingContext2D,
     layers: ParsedLayer[],
@@ -1259,8 +1471,7 @@ function renderCompLayers(
     layerOrder: LayerOrder = 'default',
     hiddenLayers?: (name?: string) => boolean,
 ) {
-    const layerById = new Map<number, ParsedLayer>();
-    for (const l of layers) layerById.set(l.index, l);
+    const layerById = layerIndexMap(layers);
 
     if (layerOrder === 'reversed') {
         const matteFor = new Map<number, ParsedLayer>();
@@ -1476,6 +1687,17 @@ let precompDepth = 0;
 const imageBitmaps = new Map<string, ImageBitmap | null>();
 const imageDecodes = new Map<string, Promise<ImageBitmap | null>>();
 const MAX_IMAGE_BITMAPS = 200;
+const MAX_IMAGE_PIXELS = 16 * 1024 * 1024;
+
+function imageCacheKey(a: ParsedAsset): string {
+    const p = a.p || '';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < p.length; i++) {
+        h ^= p.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return `${a.id}:${p.length}:${(h >>> 0).toString(16)}`;
+}
 
 function evictOldestImageCache(): void {
     if (imageBitmaps.size < MAX_IMAGE_BITMAPS) return;
@@ -1490,13 +1712,14 @@ function evictOldestImageCache(): void {
 
 function decodeImageAsset(a: ParsedAsset): ImageBitmap | null {
     if (!a.p) return null;
-    const cachedBmp = imageBitmaps.get(a.id);
+    const key = imageCacheKey(a);
+    const cachedBmp = imageBitmaps.get(key);
     if (cachedBmp !== undefined && cachedBmp !== null) {
-        imageBitmaps.delete(a.id);
-        imageBitmaps.set(a.id, cachedBmp);
+        imageBitmaps.delete(key);
+        imageBitmaps.set(key, cachedBmp);
         return cachedBmp;
     }
-    if (imageDecodes.has(a.id)) return null;
+    if (imageDecodes.has(key)) return null;
     const raw = a.p;
     const b64 = raw.startsWith('data:') ? raw.slice(raw.indexOf(',') + 1) : raw;
     const p = (async () => {
@@ -1505,15 +1728,20 @@ function decodeImageAsset(a: ParsedAsset): ImageBitmap | null {
             const bin = atob(b64);
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            return await createImageBitmap(new Blob([bytes]));
+            const bmp = await createImageBitmap(new Blob([bytes]));
+            if (bmp.width * bmp.height > MAX_IMAGE_PIXELS) {
+                try { bmp.close(); } catch {}
+                return null;
+            }
+            return bmp;
         } catch {
             return null;
         } finally {
-            imageDecodes.delete(a.id);
+            imageDecodes.delete(key);
         }
     })();
-    imageDecodes.set(a.id, p);
-    void p.then((b) => { if (b) { evictOldestImageCache(); imageBitmaps.set(a.id, b); } });
+    imageDecodes.set(key, p);
+    void p.then((b) => { if (b) { evictOldestImageCache(); imageBitmaps.set(key, b); } });
     return null;
 }
 
@@ -1897,6 +2125,7 @@ function renderLayerInner(
     hiddenLayers?: (name?: string) => boolean,
 ) {
     if (!layerVisible(layer, frame)) return;
+    tsProf.layers++;
 
     const m = layerCombinedMatrix(layer, frame, layerById, base);
 
@@ -1943,6 +2172,18 @@ function renderLayerInner(
     }
 }
 
+const staticAnimCache = new WeakMap<ParsedAnimation, boolean>();
+const staticFrameCache = new WeakMap<HTMLCanvasElement, { anim: ParsedAnimation; w: number; h: number }>();
+
+function isStaticAnimation(anim: ParsedAnimation): boolean {
+    let v = staticAnimCache.get(anim);
+    if (v === undefined) {
+        v = !hasAnimatedProperties(anim);
+        staticAnimCache.set(anim, v);
+    }
+    return v;
+}
+
 export function renderFrame(
     canvas: HTMLCanvasElement,
     anim: ParsedAnimation,
@@ -1967,15 +2208,84 @@ export function renderFrame(
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
 
+    const cacheable = layerOrder === 'default' && !hiddenLayers && isStaticAnimation(anim);
+    if (cacheable) {
+        const cached = staticFrameCache.get(canvas);
+        if (cached && cached.anim === anim && cached.w === w && cached.h === h) return;
+    }
+
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     const root = compositionMatrix(anim, canvas.width, canvas.height);
     const clip: Rect = { x: 0, y: 0, w: canvas.width, h: canvas.height };
+    const t0 = TS_PROF ? performance.now() : 0;
     renderCompLayers(ctx, anim.layers, frame, root, 1, clip, anim.assets, anim, layerOrder, hiddenLayers);
+    if (TS_PROF) {
+        tsProf.ms += performance.now() - t0;
+        tsProf.frames++;
+        tsProfFlush();
+    }
+    if (cacheable) staticFrameCache.set(canvas, { anim, w, h });
 }
 
-function compositionMatrix(anim: ParsedAnimation, w: number, h: number): Mat3 {
+const frameCacheIds = new WeakMap<ParsedAnimation, number>();
+let nextFrameCacheId = 1;
+const frameCacheEntries = new Map<string, ImageData>();
+let frameCacheBytes = 0;
+const FRAME_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+export function renderFrameCached(
+    canvas: HTMLCanvasElement,
+    anim: ParsedAnimation,
+    frame: number,
+    dpr: number,
+    displayW?: number,
+    displayH?: number,
+    layerOrder: LayerOrder = 'default',
+    hiddenLayers?: (name?: string) => boolean,
+): ImageData | null {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    if (layerOrder !== 'default' || hiddenLayers) {
+        renderFrame(canvas, anim, frame, dpr, displayW, displayH, layerOrder, hiddenLayers);
+        return ctx.getImageData(0, 0, canvas.width, canvas.height);
+    }
+    const dispW = displayW ?? (canvas.clientWidth || anim.width);
+    const dispH = displayH ?? (canvas.clientHeight || anim.height);
+    if (dispW === 0 || dispH === 0) return null;
+    const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const w = Math.round(dispW * scale);
+    const h = Math.round(dispH * scale);
+    let id = frameCacheIds.get(anim);
+    if (id === undefined) {
+        id = nextFrameCacheId++;
+        frameCacheIds.set(anim, id);
+    }
+    const key = `${id}:${frame}:${w}x${h}`;
+    const hit = frameCacheEntries.get(key);
+    if (hit) {
+        frameCacheEntries.delete(key);
+        frameCacheEntries.set(key, hit);
+        return hit;
+    }
+    renderFrame(canvas, anim, frame, dpr, displayW, displayH);
+    if (canvas.width !== w || canvas.height !== h) return null;
+    const data = ctx.getImageData(0, 0, w, h);
+    tsProf.readbacks++;
+    frameCacheEntries.set(key, data);
+    frameCacheBytes += data.data.length;
+    while (frameCacheBytes > FRAME_CACHE_MAX_BYTES) {
+        const oldest = frameCacheEntries.keys().next().value;
+        if (oldest === undefined) break;
+        const entry = frameCacheEntries.get(oldest)!;
+        frameCacheEntries.delete(oldest);
+        frameCacheBytes -= entry.data.length;
+    }
+    return data;
+}
+
+export function compositionMatrix(anim: ParsedAnimation, w: number, h: number): Mat3 {
     const sx = w / anim.width;
     const sy = h / anim.height;
     const scale = Math.min(sx, sy);

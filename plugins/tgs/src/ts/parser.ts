@@ -56,14 +56,14 @@ function parseGradientShape(s: TgsShape): ParsedGradient {
 }
 
 function parseShape(s: TgsShape): ParsedShape | undefined {
-    if (s.hd) return undefined;
+    if (!s || typeof s !== 'object' || s.hd) return undefined;
     const type = SHAPE_TYPE_MAP[s.ty] || s.ty;
     const result: ParsedShape = { type };
 
     if (s.nm) result.name = s.nm;
     if (s.mn) result.matchName = s.mn;
     if (s.ix != null) result.index = s.ix;
-    if (s.it) {
+    if (Array.isArray(s.it)) {
         result.children = s.it.map(parseShape).filter((c): c is ParsedShape => !!c);
     }
 
@@ -226,6 +226,7 @@ function parseText(t: TgsText): ParsedText | undefined {
 }
 
 function parseLayer(l: TgsLayer): ParsedLayer | undefined {
+    if (!l || typeof l !== 'object') return undefined;
     if (l.parent != null && l.parent === l.ind) return undefined;
 
     const typeMap: Record<number, LayerType> = {
@@ -336,15 +337,21 @@ function cachePut(key: string, value: ParsedAnimation): void {
 }
 
 function parseAnimation(data: TgsAnimation): ParsedAnimation {
-    const layers = data.layers.map(parseLayer).filter((l): l is ParsedLayer => !!l);
-    const assets: ParsedAsset[] = (data.assets || []).map((a: TgsAsset) => ({
-        id: a.id,
-        w: a.w,
-        h: a.h,
-        u: a.u,
-        p: a.p,
-        layers: a.layers ? a.layers.map(parseLayer).filter((l): l is ParsedLayer => !!l) : undefined,
-    }));
+    const layers = data.layers
+        .filter((l): l is TgsLayer => !!l && typeof l === 'object')
+        .map(parseLayer)
+        .filter((l): l is ParsedLayer => !!l);
+    const assetsIn = Array.isArray(data.assets) ? data.assets : [];
+    const assets: ParsedAsset[] = assetsIn
+        .filter((a): a is TgsAsset => !!a && typeof a === 'object')
+        .map((a: TgsAsset) => ({
+            id: a.id,
+            w: a.w,
+            h: a.h,
+            u: a.u,
+            p: a.p,
+            layers: Array.isArray(a.layers) ? a.layers.map(parseLayer).filter((l): l is ParsedLayer => !!l) : undefined,
+        }));
 
     return {
         width: data.w || 512,
@@ -372,6 +379,10 @@ export function parseTgs(json: string, options?: ParseOptions): ParsedAnimation 
     try {
         data = JSON.parse(json);
     } catch {
+        throw new Error('Invalid TGS JSON');
+    }
+
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
         throw new Error('Invalid TGS JSON');
     }
 

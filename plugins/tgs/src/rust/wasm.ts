@@ -40,6 +40,10 @@ export function enableTgsWasmLogging(v: boolean): void {
 
 export function deinitTgsWasm(): void {
     generation += 1;
+    const mod: any = wasmModule;
+    if (mod && typeof mod.invalidate === 'function') {
+        try { mod.invalidate(); } catch {}
+    }
     wasmModule = null;
     wasmSimd = false;
     initPromise = null;
@@ -53,7 +57,7 @@ export function isTgsWasmSimd(): boolean {
     return wasmModule !== null && wasmSimd;
 }
 
-const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 86, 1, 4, 127, 1, 124, 11]);
+const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 1, 123, 0]);
 
 export function isWasmSimdSupported(): boolean {
     try {
@@ -96,7 +100,7 @@ async function activate(wasmBinary?: Uint8Array, gen = generation): Promise<bool
     }
     if (gen !== generation) return false;
     wasmModule = mod;
-    wasmSimd = true;
+    wasmSimd = isWasmSimdSupported();
     if (loggingEnabled) log.info('tgs-rust WASM active (parse backend, simd128)');
     else log.info('tgs-rust WASM active (per-op logs off, simd128). Enable: enableTgsWasmLogging(true)');
     return true;
