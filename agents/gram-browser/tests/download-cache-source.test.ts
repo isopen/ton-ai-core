@@ -156,6 +156,11 @@ describe('worker download results always carry a cacheSource', () => {
     assert.match(ret, /cacheSource:\s*serverType/);
   });
 
+  test('thumb downloads do not borrow the full document size as knownSize', () => {
+    const body = functionBody(src, 'downloadFile_');
+    assert.ok(body.includes('const knownSize = (document?.thumb_size || photo?.thumb_size) && !totalSize ? 0 :'));
+  });
+
   test('the precise-retry path reports a cacheSource too', () => {
     const body = functionBody(src, 'downloadFile_');
     const ret = body.slice(body.indexOf('const res2: DownloadResult'));

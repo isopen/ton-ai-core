@@ -80,7 +80,7 @@ function initApp() {
 
   try {
     // @ts-ignore
-    const w = new SharedWorker(new URL('./worker/shared-worker.ts', import.meta.url) as any, { name: 'gram-browser-v3' } as any);
+    const w = new SharedWorker(new URL('./worker/shared-worker.ts', import.meta.url) as any, { name: 'gram-browser-v4' } as any);
     w.port.start();
     setTimeout(() => { try { w.port.close(); } catch {} }, 10000);
   } catch {}
@@ -88,9 +88,13 @@ function initApp() {
   if ('serviceWorker' in navigator) {
     const isDev = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') && location.port === '8080';
     if (isDev) {
-      try { (window as any).caches?.delete('gram-v8').catch?.(() => {}); } catch {}
-      navigator.serviceWorker.getRegistrations().then((regs) => {
-        regs.forEach((r) => { try { r.unregister().catch(() => {}); } catch {} });
+      try {
+        const cacheStore = (window as any).caches;
+        cacheStore?.keys?.().then((keys: string[]) => Promise.all(keys.filter((k: string) => k.startsWith('gram-')).map((k: string) => cacheStore.delete(k)))).catch?.(() => {});
+      } catch {}
+      navigator.serviceWorker.getRegistrations().then(async (regs) => {
+        await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+        await navigator.serviceWorker.register('/sw.js').catch(() => {});
       }).catch(() => {});
     } else {
       navigator.serviceWorker.register('/sw.js').catch(() => {});

@@ -23,6 +23,10 @@ export class TelegramWorkerClient {
         this.updateHandler = handler;
     }
 
+    attachMediaPort(port: MessagePort): void {
+        this.client.attachMediaPort(port);
+    }
+
     async start(apiId: number, apiHash: string): Promise<void> {
         await this.client.start(apiId, apiHash);
     }
@@ -64,8 +68,8 @@ export class TelegramWorkerClient {
         await this.client.clearPendingAuth(phoneNumber);
     }
 
-    async sendMessage(message: string, peer: Record<string, any>, entities?: Array<{ offset: number; length: number; document_id: string }>, topMsgId?: number): Promise<any> {
-        return await this.client.sendMessage(message, peer, entities, topMsgId);
+    async sendMessage(message: string, peer: Record<string, any>, entities?: Array<{ offset: number; length: number; document_id: string }>, topMsgId?: number, replyStoryId?: number): Promise<any> {
+        return await this.client.sendMessage(message, peer, entities, topMsgId, replyStoryId);
     }
 
     async sendMedia(peer: Record<string, any>, document: any, sticker?: boolean, topMsgId?: number): Promise<any> {
@@ -92,16 +96,28 @@ export class TelegramWorkerClient {
         this.client.cancelVideoStreams();
     }
 
-    async startPhotoDownload(photo: any, sizeType: string, messageId: number | string, onProgress: (pct: number) => void): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
-        return this.client.startPhotoDownload(photo, sizeType, messageId, onProgress);
+    async startPhotoDownload(photo: any, sizeType: string, messageId: number | string, onProgress: (pct: number) => void, priority?: number): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
+        return this.client.startPhotoDownload(photo, sizeType, messageId, onProgress, priority);
     }
 
-    async requestPhotoDownload(photo: any, sizeType: string, messageId: number | string): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
-        return this.client.requestPhotoDownload(photo, sizeType, messageId);
+    async requestPhotoDownload(photo: any, sizeType: string, messageId: number | string, priority?: number): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
+        return this.client.requestPhotoDownload(photo, sizeType, messageId, priority);
     }
 
     async getDialogs(limit = 100): Promise<any> {
         return this.client.getDialogs(limit);
+    }
+
+    async getAllStories(params?: { next?: boolean; state?: string; hidden?: boolean }): Promise<any> {
+        return this.client.getAllStories(params);
+    }
+
+    async getChangelogStories(userId?: string): Promise<any> {
+        return this.client.getChangelogStories(userId);
+    }
+
+    async warmDownloadDcs(dcIds: number[]): Promise<any> {
+        return this.client.warmDownloadDcs(dcIds);
     }
 
     async getHistory(peer: Record<string, any>, limit = 50, offsetId = 0, topMsgId?: number): Promise<any> {

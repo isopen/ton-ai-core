@@ -12,6 +12,8 @@ export interface GramState {
   scrollRestoreRef: { current: Map<string, number> };
   messagesCache: { current: Map<string, Message[]> };
   dialogsRef: { current: Dialog[] };
+  storiesFetchRef: { current: { inFlight: boolean; lastAt: number; pendingForce?: boolean; pendingTimer?: ReturnType<typeof setTimeout> | null } };
+  storyMediaUrlsRef: { current: Map<string, string> };
   dialogsLoadedRef: { current: boolean };
   typingTimers: { current: Map<string, ReturnType<typeof setTimeout>> };
   typingMap: { current: Map<string, Map<string, { userId: string; userName: string; action: string; ts: number }>> };
@@ -51,6 +53,8 @@ export function createGramState(): GramState {
     scrollRestoreRef: { current: new Map() },
     messagesCache: { current: new Map() },
     dialogsRef: { current: [] },
+    storiesFetchRef: { current: { inFlight: false, lastAt: 0 } },
+    storyMediaUrlsRef: { current: new Map() },
     dialogsLoadedRef: { current: false },
     typingTimers: { current: new Map() },
     typingMap: { current: new Map() },

@@ -75,6 +75,28 @@ TW.setOnAuthInvalidated(() => {
     }
 });
 
+let mediaStreamPort: MessagePort | null = null;
+
+function setupMediaStreamPort(next: MessagePort): void {
+    if (mediaStreamPort) {
+        try { mediaStreamPort.close(); } catch {}
+    }
+    mediaStreamPort = next;
+    next.onmessage = async (event: MessageEvent) => {
+        const data = event.data;
+        if (!data || data.type !== 'get-part') return;
+        const { id, document, offset, limit } = data;
+        try {
+            const result = await TW.enqueueDownload(document, undefined, 32, undefined, undefined, undefined, undefined, 'stream:' + (Number(document?.dc_id) || 0), { offset: Number(offset) || 0, limit: Number(limit) || 0 });
+            const bytes = result.bytes;
+            next.postMessage({ id, bytes }, [bytes]);
+        } catch (e: any) {
+            next.postMessage({ id, error: String(e?.message || e) });
+        }
+    };
+    next.start();
+}
+
 ctx.onconnect = (e: { ports: PortLike[] }) => {
     const port = e.ports[0];
     ports.add(port);
@@ -111,7 +133,7 @@ ctx.onconnect = (e: { ports: PortLike[] }) => {
                         try { port.postMessage({ type: 'fileProgress', streamId: msg.id, progress: pct }); } catch {}
                     }, undefined, undefined, undefined, dfRange);
                     try { port.postMessage({ type: 'fileProgress', streamId: msg.id, progress: 100 }); } catch {}
-                    try { port.postMessage({ type: 'response', id: msg.id, result: { type: 'downloadFileResult', fileType: dfResult.type, bytes: dfResult.bytes.slice(0), error: dfResult.error, cacheSource: dfResult.cacheSource } }, [dfResult.bytes]); } catch {}
+                    try { port.postMessage({ type: 'response', id: msg.id, result: { type: 'downloadFileResult', fileType: dfResult.type, bytes: dfResult.bytes, error: dfResult.error, cacheSource: dfResult.cacheSource } }, [dfResult.bytes]); } catch {}
                 } catch (e: any) {
                     try { port.postMessage({ type: 'response', id: msg.id, error: e.message }); } catch {}
                 }
@@ -131,14 +153,16 @@ ctx.onconnect = (e: { ports: PortLike[] }) => {
                 } catch (e: any) {
                     try { port.postMessage({ type: 'response', id: msg.id, error: e.message }); } catch {}
                 }
+            } else if (msg.type === 'media-port' && msg.port) {
+                setupMediaStreamPort(msg.port);
             } else if (msg.type === 'startPhotoDownload') {
                 try {
                     const result = await TW.requestPhotoDownload(msg.photo, msg.sizeType, msg.messageId, (pct: number) => {
                         try { port.postMessage({ type: 'photoProgress', streamId: msg.id, progress: pct }); } catch {}
-                    });
+                    }, msg.priority);
                     if (result) {
                         try { port.postMessage({ type: 'photoProgress', streamId: msg.id, progress: 100 }); } catch {}
-                        const payload = { bytes: result.bytes.slice(0), mime: result.mime, sizeType: msg.sizeType, messageId: msg.messageId, cacheSource: result.cacheSource };
+                        const payload = { bytes: result.bytes, mime: result.mime, sizeType: msg.sizeType, messageId: msg.messageId, cacheSource: result.cacheSource };
                         try { port.postMessage({ type: 'response', id: msg.id, result: payload }, [result.bytes]); } catch {}
                     } else {
                         try { port.postMessage({ type: 'response', id: msg.id, result: { photoUrl: null, sizeType: msg.sizeType, messageId: msg.messageId } }); } catch {}
@@ -252,7 +276,7 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
             return { type: 'cleared' };
         }
         case 'sendMessage': {
-            const sendResult = await TW.sendMessage_({ message: msg.message, peer: msg.peer, entities: msg.entities, topMsgId: msg.topMsgId });
+            const sendResult = await TW.sendMessage_({ message: msg.message, peer: msg.peer, entities: msg.entities, topMsgId: msg.topMsgId, replyToStoryId: msg.replyStoryId });
             return { type: 'messageSent', data: sendResult };
         }
         case 'sendMedia': {
@@ -280,6 +304,19 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
             const processed = await TW.processDialogsResult(dialogsResult);
             return { type: 'dialogsResult', result: processed };
         }
+        case 'getAllStories': {
+            const storiesResult = await TW.callRpc('stories.getAllStories', msg.params || {});
+            TW.registerStoriesPeerPhotos(storiesResult);
+            return { type: 'allStoriesResult', result: storiesResult };
+        }
+        case 'warmDownloadDcs': {
+            void TW.warmDownloadConnections(msg.dcIds || []);
+            return { type: 'warmDownloadDcsResult' };
+        }
+        case 'getChangelogStories': {
+            const changelogResult = await TW.getChangelogStories(msg.userId);
+            return { type: 'changelogStoriesResult', result: changelogResult };
+        }
         case 'getHistory': {
             const gPeer = await TW.resolvePeer(msg.peer);
             const offsetId = msg.offsetId || 0;
@@ -300,7 +337,7 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
                 ? { offset: typeof msg.offset === 'number' ? msg.offset : 0, limit: msg.limit }
                 : undefined;
             const dfResult = await TW.enqueueDownload(msg.document, msg.photo, msg.priority || 0, undefined, undefined, undefined, undefined, undefined, dfRange);
-            return { type: 'downloadFileResult', fileType: dfResult.type, bytes: dfResult.bytes.slice(0), error: dfResult.error, cacheSource: dfResult.cacheSource };
+            return { type: 'downloadFileResult', fileType: dfResult.type, bytes: dfResult.bytes, error: dfResult.error, cacheSource: dfResult.cacheSource };
         }
         case 'downloadFiles': {
             const docs = (msg.docs || []).map((d: any) => ({
@@ -314,9 +351,9 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
         }
         case 'requestPhotoDownload': {
             try {
-                const result = await TW.requestPhotoDownload(msg.photo, msg.sizeType, msg.messageId);
+                const result = await TW.requestPhotoDownload(msg.photo, msg.sizeType, msg.messageId, undefined, msg.priority);
                 if (result) {
-                    return { type: 'photoDownloadResult', bytes: result.bytes.slice(0), mime: result.mime, sizeType: msg.sizeType, messageId: msg.messageId, cacheSource: result.cacheSource };
+                    return { type: 'photoDownloadResult', bytes: result.bytes, mime: result.mime, sizeType: msg.sizeType, messageId: msg.messageId, cacheSource: result.cacheSource };
                 }
                 return { type: 'photoDownloadResult', photoUrl: null, sizeType: msg.sizeType, messageId: msg.messageId };
             } catch (e: any) {

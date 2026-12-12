@@ -1,18 +1,21 @@
 import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity } from '@ton-ai/gram-ui';
-import { wallpaperIdentity } from '@ton-ai/gram-ui';
+import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments } from '@ton-ai/gram-ui';
 import { t, tpl, S } from '@ton-ai/gram-lang';
 import type { GramState } from './gram-state';
 import {
   addLog, setMessageCache, getMaxLoadedMsgId,
   applyReadReceipt, attachScrollRead, addOrphanedDialog,
-  resolveFwdHeader,
+  resolveFwdHeader, saveStoriesCache,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, saveScrollPosition,
 } from './gram-utils';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
 import { mergeHistoryMessages, insertHistoryMessage, minPositiveHistoryId } from './gram-history';
+import { storyStreamUrl } from './gram-story-stream';
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 
 const histLog = getLogger('gram-browser:history');
+
+const storyLog = getLogger('gram-browser:stories');
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([
@@ -28,6 +31,23 @@ function inputPeerOf(p: PeerInfo): Record<string, any> {
     ...(p.type === 'channel' ? { channel_id: p.id, access_hash: p.accessHash } : {}),
     ...(p.type === 'chat' ? { chat_id: p.id } : {}),
   };
+}
+
+function applyCachedPhotoUrls(s: GramState, msgs: Message[]): void {
+  const tgui = s.tgui.current;
+  if (!tgui) return;
+  const { messages: injected } = injectCachedPhotoUrls(msgs);
+  for (const msg of injected) {
+    const photo = (msg.media as any)?.photo;
+    if (!photo?.sizes) continue;
+    const before = ((msgs.find((m) => m.id === msg.id)?.media as any)?.photo?.sizes) || [];
+    for (const size of photo.sizes) {
+      if (!size.url) continue;
+      const prev = before.find((x: any) => x.type === size.type);
+      if (prev?.url) continue;
+      tgui.dispatch({ type: 'UPDATE_MESSAGE_PHOTO', messageId: msg.id, sizeType: size.type, url: size.url, photoId: String(photo.id ?? '') });
+    }
+  }
 }
 
 function docMediaOf(document: any): Record<string, any> | null {
@@ -352,6 +372,118 @@ export function createCallbacks(
         s.tgui.current!.setError(e.message);
       }
     },
+    sendStoryReply: async (peer: PeerInfo, storyId: number, text: string) => {
+      const svc = s.tgService.current;
+      if (!svc) throw new Error('not connected');
+      await svc.sendMessage(text, inputPeerOf(peer), undefined, undefined, storyId);
+    },
+    sendStoryReaction: async (peer: PeerInfo, storyId: number, emoticon: string) => {
+      const svc = s.tgService.current;
+      if (!svc) throw new Error('not connected');
+      await svc.callRpc('stories.sendReaction', { peer: inputPeerOf(peer), story_id: storyId, reaction: { _: 'reactionEmoji', emoticon } });
+    },
+    markStoriesRead: (peer: PeerInfo, maxId: number) => {
+      const svc = s.tgService.current;
+      if (!svc) return;
+      svc.callRpc('stories.readStories', { peer: inputPeerOf(peer), max_id: maxId }).catch((e: any) => {
+        histLog.warn('[stories] readStories failed: ' + (e?.message || e));
+      });
+    },
+    incrementStoryViews: (peer: PeerInfo, storyIds: number[]) => {
+      const svc = s.tgService.current;
+      if (!svc) return;
+      svc.callRpc('stories.incrementStoryViews', { peer: inputPeerOf(peer), id: storyIds }).catch((e: any) => {
+        histLog.warn('[stories] incrementStoryViews failed: ' + (e?.message || e));
+      });
+    },
+    downloadStoryMedia: async (media: any, key: string) => {
+      const svc = s.tgService.current;
+      if (!svc) throw new Error('not connected');
+      const probe = document.createElement('video');
+      const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
+      const candidates = orderStoryVideoDocuments(media, canPlay);
+      const urlsMax = 12;
+      let lastCodec = '';
+      let lastError: any = null;
+      let sawUnsupported = false;
+      for (const doc of candidates) {
+        let result: any;
+        try {
+          result = await svc.downloadFile({ document: doc }, { priority: 32 });
+        } catch (e: any) {
+          lastError = e;
+          storyLog.warn('[stories] media candidate failed key=' + key + ' doc=' + String(doc?.id ?? '') + ' err=' + String(e?.message || e));
+          continue;
+        }
+        if (!result?.bytes?.byteLength) {
+          lastError = new Error('empty story media');
+          continue;
+        }
+        const mime = String(doc?.mime_type || 'application/octet-stream');
+        const codec = mime.startsWith('video/') ? sniffMp4VideoCodec(result.bytes) : '';
+        const playable = !codec || canPlay(codec);
+        storyLog.info('[stories] media candidate codec=' + (codec || '?') + ' playable=' + playable + ' mime=' + mime + ' key=' + key + ' doc=' + String(doc?.id ?? ''));
+        if (codec) lastCodec = codec;
+        if (!playable) {
+          sawUnsupported = true;
+          continue;
+        }
+        const url = URL.createObjectURL(new Blob([result.bytes], { type: mime }));
+        const urls = s.storyMediaUrlsRef.current;
+        const prev = urls.get(key);
+        if (prev) URL.revokeObjectURL(prev);
+        urls.delete(key);
+        urls.set(key, url);
+        while (urls.size > urlsMax) {
+          const oldest = urls.keys().next().value as string | undefined;
+          if (oldest === undefined || oldest === key) break;
+          const oldUrl = urls.get(oldest);
+          urls.delete(oldest);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        }
+        s.tgui.current?.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: key, url, cacheSource: result.cacheSource });
+        return { codec };
+      }
+      if (sawUnsupported) return { unsupported: true, codec: lastCodec };
+      throw lastError || new Error('story media download failed');
+    },
+    storyVideoStreamUrl: (media: any, key: string) => {
+      const probe = document.createElement('video');
+      const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
+      const doc = orderStoryVideoDocuments(media, canPlay)[0] || media?.document;
+      if (!doc) return null;
+      return storyStreamUrl(doc, key);
+    },
+    refreshStoryMedia: async (peer: PeerInfo, storyId: number) => {
+      const svc = s.tgService.current;
+      if (!svc) throw new Error('not connected');
+      const raw = await svc.callRpc('stories.getStoriesByID', { peer: inputPeerOf(peer), id: [storyId] });
+      const rawItem = Array.isArray(raw?.stories) ? raw.stories.find((it: any) => it?.id === storyId) : null;
+      const item = storyItemFromRaw(rawItem);
+      if (!item) throw new Error('story media not found');
+      s.tgui.current?.dispatch({ type: 'UPDATE_STORY_ITEM', peerKey: `${peer.type}_${peer.id}`, storyId, item });
+    },
+    refreshPeerStories: async (peer: PeerInfo) => {
+      const svc = s.tgService.current;
+      const tgui = s.tgui.current;
+      if (!svc || !tgui) throw new Error('not connected');
+      const raw = await svc.callRpc('stories.getPeerStories', { peer: inputPeerOf(peer) });
+      const fresh = storiesFromAllStories(
+        { _: 'stories.allStories', peer_stories: raw?.stories ? [raw.stories] : [], users: raw?.users || [], chats: raw?.chats || [] },
+        tgui.state.selfUserId || '',
+      );
+      if (!fresh[0]) throw new Error('peer stories not found');
+      const key = `${peer.type}_${peer.id}`;
+      const current = tgui.state.stories || [];
+      const existingEntry = current.find((entry) => `${entry.peer.type}_${entry.peer.id}` === key);
+      const freshEntry = existingEntry?.hidden && !fresh[0].hidden ? { ...fresh[0], hidden: true } : fresh[0];
+      const exists = !!existingEntry;
+      const next = exists
+        ? current.map((entry) => (`${entry.peer.type}_${entry.peer.id}` === key ? freshEntry : entry))
+        : [freshEntry, ...current];
+      tgui.setStories(next);
+      saveStoriesCache(next);
+    },
     sendSticker: async (stickerDoc: any, setId?: string, accessHash?: string) => {
       await sendMediaDoc(s, stickerDoc, true, { setId: setId != null ? String(setId) : undefined, accessHash: String(accessHash ?? '0') });
     },
@@ -497,7 +629,6 @@ export function createCallbacks(
             log.debug(`[msgs] texts ${peerKey} ` + merged.map(m => `${m.id}:len=${m.message?.length ?? 0}:${JSON.stringify(String(m.message || '').slice(0, 24))}`).join(' | '));
           }
           if (s.selectedPeerRef.current?.id === p.id && s.selectedPeerRef.current?.type === p.type && activeTopicId(s, peerKey) === topicId) {
-            await prefetchPhotoCaches(s, result);
             injectCachedDocumentSources(s, result);
             const { messages: injectedMsgs, cachedIds } = injectCachedPhotoUrls(result);
             const cachedSources: Record<number, string> = {};
@@ -506,6 +637,11 @@ export function createCallbacks(
             try {
               s.tgui.current!.dispatch({ type: 'CLEAR_BUTTON_INACTIVE', messageIds: result.map(m => m.id) });
             } catch {}
+            void prefetchPhotoCaches(s, result).then(() => {
+              if (s.selectedPeerRef.current?.id === p.id && s.selectedPeerRef.current?.type === p.type && activeTopicId(s, peerKey) === topicId) {
+                applyCachedPhotoUrls(s, result);
+              }
+            }).catch(() => {});
           }
         } else if (!data) {
           addLog(s, tpl(S.LOG_HISTORY_NO_DATA, { peerKey }));

@@ -195,10 +195,10 @@ export class WorkerTelegramService extends TelegramService {
         await this.workerClient.clearPendingAuth(phoneNumber);
     }
 
-    async sendMessage(message: string, peer: Record<string, any>, entities?: Array<{ offset: number; length: number; document_id: string }>, topMsgId?: number): Promise<any> {
+    async sendMessage(message: string, peer: Record<string, any>, entities?: Array<{ offset: number; length: number; document_id: string }>, topMsgId?: number, replyStoryId?: number): Promise<any> {
         this.onLog?.('→ messages.sendMessage');
         if (!this.workerClient) throw new Error('not connected');
-        const r = await this.workerClient.sendMessage(message, peer, entities, topMsgId);
+        const r = await this.workerClient.sendMessage(message, peer, entities, topMsgId, replyStoryId);
         return r;
     }
 
@@ -214,6 +214,26 @@ export class WorkerTelegramService extends TelegramService {
         if (!this.workerClient) throw new Error('not connected');
         const resp = await this.workerClient.getDialogs(100);
         return resp.result || resp;
+    }
+
+    async getAllStories(params?: { next?: boolean; state?: string; hidden?: boolean }): Promise<any> {
+        this.onLog?.('→ stories.getAllStories');
+        if (!this.workerClient) throw new Error('not connected');
+        const resp = await this.workerClient.getAllStories(params);
+        return resp.result || resp;
+    }
+
+    async getChangelogStories(userId?: string): Promise<any> {
+        this.onLog?.('→ stories.getChangelogStories');
+        if (!this.workerClient) throw new Error('not connected');
+        const resp = await this.workerClient.getChangelogStories(userId);
+        return resp?.result ?? resp;
+    }
+
+    async warmDownloadDcs(dcIds: number[]): Promise<void> {
+        try {
+            await this.workerClient?.warmDownloadDcs?.(dcIds);
+        } catch {}
     }
 
     async fetchHistory(peer: PeerInfo, limit = 50, maxId = 0, topMsgId?: number): Promise<any> {
@@ -320,10 +340,10 @@ export class WorkerTelegramService extends TelegramService {
         return this.sendTyping(peer, 'sendMessageCancelAction');
     }
 
-    async downloadFile(info: { document?: any; photo?: any }, opts?: { offset?: number; limit?: number; onProgress?: (pct: number) => void }): Promise<{ bytes: ArrayBuffer; type: string; cacheSource?: string } | null> {
+    async downloadFile(info: { document?: any; photo?: any }, opts?: { offset?: number; limit?: number; onProgress?: (pct: number) => void; priority?: number }): Promise<{ bytes: ArrayBuffer; type: string; cacheSource?: string } | null> {
         this.onLog?.('→ downloadFile');
         if (!this.workerClient) throw new Error('not connected');
-        const clientOpts = opts && (opts.onProgress !== undefined || opts.offset !== undefined || opts.limit !== undefined) ? opts : undefined;
+        const clientOpts = opts && (opts.onProgress !== undefined || opts.offset !== undefined || opts.limit !== undefined || opts.priority !== undefined) ? opts : undefined;
         const result = await this.workerClient.downloadFile(info.document, info.photo, clientOpts);
         if (result.error) throw new Error(result.error);
         if (!result.bytes?.byteLength) return null;
@@ -334,6 +354,10 @@ export class WorkerTelegramService extends TelegramService {
         this.onLog?.('→ downloadFiles count=' + (docs?.length || 0));
         if (!this.workerClient) throw new Error('not connected');
         return this.workerClient.downloadFiles(docs || [], onProgress);
+    }
+
+    attachMediaPort(port: MessagePort): void {
+        this.workerClient?.attachMediaPort(port);
     }
 
     async startVideoStream(document: any, onChunk: (data: ArrayBuffer, final: boolean, fileType: string) => void): Promise<{ cacheSource?: string }> {
@@ -348,9 +372,9 @@ export class WorkerTelegramService extends TelegramService {
         this.workerClient.cancelVideoStreams();
     }
 
-    async startPhotoDownload(photo: any, sizeType: string, messageId: number | string, onProgress: (pct: number) => void): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
+    async startPhotoDownload(photo: any, sizeType: string, messageId: number | string, onProgress: (pct: number) => void, priority?: number): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
         if (!this.workerClient) return { photoUrl: null };
-        return this.workerClient.startPhotoDownload(photo, sizeType, messageId, onProgress);
+        return this.workerClient.startPhotoDownload(photo, sizeType, messageId, onProgress, priority);
     }
 
     async cancelPhotoDownloads(): Promise<void> {

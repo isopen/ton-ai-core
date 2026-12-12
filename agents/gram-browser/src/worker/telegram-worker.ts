@@ -92,6 +92,28 @@ const DC_RPC_SLOT_TIMEOUT_MS = 15000;
 const CDN_PROBE_TIMEOUT_MS = 3000;
 const cdnUnreachableDcs = new Set<number>();
 
+interface CdnRedirectEntry {
+    dcId: number;
+    tokenHex: string;
+    keyHex: string;
+    ivHex: string;
+    hashes: Array<{ offset: number; limit: number; hash: string }>;
+}
+const cdnRedirectCache = new Map<string, CdnRedirectEntry>();
+
+function cdnRedirectCacheSet(docKey: string, entry: CdnRedirectEntry): void {
+    if (!docKey) return;
+    if (cdnRedirectCache.size >= 256 && !cdnRedirectCache.has(docKey)) {
+        const oldest = cdnRedirectCache.keys().next().value;
+        if (oldest !== undefined) cdnRedirectCache.delete(oldest);
+    }
+    cdnRedirectCache.set(docKey, entry);
+}
+
+function cdnRedirectCacheDelete(docKey: string): void {
+    if (docKey) cdnRedirectCache.delete(docKey);
+}
+
 function cdnChunkIv(iv: Buffer, offset: number): Buffer {
     const out = Buffer.from(iv);
     out.writeUInt32BE(Math.floor(offset / 16) >>> 0, 12);
@@ -906,6 +928,11 @@ async function acquireDcConnection(dcId: number, type: 'video' | 'download'): Pr
     return entry;
 }
 
+export async function warmDownloadConnections(dcIds: number[]): Promise<void> {
+    const unique = [...new Set((dcIds || []).map((dc) => Number(dc)).filter((dc) => Number.isFinite(dc) && dc > 0))].slice(0, 8);
+    await Promise.allSettled(unique.map((dc) => acquireDcConnection(dc, 'download')));
+}
+
 async function probeCdnDcs(): Promise<void> {
     if (cdnProbeStarted) return;
     cdnProbeStarted = true;
@@ -1691,7 +1718,7 @@ function resolvePhotoSizeForDownload(photo: any, asked: string): string {
     return asked;
 }
 
-async function requestPhotoDownload(photo: any, sizeType: string, messageId?: any, onProgress?: (pct: number) => void): Promise<{ bytes: ArrayBuffer; mime: string; cacheSource?: string } | null> {
+async function requestPhotoDownload(photo: any, sizeType: string, messageId?: any, onProgress?: (pct: number) => void, priority?: number): Promise<{ bytes: ArrayBuffer; mime: string; cacheSource?: string } | null> {
     wlog('[worker] requestPhotoDownload CALLED', { sizeType, photoId: photo?.id?.toString(), hasId: !!photo?.id, hasAccessHash: !!photo?.access_hash, hasFileRef: !!photo?.file_reference, fileRefType: typeof photo?.file_reference, fileRefLen: photo?.file_reference?.length, messageId });
     if (!photo) { wlog('[worker] requestPhotoDownload: photo is null'); return null; }
     let locationOverride: Record<string, any> | null = null;
@@ -1749,7 +1776,7 @@ async function requestPhotoDownload(photo: any, sizeType: string, messageId?: an
     }
     let result: DownloadResult;
     try {
-        const dlPriority = isAvatarMsg ? AVATAR_DL_PRIORITY : TDLIB_PRIORITY_MAX;
+        const dlPriority = photoDownloadPriority(messageId, priority);
         result = await enqueueDownload(undefined, photoWithThumb, dlPriority, genRef, onProgress, totalSize, locationOverride, isAvatarMsg ? 'avatar' : null);
     } catch (e: any) {
         result = { type: '', bytes: new ArrayBuffer(0), error: String(e?.message || e) };
@@ -1812,6 +1839,22 @@ function photoStorageMime(fileType: string): string {
     if (fileType === 'storage.fileMov') return 'video/quicktime';
     if (fileType === 'storage.fileTgs') return 'application/x-tgsticker';
     return 'image/jpeg';
+}
+
+export function registerStoriesPeerPhotos(result: any): void {
+    if (!result || typeof result !== 'object') return;
+    for (const u of (result.users || [])) {
+        if (u.photo?.photo_id) {
+            const pt = u._ === 'chat' ? 'chat' : u._ === 'channel' ? 'channel' : 'user';
+            peerPhotoMap.set(`${pt}_${String(u.id)}`, { type: pt, accessHash: u.access_hash, photo: u.photo });
+        }
+    }
+    for (const c of (result.chats || [])) {
+        if (c.photo?.photo_id) {
+            const pt = c._ === 'chat' ? 'chat' : 'channel';
+            peerPhotoMap.set(`${pt}_${String(c.id)}`, { type: pt, accessHash: c.access_hash, photo: c.photo });
+        }
+    }
 }
 
 export async function processDialogsResult(dialogsResult: any): Promise<{ dialogs: any[] }> {
@@ -2821,7 +2864,7 @@ async function checkPassword(password: string): Promise<void> {
     setTimeout(() => initUpdates().catch(() => {}), 100);
 }
 
-async function sendMessageAction(params: { message: string; peer: Record<string, any>; entities?: Array<{ offset: number; length: number; document_id: string }>; topMsgId?: number }): Promise<any> {
+async function sendMessageAction(params: { message: string; peer: Record<string, any>; entities?: Array<{ offset: number; length: number; document_id: string }>; topMsgId?: number; replyToStoryId?: number }): Promise<any> {
     const randomId = crypton.getRandomBytes(8).readBigUInt64LE(0);
     const entities = Array.isArray(params.entities)
         ? params.entities
@@ -2829,9 +2872,12 @@ async function sendMessageAction(params: { message: string; peer: Record<string,
             .map((e) => ({ _: 'messageEntityCustomEmoji', offset: e.offset, length: e.length, document_id: BigInt(String(e.document_id)) }))
         : undefined;
     const topMsgId = Number.isFinite(params.topMsgId) && (params.topMsgId as number) > 0 ? (params.topMsgId as number) : 0;
-    const replyTo = topMsgId > 0
-        ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: 0, top_msg_id: topMsgId }
-        : undefined;
+    const replyToStoryId = Number.isFinite(params.replyToStoryId) && (params.replyToStoryId as number) > 0 ? (params.replyToStoryId as number) : 0;
+    const replyTo = replyToStoryId > 0
+        ? { _: 'inputReplyToStory', peer: params.peer, id: replyToStoryId }
+        : topMsgId > 0
+            ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: topMsgId, top_msg_id: topMsgId }
+            : undefined;
     return await callRpc('messages.sendMessage', {
         flags: replyTo ? 1 : 0,
         peer: params.peer,
@@ -2858,7 +2904,7 @@ async function sendMediaAction(params: { peer: Record<string, any>; document: an
     const randomId = crypton.getRandomBytes(8).readBigUInt64LE(0);
     const topMsgId = Number.isFinite(params.topMsgId) && (params.topMsgId as number) > 0 ? (params.topMsgId as number) : 0;
     const replyTo = topMsgId > 0
-        ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: 0, top_msg_id: topMsgId }
+        ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: topMsgId, top_msg_id: topMsgId }
         : undefined;
     return await callRpc('messages.sendMedia', {
         flags: replyTo ? 1 : 0,
@@ -3388,14 +3434,20 @@ function downloadCacheSet(key: string, val: { type: string; bytes: string }, mim
     while ((downloadCacheBytes > DOWNLOAD_CACHE_MAX_BYTES || downloadCache.size > CACHE_MAX_ITEMS) && downloadCache.size > 1) {
         let oldestKey = '';
         let oldestAt = Infinity;
+        let oldestImmuneKey = '';
+        let oldestImmuneAt = Infinity;
         for (const [k, v] of downloadCache) {
-            if (v.immune) continue;
+            if (v.immune) {
+                if (v.storedAt < oldestImmuneAt) { oldestImmuneAt = v.storedAt; oldestImmuneKey = k; }
+                continue;
+            }
             if (now - v.storedAt < CACHE_IMMUNITY_MS) continue;
             if (v.storedAt < oldestAt) { oldestAt = v.storedAt; oldestKey = k; }
         }
-        if (!oldestKey) break;
-        const oldest = downloadCache.get(oldestKey)!;
-        downloadCache.delete(oldestKey);
+        const victim = oldestKey || oldestImmuneKey;
+        if (!victim) break;
+        const oldest = downloadCache.get(victim)!;
+        downloadCache.delete(victim);
         downloadCacheBytes -= oldest.bytes.length;
     }
 }
@@ -3482,51 +3534,78 @@ async function maybeGcPersistedCache(): Promise<void> {
         const db = getGramDb();
         if (!db.isReady()) return;
         const keys = await db.keys(DLCACHE_PREFIX);
-        const entries: Array<{ key: string; type: string; bytes: string; updatedAt: number; immune: boolean }> = [];
+        const entries: Array<{ key: string; type: string; bytes: string; updatedAt: number; immune: boolean; partIndexes: number[] }> = [];
         for (const k of keys) {
             const v = await db.get<DLCacheEntry>(k);
-            if (!v || !v.bytes) continue;
-            entries.push({ key: k, type: v.type, bytes: v.bytes, updatedAt: v.updatedAt || 0, immune: v.immune === true || isDownloadCacheImmune(v.type, k) });
+            if (!v || (!v.bytes && !v.partIndexes?.length)) continue;
+            entries.push({ key: k, type: v.type, bytes: v.bytes, updatedAt: v.updatedAt || 0, immune: v.immune === true || isDownloadCacheImmune(v.type, k), partIndexes: v.partIndexes || [] });
         }
 
         const stale = entries.filter(e => !e.immune && e.updatedAt > 0 && now - e.updatedAt > CACHE_MAX_AGE_MS);
-        if (stale.length > 0) await db.delMany(stale.map(e => e.key));
-        const kept = entries.filter(e => !stale.includes(e));
+        const staleKeys = new Set(stale.map(e => e.key));
+        const kept = entries.filter(e => !staleKeys.has(e.key));
         let total = kept.reduce((s, e) => s + e.bytes.length, 0);
 
-        const sorted = kept.filter(e => !e.immune && e.updatedAt > 0 && now - e.updatedAt > CACHE_IMMUNITY_MS)
-            .sort((a, b) => a.updatedAt - b.updatedAt);
         const toDel: string[] = [];
-        for (const e of sorted) {
+        const byAge = kept.filter(e => !e.immune && e.updatedAt > 0 && now - e.updatedAt > CACHE_IMMUNITY_MS)
+            .sort((a, b) => a.updatedAt - b.updatedAt);
+        const byAgeImmune = kept.filter(e => e.immune && e.updatedAt > 0 && !e.key.includes('_thumb_'))
+            .sort((a, b) => a.updatedAt - b.updatedAt);
+        for (const e of [...byAge, ...byAgeImmune]) {
             const overSize = total > DOWNLOAD_CACHE_MAX_BYTES;
             const overCount = kept.length - toDel.length > CACHE_MAX_ITEMS;
             if (!overSize && !overCount) break;
             total -= e.bytes.length;
             toDel.push(e.key);
         }
-        if (toDel.length > 0) await db.delMany(toDel);
-        if (stale.length + toDel.length > 0) wlog('[dlc] gc removed=' + (stale.length + toDel.length));
+        const toDelKeys = new Set(toDel);
+        const removed = [...stale, ...kept.filter(e => toDelKeys.has(e.key))];
+        if (removed.length > 0) {
+            const partKeys: string[] = [];
+            for (const e of removed) {
+                const cacheKey = e.key.slice(DLCACHE_PREFIX.length);
+                for (const idx of e.partIndexes) partKeys.push(SESSION_PARTS_PREFIX + cacheKey + ':' + idx);
+            }
+            await db.delMany(removed.map(e => e.key));
+            if (partKeys.length > 0) await db.delMany(partKeys);
+        }
+
+        const removedKeys = new Set(removed.map(e => e.key));
+        const metaKeys = new Set(keys.filter(k => !removedKeys.has(k)));
+        const orphanParts: string[] = [];
+        for (const pk of await db.keys(SESSION_PARTS_PREFIX)) {
+            const rest = pk.slice(SESSION_PARTS_PREFIX.length);
+            const sep = rest.lastIndexOf(':');
+            const cacheKey = sep >= 0 ? rest.slice(0, sep) : '';
+            if (cacheKey && metaKeys.has(DLCACHE_PREFIX + cacheKey)) continue;
+            const val = await db.get<{ updatedAt?: number }>(pk);
+            if (!val?.updatedAt || now - val.updatedAt > CACHE_MAX_AGE_MS) orphanParts.push(pk);
+        }
+        if (orphanParts.length > 0) await db.delMany(orphanParts);
+
+        if (removed.length + orphanParts.length > 0) wlog('[dlc] gc removed=' + (removed.length + orphanParts.length) + ' parts=' + orphanParts.length);
     } catch (e) {
         log.warn('[dlc] gc error', (e as Error)?.message);
     }
 }
 
-async function persistDownloadParts(cacheKey: string, parts: Map<number, Buffer>, partSize: number, type: string): Promise<void> {
-    if (!cacheKey || parts.size === 0) return;
+async function persistDownloadParts(cacheKey: string, parts: Map<number, Buffer>, partSize: number, type: string, writeIndexes: number[]): Promise<void> {
+    if (!cacheKey || writeIndexes.length === 0) return;
     try {
         const db = getGramDb();
         if (!db.isReady()) return;
+        const existing = await db.get<DLCacheEntry>(DLCACHE_PREFIX + cacheKey);
+        const indexes = new Set<number>(existing?.partSize === partSize ? existing.partIndexes || [] : []);
         const writes: Promise<void>[] = [];
-        const indexes: number[] = [];
-        for (const [idx, buf] of parts) {
-            if (buf.length === partSize) {
-                writes.push(db.set(SESSION_PARTS_PREFIX + cacheKey + ':' + idx, { bytes: buf.toString('base64'), updatedAt: Date.now() }));
-                indexes.push(idx);
-            }
+        for (const idx of writeIndexes) {
+            const buf = parts.get(idx);
+            if (!buf || buf.length !== partSize) continue;
+            writes.push(db.set(SESSION_PARTS_PREFIX + cacheKey + ':' + idx, { bytes: buf.toString('base64'), updatedAt: Date.now() }));
+            indexes.add(idx);
         }
         await Promise.all(writes);
-        await db.set(DLCACHE_PREFIX + cacheKey, { type, bytes: '', partIndexes: indexes, partSize, updatedAt: Date.now() } satisfies DLCacheEntry);
-        wlog('[dlc] parts saved key=' + cacheKey + ' parts=' + indexes.length + ' partSize=' + partSize);
+        await db.set(DLCACHE_PREFIX + cacheKey, { type, bytes: '', partIndexes: [...indexes], partSize, updatedAt: Date.now() } satisfies DLCacheEntry);
+        wlog('[dlc] parts saved key=' + cacheKey + ' wrote=' + writeIndexes.length + ' total=' + indexes.size + ' partSize=' + partSize);
     } catch {}
 }
 
@@ -3544,6 +3623,26 @@ async function loadPersistedParts(cacheKey: string): Promise<{ type: string; par
         }
         if (parts.size === 0) { await db.del(DLCACHE_PREFIX + cacheKey); return null; }
         return { type: entry.type, partSize: entry.partSize, parts };
+    } catch { return null; }
+}
+
+async function loadPersistedPartsMeta(cacheKey: string): Promise<{ partSize: number; indexes: Set<number> } | null> {
+    if (!cacheKey) return null;
+    try {
+        const db = getGramDb();
+        if (!db.isReady()) return null;
+        const entry = await db.get<DLCacheEntry>(DLCACHE_PREFIX + cacheKey);
+        if (!entry?.partSize || !entry.partIndexes?.length) return null;
+        return { partSize: entry.partSize, indexes: new Set(entry.partIndexes) };
+    } catch { return null; }
+}
+
+async function readPersistedPart(cacheKey: string, idx: number): Promise<Buffer | null> {
+    try {
+        const db = getGramDb();
+        if (!db.isReady()) return null;
+        const p = await db.get<{ bytes: string }>(SESSION_PARTS_PREFIX + cacheKey + ':' + idx);
+        return p?.bytes ? Buffer.from(p.bytes, 'base64') : null;
     } catch { return null; }
 }
 
@@ -3581,7 +3680,7 @@ const IS_PREMIUM = false;
 const DL_RESOURCE_LIMIT = (1 << 21) * (IS_PREMIUM ? 8 : 1);
 const POOL_BUDGET = DL_RESOURCE_LIMIT;
 const SMALL_POOL_BUDGET = DL_RESOURCE_LIMIT;
-const STREAM_POOL_BUDGET = DL_RESOURCE_LIMIT;
+const STREAM_POOL_BUDGET = DL_RESOURCE_LIMIT * 4;
 
 const UNKNOWN_DC = 0;
 const poolInFlight = new Map<string, number>();
@@ -3623,7 +3722,7 @@ function poolFree(key: string): number {
 function satisfyPool(key: string): void {
     const arr = poolWaiters.get(key);
     if (!arr || arr.length === 0) return;
-    arr.sort((a, b) => b.priority - a.priority || a.seq - b.seq);
+    arr.sort((a, b) => b.priority - a.priority || b.seq - a.seq);
     let free = poolFree(key);
     for (let i = 0; i < arr.length; i++) {
         if (arr[i].size > free) continue;
@@ -3707,10 +3806,31 @@ const smallUploadQueue: Array<() => void> = [];
 const TDLIB_PRIORITY_MIN = 1;
 const TDLIB_PRIORITY_MAX = 32;
 
-const AVATAR_DL_PRIORITY = 32;
+const AVATAR_DL_PRIORITY = 4;
 function normalizePriority(p: number): number {
     if (!Number.isFinite(p)) return TDLIB_PRIORITY_MIN;
     return Math.min(TDLIB_PRIORITY_MAX, Math.max(TDLIB_PRIORITY_MIN, Math.round(p)));
+}
+
+export function photoDownloadPriority(messageId: any, explicitPriority?: number): number {
+    if (typeof explicitPriority === 'number' && explicitPriority > 1) return normalizePriority(explicitPriority);
+    if (typeof messageId === 'string' && messageId.startsWith('avatar_')) return AVATAR_DL_PRIORITY;
+    if (typeof messageId === 'string' && messageId.startsWith('story:')) return TDLIB_PRIORITY_MAX;
+    return 16;
+}
+
+export function rangeDownloadPartSize(rangeLimit: number): number {
+    const clamped = Math.min(256 * 1024, Math.max(64 * 1024, rangeLimit || 256 * 1024));
+    return Math.floor(clamped / 4096) * 4096;
+}
+
+export function alignedGetFileLimit(limit: number): number {
+    const value = Math.max(4096, Math.ceil((limit || 4096) / 4096) * 4096);
+    return Math.min(value, 256 * 1024);
+}
+
+export function halvedGetFileLimit(limit: number): number {
+    return Math.max(65536, Math.floor(limit / 2 / 4096) * 4096);
 }
 
 const UPLOAD_GAP_START_MS = 50;
@@ -3773,12 +3893,12 @@ async function processDownloadQueue(): Promise<void> {
 
             const knownSize = item.totalSize ?? size;
             const small = knownSize < SMALL_FILE_LIMIT;
-            const partSize = selectPartSize(knownSize);
+            const partSize = item.range?.limit ? rangeDownloadPartSize(item.range.limit) : selectPartSize(knownSize);
             const effSize = knownSize > 0 ? Math.min(partSize, knownSize) : Math.min(partSize, SMALL_FILE_LIMIT);
 
             const effPoolKey = item.bucket || poolKey(dc, small);
             if (poolFree(effPoolKey) < effSize) continue;
-            if (item.priority > bestPriority) {
+            if (item.priority >= bestPriority) {
                 bestPriority = item.priority;
                 bestIdx = i;
             }
@@ -3917,9 +4037,9 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
         let targetDc = photo?.dc_id || document?.dc_id || 0;
         let serverType: 'home-server' | 'cdn-server' | 'migrate-server' = 'home-server';
         if (typeof targetDc !== 'number') targetDc = Number(targetDc);
-        const knownSize = totalSize || Number(document?.size || photo?.size || 0);
+        const knownSize = (document?.thumb_size || photo?.thumb_size) && !totalSize ? 0 : (totalSize || Number(document?.size || photo?.size || 0));
 
-        const PART_SIZE = selectPartSize(knownSize);
+        const PART_SIZE = hasRange ? rangeDownloadPartSize(rangeLimit) : selectPartSize(knownSize);
         const rangeFirstPart = hasRange ? Math.floor(rangeOffset / PART_SIZE) : 0;
         const rangeLastExclusive = hasRange ? Math.ceil(rangeEnd / PART_SIZE) : 0;
 
@@ -3927,7 +4047,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
 
         const fileSmall = knownSize < SMALL_FILE_LIMIT;
 
-        const paced = !fileSmall && isPacedMime(document?.mime_type);
+        const paced = !hasRange && !fileSmall && isPacedMime(document?.mime_type);
         const dispatcher = paced ? createDelayDispatcher() : null;
         const effPriority = (): number => activeDownloadPriority.get(cacheKey) ?? priority;
 
@@ -3945,6 +4065,26 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
         let cdnIv: Buffer | null = null;
         let cdnFileHashes: Array<{ offset: number; limit: number; hash: string }> = [];
         let hashQueryInFlight = false;
+        const cdnDocKey = String(document?.id || photo?.id || '') + thumbSuffix;
+        const cachedCdn = cdnDocKey ? cdnRedirectCache.get(cdnDocKey) : undefined;
+        if (cachedCdn && !cdnUnreachableDcs.has(cachedCdn.dcId)) {
+            cdnDcId = cachedCdn.dcId;
+            serverType = 'cdn-server';
+            cdnFileToken = Buffer.from(cachedCdn.tokenHex, 'hex');
+            cdnKey = Buffer.from(cachedCdn.keyHex, 'hex');
+            cdnIv = Buffer.from(cachedCdn.ivHex, 'hex');
+            cdnFileHashes = cachedCdn.hashes.map((h) => ({ ...h }));
+        }
+        const rememberCdnRedirect = (): void => {
+            if (!cdnDocKey || cdnDcId <= 0 || !cdnFileToken || !cdnKey || !cdnIv) return;
+            cdnRedirectCacheSet(cdnDocKey, {
+                dcId: cdnDcId,
+                tokenHex: cdnFileToken.toString('hex'),
+                keyHex: cdnKey.toString('hex'),
+                ivHex: cdnIv.toString('hex'),
+                hashes: cdnFileHashes.map((h) => ({ ...h })),
+            });
+        };
         const applyCdnRedirect = (res: any): boolean => {
             if (res._ !== 'upload.fileCdnRedirect') return false;
             if (cdnUnreachableDcs.has(res.dc_id)) {
@@ -3963,6 +4103,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                 limit: Number(h.limit) || 0,
                 hash: typeof h.hash === 'string' ? h.hash : Buffer.from(h.hash || '').toString('hex'),
             })) : [];
+            rememberCdnRedirect();
             return true;
         };
         const verifyCdnChunk = async (ofs: bigint, chunk: Buffer): Promise<boolean> => {
@@ -3982,6 +4123,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                             limit: Number(h.limit) || 0,
                             hash: typeof h.hash === 'string' ? h.hash : Buffer.from(h.hash || '').toString('hex'),
                         })));
+                        rememberCdnRedirect();
                     }
                 } catch (e: any) {
                     wlog('[dl] getFileHashes error id=' + id + ' ' + (e?.message || e));
@@ -4027,10 +4169,12 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                     if (msg.includes('FILE_TOKEN_INVALID')) {
                         wlog('[dl] CDN token invalid id=' + id + ' — falling back to origin DC');
                         cdnDcId = 0; cdnFileToken = null; cdnKey = null; cdnIv = null;
+                        cdnRedirectCacheDelete(cdnDocKey);
                         return doCall(ofs, lim, precise);
                     }
                     wlog('[dl] CDN DC ' + cdnDcId + ' unreachable (' + msg + ') id=' + id + ' — blacklisting, falling back to origin DC');
                     cdnUnreachableDcs.add(cdnDcId);
+                    cdnRedirectCacheDelete(cdnDocKey);
                     cdnDcId = 0; cdnFileToken = null; cdnKey = null; cdnIv = null;
                     return doCall(ofs, lim, precise);
                 }
@@ -4047,6 +4191,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                     if (!(await verifyCdnChunk(ofs, decrypted))) {
                         wlog('[dl] CDN hash mismatch id=' + id + ' ofs=' + ofs + ' — falling back to origin DC');
                         cdnUnreachableDcs.add(cdnDcId);
+                        cdnRedirectCacheDelete(cdnDocKey);
                         cdnDcId = 0; cdnFileToken = null; cdnKey = null; cdnIv = null; cdnFileHashes = [];
                         return doCall(ofs, lim, precise);
                     }
@@ -4074,12 +4219,8 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
 
         let firstResult: any;
         const probeOfs = BigInt(rangeFirstPart * PART_SIZE);
-        const firstSize = PART_SIZE;
-        const firstClaimSize = PART_SIZE;
-        let abortFirstRequest: (() => void) | null = null;
-        const firstRequestAbort = new Promise<never>((_, reject) => {
-            abortFirstRequest = () => reject(new Error('download STALL timeout after 45s'));
-        });
+        let firstSize = PART_SIZE;
+        let firstClaimSize = PART_SIZE;
         const stallDumpTimer = setTimeout(() => {
             wlog('[dl] STALL id=' + id + ' label=' + label + ' dc=' + targetDc +
                 ' smallActive=' + smallUploadActive + ' smallQueue=' + smallUploadQueue.length +
@@ -4088,20 +4229,44 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                 ' connecting=' + JSON.stringify(Array.from(dcConnecting.keys())) +
                 ' conns=' + JSON.stringify(dcConnectionPool.map((c) => ({ d: c.dcId, t: c.type, dead: c.dead, ok: c.conn.isConnected(), susp: c.suspect, pend: c.pending.size, encq: !!c.encQueue }))));
         }, 20000);
-        const stallAbortTimer = setTimeout(() => {
-            wlog('[dl] STALL ABORT id=' + id + ' label=' + label + ' dc=' + targetDc + ' — rejecting first request');
-            if (abortFirstRequest) abortFirstRequest();
-        }, 45000);
         try {
-            try {
-                firstResult = await Promise.race([poolCall(() => doCall(probeOfs, firstSize, false), firstClaimSize), firstRequestAbort]);
-            } catch (e: any) {
-                if (!e.message?.includes('FILE_REFERENCE_EXPIRED') || !(await refreshDocumentRef())) throw e;
-                firstResult = await Promise.race([poolCall(() => doCall(probeOfs, firstSize, false), firstClaimSize), firstRequestAbort]);
+            let stallRetries = 0;
+            let refRefreshedOnce = false;
+            while (true) {
+                let abortFirstRequest: (() => void) | null = null;
+                const firstRequestAbort = new Promise<never>((_, reject) => {
+                    abortFirstRequest = () => reject(new Error('download STALL timeout after 45s'));
+                });
+                const stallAbortTimer = setTimeout(() => {
+                    wlog('[dl] STALL ABORT id=' + id + ' label=' + label + ' dc=' + targetDc + ' — rejecting first request');
+                    if (abortFirstRequest) abortFirstRequest();
+                }, 45000);
+                try {
+                    firstResult = await Promise.race([poolCall(() => doCall(probeOfs, firstSize, false), firstClaimSize), firstRequestAbort]);
+                    clearTimeout(stallAbortTimer);
+                    break;
+                } catch (e: any) {
+                    clearTimeout(stallAbortTimer);
+                    if (e.message?.includes('download STALL timeout') && stallRetries < 2) {
+                        stallRetries++;
+                        wlog('[dl] first chunk stall retry id=' + id + ' label=' + label + ' attempt=' + stallRetries);
+                        continue;
+                    }
+                    if (!refRefreshedOnce && e.message?.includes('FILE_REFERENCE_EXPIRED') && (await refreshDocumentRef())) {
+                        refRefreshedOnce = true;
+                        continue;
+                    }
+                    if (e.message?.includes('LIMIT_INVALID') && firstSize > 65536) {
+                        firstSize = halvedGetFileLimit(firstSize);
+                        firstClaimSize = firstSize;
+                        wlog('[dl] limit invalid, halving first chunk size id=' + id + ' label=' + label + ' to=' + firstSize);
+                        continue;
+                    }
+                    throw e;
+                }
             }
         } finally {
             clearTimeout(stallDumpTimer);
-            clearTimeout(stallAbortTimer);
         }
         if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen : photoDownloadGen)) return { type: '', bytes: new ArrayBuffer(0), error: 'ABORTED' };
 
@@ -4115,7 +4280,38 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
         if (firstResult._ !== 'upload.file') return { type: '', bytes: new ArrayBuffer(0), error: 'Unexpected response: ' + firstResult._ };
 
         const typeName = firstResult.type?._ || 'storage.fileUnknown';
-        const firstChunk = Buffer.from(firstResult.bytes || '', 'hex');
+        let firstChunk = Buffer.from(firstResult.bytes || '', 'hex');
+        if (hasRange) {
+            const firstExpected = Math.min(PART_SIZE, Math.max(0, rangeEnd - Number(probeOfs)));
+            while (firstChunk.length < firstExpected) {
+                const restOfs = probeOfs + BigInt(firstChunk.length);
+                const restLimit = firstExpected - firstChunk.length;
+                let segLimit = alignedGetFileLimit(restLimit);
+                let rest: any = null;
+                let segFailed = false;
+                while (rest === null && !segFailed) {
+                    try {
+                        rest = await poolCall(() => doCall(restOfs, segLimit, false), segLimit);
+                    } catch (segErr: any) {
+                        if (String(segErr?.message || '').includes('LIMIT_INVALID') && segLimit > 65536) {
+                            segLimit = halvedGetFileLimit(segLimit);
+                            continue;
+                        }
+                        segFailed = true;
+                    }
+                }
+                if (segFailed || !rest) break;
+                if (rest._ === 'upload.fileEmpty') break;
+                if (rest._ === 'upload.fileCdnRedirect') {
+                    if (!applyCdnRedirect(rest)) break;
+                    continue;
+                }
+                if (rest._ !== 'upload.file') break;
+                const restChunk = Buffer.from(rest.bytes || '', 'hex').subarray(0, restLimit);
+                if (!restChunk.length) break;
+                firstChunk = Buffer.concat([firstChunk, restChunk]);
+            }
+        }
         const chunks: Buffer[] = [firstChunk];
         finalType = typeName;
 
@@ -4142,15 +4338,17 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                 return { type: '', bytes: new ArrayBuffer(0), error: 'Empty file from server' };
             }
 
-            if (knownSize > 0 && allBytes.length < knownSize) {
-                wlog('[dl] single chunk SHORT vs knownSize id=' + id + ' label=' + label + ' bytes=' + allBytes.length + '/' + knownSize + ' (accepted)');
+            const shortOfKnown = knownSize > 0 && allBytes.length < knownSize;
+            const cacheShort = shortOfKnown && !photo;
+            if (shortOfKnown) {
+                wlog('[dl] single chunk SHORT vs knownSize id=' + id + ' label=' + label + ' bytes=' + allBytes.length + '/' + knownSize + ' (accepted, ' + (cacheShort ? 'not cached' : 'cached') + ')');
             }
             if (!imageBytesIntegrity(finalType, allBytes)) {
                 wlog('[dl] single chunk integrity WARN id=' + id + ' label=' + label + ' type=' + finalType + ' bytes=' + allBytes.length + ' (accepted)');
             }
 
             const res: DownloadResult = { type: finalType, bytes: bufToAb(allBytes), cacheSource: serverType };
-            if (cacheKey) {
+            if (cacheKey && !cacheShort) {
                 downloadCacheSet(cacheKey, { type: finalType, bytes: allBytes.toString('base64') }, document?.mime_type);
                 if (!isNoMediaCache()) persistDownloadCache(cacheKey, finalType, allBytes.toString('base64'), document?.mime_type);
             }
@@ -4166,6 +4364,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
         let nextPart = hasRange ? rangeFirstPart + 1 : 1;
         const usePartsResume = !!cacheKey && !isNoMediaCache() && knownSize > 0 && knownSize > PART_SIZE;
         const resumed = usePartsResume ? await loadPersistedParts(cacheKey) : null;
+        let lastPartsPersist: Promise<void> | null = null;
         if (resumed && resumed.partSize !== PART_SIZE) {
             await clearPersistedParts(cacheKey);
             resumed.parts.clear();
@@ -4178,17 +4377,51 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
             let lastErr: any = new Error('Part download failed idx=' + partIdx);
             for (let attempt = 0; attempt < 5; attempt++) {
                 try {
-                    const r = await poolCall(() => doCall(BigInt(partIdx * PART_SIZE), PART_SIZE, false), PART_SIZE);
-                    if (r._ === 'upload.fileEmpty') {
-                        return Buffer.alloc(0);
-                    }
-                    if (r._ === 'upload.file') {
-                        return Buffer.from(r.bytes || '', 'hex');
-                    } else if (r._ === 'upload.fileCdnRedirect') {
-                        applyCdnRedirect(r);
-                        wlog('[dl] CDN redirect mid-file id=' + id + ' label=' + label + ' cdnDc=' + cdnDcId);
+                    if (!hasRange) {
+                        const r = await poolCall(() => doCall(BigInt(partIdx * PART_SIZE), PART_SIZE, false), PART_SIZE);
+                        if (r._ === 'upload.fileEmpty') {
+                            return Buffer.alloc(0);
+                        }
+                        if (r._ === 'upload.file') {
+                            return Buffer.from(r.bytes || '', 'hex');
+                        } else if (r._ === 'upload.fileCdnRedirect') {
+                            applyCdnRedirect(r);
+                            wlog('[dl] CDN redirect mid-file id=' + id + ' label=' + label + ' cdnDc=' + cdnDcId);
+                        } else {
+                            lastErr = new Error('Unexpected part response: ' + r._);
+                        }
                     } else {
-                        lastErr = new Error('Unexpected part response: ' + r._);
+                        const segments: Buffer[] = [];
+                        let got = 0;
+                        const expectedPartSize = Math.max(0, Math.min(PART_SIZE, rangeEnd - partIdx * PART_SIZE));
+                        let segLimit = alignedGetFileLimit(expectedPartSize);
+                        while (got < expectedPartSize) {
+                            let r: any;
+                            try {
+                                r = await poolCall(() => doCall(BigInt(partIdx * PART_SIZE + got), segLimit, false), segLimit);
+                            } catch (segErr: any) {
+                                if (String(segErr?.message || '').includes('LIMIT_INVALID') && segLimit > 65536) {
+                                    segLimit = halvedGetFileLimit(segLimit);
+                                    continue;
+                                }
+                                if (got > 0) break;
+                                throw segErr;
+                            }
+                            if (r._ === 'upload.fileEmpty') break;
+                            if (r._ === 'upload.file') {
+                                const chunk = Buffer.from(r.bytes || '', 'hex').subarray(0, expectedPartSize - got);
+                                if (!chunk.length) break;
+                                segments.push(chunk);
+                                got += chunk.length;
+                                segLimit = alignedGetFileLimit(expectedPartSize - got);
+                            } else if (r._ === 'upload.fileCdnRedirect') {
+                                applyCdnRedirect(r);
+                                wlog('[dl] CDN redirect mid-file id=' + id + ' label=' + label + ' cdnDc=' + cdnDcId);
+                            } else {
+                                throw new Error('Unexpected part response: ' + r._);
+                            }
+                        }
+                        return Buffer.concat(segments);
                     }
                 } catch (e: any) {
                     if (e.message?.includes('FILE_REFERENCE_EXPIRED')) throw e;
@@ -4197,9 +4430,6 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
 if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen : photoDownloadGen)) throw new Error('ABORTED');
                 wlog('[dl] part retry id=' + id + ' label=' + label + ' idx=' + partIdx + ' attempt=' + (attempt + 1) + ' err=' + ((lastErr as Error)?.message || lastErr));
                 if (attempt < 4) await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-            }
-            if (resumed && resumed.parts.size > 0 && cacheKey && !isNoMediaCache()) {
-                void persistDownloadParts(cacheKey, resumed.parts, PART_SIZE, finalType).catch(() => {});
             }
             throw lastErr;
         };
@@ -4215,10 +4445,13 @@ if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen 
             }
             const batchResults = await Promise.all(batch);
             batchResults.sort((a, b) => a.idx - b.idx);
-            let batchEndedEarly = false;
+            const persistedIdx: number[] = [];
             for (const { idx, chunk } of batchResults) {
                 chunks.push(chunk);
-                if (resumed) resumed.parts.set(idx, chunk);
+                if (resumed) {
+                    resumed.parts.set(idx, chunk);
+                    persistedIdx.push(idx);
+                }
                 totalParts++;
                 nextPart = idx + 1;
                 if (onProgress) {
@@ -4227,10 +4460,12 @@ if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen 
                     const pctTotal = hasRange ? rangeLimit : (knownSize || maxTotal);
                     onProgress(Math.min(99, Math.round((pctBase / pctTotal) * 100)));
                 }
-                if (chunk.length < PART_SIZE) { maxTotal = (idx + 1) * PART_SIZE; batchEndedEarly = true; break; }
+                if (chunk.length < PART_SIZE) { maxTotal = (idx + 1) * PART_SIZE; break; }
             }
-            if (resumed && !batchEndedEarly) {
-                void persistDownloadParts(cacheKey!, resumed.parts, PART_SIZE, finalType).catch(() => {});
+            if (resumed && persistedIdx.length > 0) {
+                lastPartsPersist = (lastPartsPersist || Promise.resolve())
+                    .then(() => persistDownloadParts(cacheKey!, resumed.parts, PART_SIZE, finalType, persistedIdx))
+                    .catch(() => {});
             }
         }
         wlog('[dl] done id=' + id + ' label=' + label + ' totalChunks=' + chunks.length + ' totalParts=' + totalParts + ' totalBytes=' + chunks.reduce((s,c)=>s+c.length,0));
@@ -4240,15 +4475,18 @@ if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen 
             if (hasRange) return { type: finalType, bytes: new ArrayBuffer(0), cacheSource: serverType };
             return { type: '', bytes: new ArrayBuffer(0), error: 'Empty file from server' };
         }
-        if (!hasRange && knownSize > 0 && allBytes.length < knownSize) {
-            wlog('[dl] SHORT vs knownSize id=' + id + ' label=' + label + ' bytes=' + allBytes.length + '/' + knownSize + ' (accepted)');
+        const shortOfKnown = !hasRange && knownSize > 0 && allBytes.length < knownSize;
+        const cacheShort = shortOfKnown && !photo;
+        if (shortOfKnown) {
+            wlog('[dl] SHORT vs knownSize id=' + id + ' label=' + label + ' bytes=' + allBytes.length + '/' + knownSize + ' (accepted, ' + (cacheShort ? 'not cached' : 'cached') + ')');
         }
         if (!hasRange && !imageBytesIntegrity(finalType, allBytes)) {
             wlog('[dl] integrity WARN id=' + id + ' label=' + label + ' type=' + finalType + ' bytes=' + allBytes.length + ' (accepted)');
         }
         const rangeBytes = hasRange ? allBytes.slice(rangeOffset - rangeFirstPart * PART_SIZE, rangeOffset - rangeFirstPart * PART_SIZE + rangeLimit) : allBytes;
         const res: DownloadResult = { type: finalType, bytes: bufToAb(rangeBytes), cacheSource: serverType };
-        if (cacheKey) {
+        if (cacheKey && !cacheShort) {
+            if (resumed && lastPartsPersist) await lastPartsPersist;
             if (resumed && resumed.parts.size > 0 && !isNoMediaCache()) await clearPersistedParts(cacheKey);
             downloadCacheSet(cacheKey, { type: finalType, bytes: rangeBytes.toString('base64') }, document?.mime_type);
             if (!isNoMediaCache()) persistDownloadCache(cacheKey, finalType, rangeBytes.toString('base64'), document?.mime_type);
@@ -4306,9 +4544,12 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
 
     const streamCacheLimit = 20 * 1024 * 1024;
     const streamSize = Number(document?.size) || 0;
-    const accumulateCacheChunks = cacheKey !== '' && (streamSize === 0 || streamSize <= streamCacheLimit);
+    const accumulateCacheChunks = cacheKey !== '' && streamSize > 0 && streamSize <= streamCacheLimit;
     const cacheChunks: Buffer[] = [];
     const limit = selectPartSize(Number(document?.size) || 0);
+    const persistedMeta = cacheKey && !isNoMediaCache() && streamSize > limit ? await loadPersistedPartsMeta(cacheKey) : null;
+    const freshParts = new Map<number, Buffer>();
+    let partsPersist: Promise<void> | null = null;
     let finalType = 'storage.fileUnknown';
     let targetDc = 0;
     let serverType: 'home-server' | 'cdn-server' | 'migrate-server' = 'home-server';
@@ -4445,6 +4686,11 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
         };
 
     const fetchPart = async (ofs: bigint): Promise<{ chunk: Buffer; final: boolean }> => {
+        const partIdx = Number(ofs) / limit;
+        if (persistedMeta && persistedMeta.partSize === limit && persistedMeta.indexes.has(partIdx)) {
+            const cached = await readPersistedPart(cacheKey, partIdx);
+            if (cached) return { chunk: cached, final: cached.length < limit };
+        }
         let result: any;
         let retries = 0;
         const pt0 = Date.now();
@@ -4470,6 +4716,7 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
         const typeName = result.type?._ || 'storage.fileUnknown';
         const chunk = Buffer.from(result.bytes || '', 'hex');
         if (typeName !== 'storage.filePartial') finalType = typeName;
+        if (persistedMeta) freshParts.set(partIdx, chunk);
         return { chunk, final: chunk.length < limit };
     };
 
@@ -4498,16 +4745,28 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
             nextPart++;
             if (final) { finished = true; break; }
         }
+        if (persistedMeta && freshParts.size > 0) {
+            const snapshot = new Map(freshParts);
+            const indexes = [...snapshot.keys()];
+            freshParts.clear();
+            partsPersist = (partsPersist || Promise.resolve())
+                .then(() => persistDownloadParts(cacheKey, snapshot, limit, finalType, indexes))
+                .catch(() => {});
+        }
         if (finished) break;
     }
     vlog('DONE chunks=' + cacheChunks.length + ' total=' + (cacheChunks.reduce((s, c) => s + c.byteLength, 0)) + ' in ' + (Date.now() - t0) + 'ms');
 
+    if (partsPersist) await partsPersist;
     if (cacheKey && cacheChunks.length > 0) {
         const allBytes = Buffer.concat(cacheChunks);
         const res = { type: finalType, bytes: allBytes.toString('base64'), cacheSource: serverType };
         if (res.bytes.length <= streamCacheLimit) {
             downloadCacheSet(cacheKey, res, document?.mime_type);
-            if (!isNoMediaCache()) persistDownloadCache(cacheKey, finalType, res.bytes, document?.mime_type);
+            if (!isNoMediaCache()) {
+                persistDownloadCache(cacheKey, finalType, res.bytes, document?.mime_type);
+                void clearPersistedParts(cacheKey).catch(() => {});
+            }
         }
     }
     return serverType;
@@ -4578,7 +4837,7 @@ export async function batchCheckPhotoCache(requests: Array<{ photo: any; sizeTyp
     if (downloadCache.has(cacheKey)) {
       const cached = downloadCacheGet(cacheKey)!;
       if (cached.type && cached.bytes) {
-        result[cacheKey] = 'data:image/jpeg;base64,' + cached.bytes;
+        result[cacheKey] = 'data:' + photoStorageMime(cached.type) + ';base64,' + cached.bytes;
       }
     }
   }
@@ -4588,7 +4847,7 @@ export async function batchCheckPhotoCache(requests: Array<{ photo: any; sizeTyp
       const p = await loadPersistedDownloadCache(cacheKey);
       if (p && p.type && p.bytes) {
         downloadCacheSet(cacheKey, p);
-        result[cacheKey] = 'data:image/jpeg;base64,' + p.bytes;
+        result[cacheKey] = 'data:' + photoStorageMime(p.type) + ';base64,' + p.bytes;
       }
     });
   }
@@ -4645,6 +4904,53 @@ async function downloadFiles_(docs: Array<{ document: any; priority?: number; of
         }),
     );
     return Promise.all(tasks);
+}
+
+export function changelogHashCandidates(accessHash: any): bigint[] {
+    const candidates: bigint[] = [];
+    if (accessHash !== null && accessHash !== undefined && accessHash !== '') {
+        try {
+            candidates.push(typeof accessHash === 'bigint' ? accessHash : BigInt(String(accessHash)));
+        } catch {}
+    }
+    if (!candidates.includes(0n)) candidates.push(0n);
+    return candidates;
+}
+
+export function parseChangelogUserId(value: any): string {
+    const text = String(value ?? '').trim();
+    return /^\d+$/.test(text) ? text : '777000';
+}
+
+export async function getChangelogStories(userId?: string): Promise<any> {
+    const targetId = parseChangelogUserId(userId);
+    const targetBig = BigInt(targetId);
+    let accessHash: any = peerPhotoMap.get('user_' + targetId)?.accessHash;
+    if (accessHash === null || accessHash === undefined || accessHash === '') {
+        try {
+            const res: any = await callRpc('users.getUsers', { id: [{ _: 'inputUser', user_id: targetBig, access_hash: 0n }] });
+            const list: any[] = Array.isArray(res) ? res : (res?.users || []);
+            accessHash = list.find((u: any) => String(u?.id) === targetId)?.access_hash;
+        } catch (e: any) {
+            wlog('[stories] changelog getUsers failed err=' + (e?.message || e));
+        }
+    }
+    let lastResult: any = null;
+    let lastError: any = null;
+    for (const ah of changelogHashCandidates(accessHash)) {
+        try {
+            const res: any = await callRpc('stories.getPeerStories', { peer: { _: 'inputPeerUser', user_id: targetBig, access_hash: ah } });
+            registerStoriesPeerPhotos(res);
+            lastResult = res;
+            if (Array.isArray(res?.stories?.stories) && res.stories.stories.length > 0) return res;
+        } catch (e: any) {
+            lastError = e;
+            wlog('[stories] changelog getPeerStories failed hash=' + String(ah) + ' err=' + (e?.message || e));
+        }
+    }
+    if (lastResult) return lastResult;
+    if (lastError) throw lastError;
+    return null;
 }
 
 export async function clearPendingAuth(phoneNumber?: string): Promise<void> {

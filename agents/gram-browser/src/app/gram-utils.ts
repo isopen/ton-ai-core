@@ -1,9 +1,9 @@
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 import { tpl } from '@ton-ai/gram-lang';
-import { buildPeerBlurThumb, requestPhoto } from '@ton-ai/gram-ui';
-import type { Dialog, Message, PeerInfo, SelectedTopic } from '@ton-ai/gram-ui';
+import { buildPeerBlurThumb, requestPhoto, storiesFromAllStories } from '@ton-ai/gram-ui';
+import type { Dialog, Message, PeerInfo, PeerStories, SelectedTopic } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel, dbGetMany, dbKeys } from '@/utils/db';
-import { MESSAGE_CACHE_PREFIX, DIALOG_CACHE_KEY, EMOJI_PACK_MAP_KEY, ORPHANED_KEY, ORPHAN_MAX, ORPHAN_TTL_MS } from './gram-constants';
+import { MESSAGE_CACHE_PREFIX, DIALOG_CACHE_KEY, STORIES_CACHE_KEY, EMOJI_PACK_MAP_KEY, ORPHANED_KEY, ORPHAN_MAX, ORPHAN_TTL_MS } from './gram-constants';
 import { maxPositiveHistoryId, trimHistoryMessages, HISTORY_MAX_CACHED_PEERS } from './gram-history';
 import type { GramState } from './gram-state';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
@@ -191,6 +191,7 @@ export function setDialogsFromServer(s: GramState, raw: any) {
   s.dialogsRef.current = merged;
   s.dialogsLoadedRef.current = true;
   s.tgui.current!.setDialogs(merged);
+  void fetchStories(s);
   if (isNoDialogsCache()) {
     log.info('[dialog-cache] disabled via gram-debug (noDialogsCache) - skip SAVE');
   } else {
@@ -199,6 +200,293 @@ export function setDialogsFromServer(s: GramState, raw: any) {
   for (const d of merged) {
     if (d.peer?.photo?.photo_id && !d.peer.avatarUrl) dispatchAvatarDownload(d.peer.type, d.peer.id, d.peer.photo);
   }
+}
+
+const STORIES_SNAPSHOT_MAX_PEERS = 100;
+
+function scrubMediaUrls(node: any): any {
+  if (Array.isArray(node)) return node.map(scrubMediaUrls);
+  if (!node || typeof node !== 'object') return node;
+  const out: Record<string, any> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if ((key === 'url' || key === 'src') && typeof value === 'string') continue;
+    out[key] = scrubMediaUrls(value);
+  }
+  return out;
+}
+
+export function pruneExpiredStories(stories: PeerStories[], nowSec = Math.floor(Date.now() / 1000)): PeerStories[] {
+  const out: PeerStories[] = [];
+  for (const entry of stories) {
+    const items = entry.stories.filter((item) => !item.expireDate || item.expireDate > nowSec);
+    if (items.length === 0) continue;
+    out.push(items.length === entry.stories.length ? entry : { ...entry, stories: items });
+  }
+  return out;
+}
+
+export function scrubStoriesSnapshot(stories: PeerStories[]): PeerStories[] {
+  return stories.map((entry) => ({
+    ...entry,
+    peer: { ...entry.peer, avatarUrl: undefined },
+    stories: entry.stories.map((item) => ({ ...item, media: scrubMediaUrls(item.media) })),
+  }));
+}
+
+export function saveStoriesCache(stories: PeerStories[]): void {
+  const snapshot = pruneExpiredStories(scrubStoriesSnapshot(stories)).slice(0, STORIES_SNAPSHOT_MAX_PEERS);
+  dbSet(STORIES_CACHE_KEY, snapshot).catch(() => {});
+}
+
+export async function loadStoriesCache(s: GramState): Promise<void> {
+  try {
+    const raw = await dbGet<PeerStories[]>(STORIES_CACHE_KEY);
+    if (!Array.isArray(raw) || raw.length === 0) return;
+    const stories = pruneExpiredStories(raw);
+    if (stories.length === 0) {
+      await dbDel(STORIES_CACHE_KEY).catch(() => {});
+      return;
+    }
+    await hydratePeerAvatarsFromCache(stories.map(entry => entry.peer)).catch(() => []);
+    s.tgui.current?.dispatch({ type: 'SET_STORIES', stories });
+    for (const entry of stories) {
+      if (entry.peer?.photo?.photo_id && !entry.peer.avatarUrl) dispatchAvatarDownload(entry.peer.type, entry.peer.id, entry.peer.photo);
+    }
+  } catch {}
+}
+
+export function releaseStoryMediaUrls(s: GramState): void {
+  for (const url of s.storyMediaUrlsRef.current.values()) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  }
+  s.storyMediaUrlsRef.current.clear();
+}
+
+const STORIES_MAX_PAGES = 10;
+
+function peerStoriesKey(ps: any): string {
+  const peer = ps?.peer;
+  if (!peer) return '';
+  const id = String(peer.user_id ?? peer.chat_id ?? peer.channel_id ?? '');
+  return id ? peer._ + ':' + id : '';
+}
+
+async function runStoriesFetch(s: GramState, force: boolean): Promise<void> {
+  const svc = s.tgService.current;
+  const tgui = s.tgui.current;
+  if (!svc || !tgui) return;
+  const ref = s.storiesFetchRef.current;
+  ref.inFlight = true;
+  ref.lastAt = Date.now();
+  ref.pendingForce = false;
+  log.info('[stories] fetch start force=' + force);
+  try {
+    const first = await svc.getAllStories();
+    if (!first || first._ === 'stories.allStoriesNotModified') return;
+    const byPeer = new Map<string, any>();
+    const usersById = new Map<string, any>();
+    const chatsById = new Map<string, any>();
+    const collect = (page: any, hidden = false): void => {
+      for (const u of page?.users || []) {
+        if (u?.id != null && !usersById.has(String(u.id))) usersById.set(String(u.id), u);
+      }
+      for (const c of page?.chats || []) {
+        if (c?.id != null && !chatsById.has(String(c.id))) chatsById.set(String(c.id), c);
+      }
+      for (const ps of page?.peer_stories || []) {
+        const key = peerStoriesKey(ps);
+        if (!key) continue;
+        const existing = byPeer.get(key);
+        if (!existing) {
+          byPeer.set(key, { ...ps, ...(hidden ? { hidden: true } : {}), stories: [...(ps.stories || [])] });
+          continue;
+        }
+        const known = new Set((existing.stories || []).map((item: any) => item?.id));
+        for (const item of ps.stories || []) {
+          if (item?.id != null && !known.has(item.id)) existing.stories.push(item);
+        }
+        if (typeof ps.max_read_id === 'number') {
+          existing.max_read_id = Math.max(Number(existing.max_read_id) || 0, ps.max_read_id);
+        }
+      }
+    };
+    collect(first);
+    log.info('[stories] page=1 peers=' + byPeer.size + ' has_more=' + !!first.has_more);
+    const warmedStoryDcs = new Set<number>();
+    const warmStoryDcs = (entries: PeerStories[]): void => {
+      const fresh: number[] = [];
+      for (const entry of entries) {
+        for (const item of entry.stories) {
+          const dc = Number(item.media?.document?.dc_id ?? item.media?.photo?.dc_id ?? 0);
+          if (dc > 0 && !warmedStoryDcs.has(dc)) {
+            warmedStoryDcs.add(dc);
+            fresh.push(dc);
+          }
+        }
+      }
+      if (fresh.length > 0) void svc.warmDownloadDcs?.(fresh.slice(0, 8))?.catch(() => {});
+    };
+    const publishStories = (): void => {
+      const snapshotRaw = {
+        _: 'stories.allStories',
+        peer_stories: [...byPeer.values()],
+        users: [...usersById.values()],
+        chats: [...chatsById.values()],
+      };
+      const published = storiesFromAllStories(snapshotRaw, tgui.state.selfUserId || '');
+      tgui.setStories(published);
+      warmStoryDcs(published);
+      for (const entry of published) {
+        if (entry.peer?.photo?.photo_id && !entry.peer.avatarUrl) dispatchAvatarDownload(entry.peer.type, entry.peer.id, entry.peer.photo);
+      }
+    };
+    if (first.has_more) publishStories();
+    let pages = 0;
+    const collectPages = async (hidden: boolean, firstPage: any): Promise<number> => {
+      let count = 1;
+      let stateCursor = typeof firstPage.state === 'string' ? firstPage.state : '';
+      let hasMore = !!firstPage.has_more;
+      while (hasMore && count <= STORIES_MAX_PAGES) {
+        let nextRaw: any;
+        try {
+          nextRaw = await svc.getAllStories(hidden ? { hidden: true, next: true, state: stateCursor } : { next: true, state: stateCursor });
+        } catch (e: any) {
+          log.warn('[stories] page fetch failed hidden=' + hidden + ', keeping collected peers=' + byPeer.size + ' err=' + (e?.message || e));
+          break;
+        }
+        if (!nextRaw || nextRaw._ === 'stories.allStoriesNotModified') break;
+        collect(nextRaw, hidden);
+        count++;
+        const nextState = typeof nextRaw.state === 'string' ? nextRaw.state : '';
+        if (!nextState || nextState === stateCursor) break;
+        stateCursor = nextState;
+        hasMore = !!nextRaw.has_more;
+        log.info('[stories] page=' + count + ' hidden=' + hidden + ' peers=' + byPeer.size + ' has_more=' + hasMore);
+      }
+      return count;
+    };
+    pages += await collectPages(false, first);
+    if (pages > 1) publishStories();
+    const peersBeforeHidden = byPeer.size;
+    try {
+      const hiddenFirst = await svc.getAllStories({ hidden: true });
+      if (hiddenFirst && hiddenFirst._ !== 'stories.allStoriesNotModified') {
+        collect(hiddenFirst, true);
+        pages += await collectPages(true, hiddenFirst);
+      }
+    } catch (e: any) {
+      log.warn('[stories] hidden stories fetch failed, keeping main list err=' + (e?.message || e));
+    }
+    const hiddenPeers = byPeer.size - peersBeforeHidden;
+    let changelogUserId = '777000';
+    try {
+      const cfg: any = await svc.callRpc?.('help.getAppConfig', {});
+      const fromList = Array.isArray(cfg?.config) ? cfg.config.find((o: any) => o?.key === 'stories_changelog_user_id')?.value?.value : undefined;
+      const rawChangelogId = cfg?.stories_changelog_user_id ?? fromList;
+      if (rawChangelogId != null && /^\d+$/.test(String(rawChangelogId))) changelogUserId = String(rawChangelogId);
+    } catch {}
+    const changelogExisting = byPeer.get('peerUser:' + changelogUserId);
+    const hasChangelogStories = Array.isArray(changelogExisting?.stories) && changelogExisting.stories.some((item: any) => item?._ === 'storyItem');
+    if (!hasChangelogStories) {
+      const peersBeforeChangelog = byPeer.size;
+      try {
+        const rawPeer: any = await svc.getChangelogStories?.(changelogUserId);
+        if (rawPeer?.stories) {
+          collect({ peer_stories: [rawPeer.stories], users: rawPeer.users || [], chats: rawPeer.chats || [] });
+        }
+      } catch (e: any) {
+        log.warn('[stories] changelog fetch failed err=' + (e?.message || e));
+      }
+      log.info('[stories] changelog merged=' + (byPeer.size > peersBeforeChangelog ? 1 : 0));
+    }
+    const mergedRaw = {
+      _: 'stories.allStories',
+      peer_stories: [...byPeer.values()],
+      users: [...usersById.values()],
+      chats: [...chatsById.values()],
+    };
+    const stories = storiesFromAllStories(mergedRaw, tgui.state.selfUserId || '');
+    await hydratePeerAvatarsFromCache(stories.map((entry) => entry.peer)).catch(() => []);
+    tgui.setStories(stories);
+    warmStoryDcs(stories);
+    saveStoriesCache(stories);
+    const mediaSample = (Array.isArray(mergedRaw.peer_stories) ? mergedRaw.peer_stories : [])
+      .flatMap((ps: any) => (Array.isArray(ps?.stories) ? ps.stories : []))
+      .slice(0, 3)
+      .map((it: any) => ({
+        min: !!it?.min,
+        media: it?.media?._ || 'none',
+        photoSizes: it?.media?.photo?.sizes?.length || 0,
+        photoRef: !!it?.media?.photo?.file_reference,
+        docRef: !!it?.media?.document?.file_reference,
+        docMime: it?.media?.document?.mime_type || '',
+      }));
+    log.info('[stories] loaded peers=' + stories.length + ' pages=' + pages + ' hiddenPeers=' + hiddenPeers + ' mediaSample=' + JSON.stringify(mediaSample));
+    for (const entry of stories) {
+      if (entry.peer?.photo?.photo_id && !entry.peer.avatarUrl) dispatchAvatarDownload(entry.peer.type, entry.peer.id, entry.peer.photo);
+    }
+  } catch (e: any) {
+    log.warn('[stories] getAllStories failed: ' + (e?.message || e));
+  } finally {
+    ref.inFlight = false;
+    if (ref.pendingForce) {
+      ref.pendingForce = false;
+      void runStoriesFetch(s, true);
+    }
+  }
+}
+
+export async function fetchStories(s: GramState, opts?: { force?: boolean }): Promise<void> {
+  const svc = s.tgService.current;
+  const tgui = s.tgui.current;
+  if (!svc || !tgui) return;
+  const ref = s.storiesFetchRef.current;
+  if (ref.inFlight) {
+    if (opts?.force) ref.pendingForce = true;
+    return;
+  }
+  const now = Date.now();
+  const minGap = opts?.force ? 1200 : 30000;
+  if (now - ref.lastAt < minGap) {
+    if (opts?.force && !ref.pendingTimer) {
+      ref.pendingForce = true;
+      ref.pendingTimer = setTimeout(() => {
+        ref.pendingTimer = null;
+        void fetchStories(s, { force: true });
+      }, Math.max(0, minGap - (now - ref.lastAt)));
+    }
+    return;
+  }
+  await runStoriesFetch(s, !!opts?.force);
+}
+
+interface AvatarPeerLike { type: string; id: string; photo?: any; avatarUrl?: string }
+
+async function hydratePeerAvatarsFromCache(peers: AvatarPeerLike[]): Promise<Array<AvatarPeerLike & { avatarUrl: string }>> {
+  const byCacheKey = new Map<string, AvatarPeerLike>();
+  for (const peer of peers) {
+    const pid = peer?.photo?.photo_id;
+    if (!pid || peer.avatarUrl) continue;
+    const sizes = Array.isArray(peer.photo?.sizes) ? peer.photo.sizes : [];
+    const types = new Set<string>(['m']);
+    for (const size of sizes) {
+      if (size?.type) types.add(String(size.type));
+    }
+    for (const type of types) byCacheKey.set(`dlcache:v2:${pid}_thumb_${type}`, peer);
+  }
+  if (byCacheKey.size === 0) return [];
+  const entries = await dbGetMany<{ type?: string; bytes?: string }>([...byCacheKey.keys()]);
+  const hydrated: Array<AvatarPeerLike & { avatarUrl: string }> = [];
+  for (const [cacheKey, entry] of Object.entries(entries)) {
+    const peer = byCacheKey.get(cacheKey);
+    if (!peer || !entry?.bytes || peer.avatarUrl) continue;
+    const avatarUrl = 'data:image/jpeg;base64,' + entry.bytes;
+    peer.avatarUrl = avatarUrl;
+    hydrated.push({ ...peer, avatarUrl });
+  }
+  return hydrated;
 }
 
 export async function loadCachedDialogs(s: GramState) {
@@ -216,30 +504,20 @@ export async function loadCachedDialogs(s: GramState) {
         }
       }
       let hydrated = 0;
-      const byCacheKey = new Map<string, Dialog>();
-      for (const d of merged) {
-        const pid = d.peer?.photo?.photo_id;
-        if (pid) byCacheKey.set(`dlcache:v2:${pid}_thumb_m`, d);
-      }
-      if (byCacheKey.size > 0) {
-        try {
-          const entries = await dbGetMany<{ type?: string; bytes?: string }>([...byCacheKey.keys()]);
-          for (const [cacheKey, entry] of Object.entries(entries)) {
-            const d = byCacheKey.get(cacheKey);
-            if (!d || !entry?.bytes) continue;
-            d.peer.avatarUrl = 'data:image/jpeg;base64,' + entry.bytes;
-            hydrated++;
-            s.tgui.current?.dispatch({
-              type: 'UPDATE_DIALOG_AVATAR',
-              peerType: d.peer.type,
-              peerId: d.peer.id,
-              url: d.peer.avatarUrl,
-              cacheSource: 'persisted',
-            });
-          }
-        } catch (e: any) {
-          log.warn('[dialog-cache] avatar hydrate failed: ' + (e?.message || e));
+      try {
+        const hydratedPeers = await hydratePeerAvatarsFromCache(merged.map(d => d.peer));
+        for (const peer of hydratedPeers) {
+          hydrated++;
+          s.tgui.current?.dispatch({
+            type: 'UPDATE_DIALOG_AVATAR',
+            peerType: peer.type,
+            peerId: peer.id,
+            url: peer.avatarUrl,
+            cacheSource: 'persisted',
+          });
         }
+      } catch (e: any) {
+        log.warn('[dialog-cache] avatar hydrate failed: ' + (e?.message || e));
       }
       log.info(`[cache] loadCachedDialogs: ${merged.length} dialogs, avatars hydrated=${hydrated}`);
       s.dialogsRef.current = merged;

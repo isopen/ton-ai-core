@@ -1,12 +1,12 @@
 import { t, S, tpl } from '@ton-ai/gram-lang';
-import { collectCustomIds, type Message } from '@ton-ai/gram-ui';
+import { collectCustomIds, storyItemFromRaw, type Message } from '@ton-ai/gram-ui';
 import { dbGet, dbSet } from '@/utils/db';
 import type { GramState } from './gram-state';
 import {
   addLog, setMessageCache, deleteMessageCache, scheduleDialogsFlush,
   scheduleMessagesFlush, applyReadReceipt, addOrphanedDialog,
   fetchPeerInfo, dispatchAvatarDownload, resolveFwdHeader, applyUpdateMessagePoll,
-  topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic,
+  topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, fetchStories,
 } from './gram-utils';
 import { isTypingUpdate, handleTypingUpdate } from './gram-typing';
 import { insertHistoryMessage, filterDeletedMessages } from './gram-history';
@@ -132,6 +132,59 @@ export function applyPeerWallpaper(s: GramState, upd: any): void {
     updLog.info('[wallpaper] peer=' + peerKey + ' overridden=' + !!upd.wallpaper_overridden);
     s.tgui.current?.dispatch({ type: 'SET_PEER_WALLPAPER', peerKey, wallpaper });
   } catch {}
+}
+
+export function applyStoryUpdate(s: GramState, upd: any): void {
+  if (!upd || !upd.peer) return;
+  const peer = upd.peer;
+  const peerKey = peer._ === 'peerUser' ? `user_${peer.user_id}`
+    : peer._ === 'peerChat' ? `chat_${peer.chat_id}`
+    : peer._ === 'peerChannel' ? `channel_${peer.channel_id}`
+    : '';
+  if (!peerKey) return;
+  const tgui = s.tgui.current;
+  if (!tgui) return;
+  if (upd._ === 'updateStory') {
+    const rawStory = upd.story;
+    if (rawStory?._ === 'storyItemSkipped') return;
+    const storyId = typeof rawStory?.id === 'number' ? rawStory.id : undefined;
+    if (typeof storyId !== 'number') return;
+    const deleted = rawStory?._ === 'storyItemDeleted';
+    const item = deleted ? null : storyItemFromRaw(rawStory);
+    const stateStories = (tgui as any).state?.stories;
+    const existing = Array.isArray(stateStories)
+      ? stateStories.find((e: any) => `${e.peer?.type}_${e.peer?.id}` === peerKey)
+      : undefined;
+    let peer: any = existing?.peer || null;
+    if (!peer) {
+      const dialogs = (s as any).dialogsRef?.current;
+      const dialog = Array.isArray(dialogs) ? dialogs.find((d: any) => `${d.peer?.type}_${d.peer?.id}` === peerKey) : undefined;
+      if (dialog?.peer) peer = dialog.peer;
+    }
+    if (!peer) {
+      const sep = peerKey.indexOf('_');
+      peer = { type: peerKey.slice(0, sep), id: peerKey.slice(sep + 1) };
+    }
+    const selfUserId = (tgui as any).state?.selfUserId;
+    const mine = !!existing?.mine || !!item?.out || (!!selfUserId && peer.type === 'user' && String(peer.id) === String(selfUserId));
+    tgui.dispatch({ type: 'UPDATE_STORY_ITEM', peerKey, storyId, item, peer, mine, hidden: existing?.hidden });
+    updLog.debug('[stories] updateStory peer=' + peerKey + ' story=' + storyId + ' deleted=' + deleted + ' known=' + !!existing);
+    if (!deleted && peer?.photo?.photo_id && !peer.avatarUrl) dispatchAvatarDownload(peer.type, peer.id, peer.photo);
+    return;
+  }
+  if (upd._ === 'updateReadStories') {
+    if (typeof upd.max_id !== 'number') return;
+    updLog.debug('[stories] read peer=' + peerKey + ' max=' + upd.max_id);
+    tgui.dispatch({ type: 'MARK_STORIES_READ', peerKey, maxId: upd.max_id });
+    return;
+  }
+  if (upd._ === 'updateSentStoryReaction') {
+    if (typeof upd.story_id !== 'number') return;
+    const reaction = upd.reaction;
+    const emoticon = reaction?._ === 'reactionEmoji' && typeof reaction.emoticon === 'string' ? reaction.emoticon : undefined;
+    updLog.debug('[stories] reaction peer=' + peerKey + ' story=' + upd.story_id + ' emoji=' + (emoticon || '-'));
+    tgui.dispatch({ type: 'SET_STORY_REACTION', peerKey, storyId: upd.story_id, emoticon });
+  }
 }
 
 function dialogPreviewText(m: any): { text: string; entities: any[] | undefined } {
@@ -440,6 +493,9 @@ export function createHandleUpdate(s: GramState) {
           processNewMsg(pushMsg);
         }
         if (u._ === 'updateShort' && u.update?._ === 'updateMessagePoll') applyUpdateMessagePoll(s, u.update);
+        if (u._ === 'updateShort' && u.update?._ === 'updateStory') void fetchStories(s, { force: true });
+        if (u._ === 'updateStory') { void fetchStories(s, { force: true }); applyStoryUpdate(s, u); }
+        if (u._ === 'updateShort' && u.update) applyStoryUpdate(s, u.update);
         if (u._ === 'updateShort' && u.update?._ === 'updateNewMessage') processNewMsg(u.update.message);
         if (u._ === 'updateShort' && u.update?._ === 'updateNewChannelMessage') processNewMsg(u.update.message);
         if (u._ === 'updateShort' && u.update?._ === 'updateEditMessage') processNewMsg(u.update.message);
@@ -508,6 +564,8 @@ export function createHandleUpdate(s: GramState) {
           for (const upd of u.updates) {
             if (typeof upd.pts === 'number') rememberUpdateState({ pts: upd.pts + (upd.pts_count || 0) });
             if (upd._ === 'updateMessagePoll') applyUpdateMessagePoll(s, upd);
+            if (upd._ === 'updateStory') void fetchStories(s, { force: true });
+            applyStoryUpdate(s, upd);
             if (upd._ === 'updatePeerWallpaper') applyPeerWallpaper(s, upd);
             if (upd._ === 'updateNewMessage' || upd._ === 'updateNewChannelMessage') processNewMsg(upd.message);
             if (upd._ === 'updateEditMessage' || upd._ === 'updateEditChannelMessage') processNewMsg(upd.message);

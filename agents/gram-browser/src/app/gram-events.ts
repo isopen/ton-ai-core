@@ -378,7 +378,7 @@ export async function onRemoteEmojiInteraction(s: GramState, detail: { kind?: st
 }
 
 export async function injectCachedDocumentSources(s: GramState, msgs: Message[]): Promise<void> {
-  return mediaRouter?.injectCachedDocumentSources(msgs) ?? Promise.resolve();
+  return mediaRouter ? mediaRouter.injectCachedDocumentSources(msgs).catch(() => {}) : Promise.resolve();
 }
 
 export async function prefetchPhotoCaches(s: GramState, msgs: Message[]): Promise<void> {

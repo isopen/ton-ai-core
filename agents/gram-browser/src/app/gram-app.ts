@@ -11,9 +11,9 @@ import { genId, LANG_CACHE_VERSION } from './gram-constants';
 import type { GramState } from './gram-state';
 import { createGramState } from './gram-state';
 import {
-  addLog, loadMessageCache,
+  addLog, loadMessageCache, loadStoriesCache,
   setDialogsFromServer, loadCachedDialogs,
-  fetchSelfUserId,
+  fetchSelfUserId, fetchStories,
   loadOrphanedDialogs, loadEmojiPackMap,
 } from './gram-utils';
 import { loadStrings, fetchLangOptions, fetchCachedCountries } from './gram-lang';
@@ -21,6 +21,7 @@ import { createHandleUpdate, recoverUpdateGap } from './gram-updates';
 import { createAuthCallbacks } from './gram-auth';
 import { createCallbacks } from './gram-callbacks';
 import { setupEventListeners, warmupEmojiPipeline } from './gram-events';
+import { setupStoryStreaming } from './gram-story-stream';
 import { getLogger } from '@ton-ai/gram-debug';
 
 const bootLog = getLogger('gram-browser:history');
@@ -152,6 +153,7 @@ export class GramApp {
         loadOrphanedDialogs(s),
         loadMessageCache(s),
         loadCachedDialogs(s),
+        loadStoriesCache(s),
       ]);
       setTimeout(() => dbCompact().catch(() => {}), 5000);
       const langCode = await getLangCode();
@@ -241,6 +243,8 @@ export class GramApp {
           warmupEmojiPipeline(s);
           s.tgui.current.setConnectionStatus('connected');
           s.tgui.current.setPage('dialogs');
+          void setupStoryStreaming(s);
+          void fetchStories(s);
           try {
             await fetchSelfUserId(s);
             const dialogsResult = await service.fetchDialogs();
@@ -328,6 +332,8 @@ export class GramApp {
       s.tgui.current!.setPage('dialogs');
       if (bootRecovered) return;
       warmupEmojiPipeline(s);
+      void setupStoryStreaming(s);
+      void fetchStories(s);
       try {
         await fetchSelfUserId(s);
         const dialogsResult = await service.fetchDialogs();

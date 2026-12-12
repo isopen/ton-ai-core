@@ -2,7 +2,7 @@ import { tpl, t, S } from '@ton-ai/gram-lang';
 import { hexToBase64Url, makeQrUrl, generateQrDataUrl, QR_DEFAULTS, preloadQrModule, scheduleQrPreload, getThemedQrColors, getCurrentTheme } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel } from '@/utils/db';
 import { getApiCredentials } from '@/utils/api-creds';
-import { addLog, setDialogsFromServer, fetchSelfUserId } from './gram-utils';
+import { addLog, setDialogsFromServer, fetchSelfUserId, releaseStoryMediaUrls } from './gram-utils';
 import { getLogger } from '@ton-ai/gram-debug';
 import { recoverUpdateGap } from './gram-updates';
 import type { GramState } from './gram-state';
@@ -534,6 +534,9 @@ export function createAuthCallbacks(
       s.tgui.current!.dispatch({ type: 'SET_CODE', code: '' });
       s.tgui.current!.dispatch({ type: 'SET_PASSWORD', password: '' });
       s.selfUserIdFetchedRef.current = false;
+      releaseStoryMediaUrls(s);
+      s.tgService.current?.cancelPhotoDownloads().catch(() => {});
+      s.cancelDocumentDownloads();
       await dbDel('authenticated').catch(() => {});
       await dbDel(AUTH_PHONE_KEY).catch(() => {});
       await dbDel(AUTH_HASH_KEY).catch(() => {});

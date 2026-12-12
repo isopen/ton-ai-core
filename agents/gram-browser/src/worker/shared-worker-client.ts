@@ -27,7 +27,7 @@ export class SharedWorkerClient {
     async start(apiId: number, apiHash: string): Promise<void> {
         if (this.worker) return;
         try {
-            this.worker = new SharedWorker(new URL('./shared-worker.ts', import.meta.url), { name: 'gram-browser-v3' });
+            this.worker = new SharedWorker(new URL('./shared-worker.ts', import.meta.url), { name: 'gram-browser-v4' });
         } catch (e: any) {
             throw new Error('Failed to create SharedWorker: ' + e.message);
         }
@@ -132,8 +132,8 @@ export class SharedWorkerClient {
         this.setStatus('connected');
     }
 
-    async sendMessage(message: string, peer: Record<string, any>, entities?: Array<{ offset: number; length: number; document_id: string }>, topMsgId?: number): Promise<any> {
-        return this.send({ type: 'sendMessage', message, peer, entities, topMsgId });
+    async sendMessage(message: string, peer: Record<string, any>, entities?: Array<{ offset: number; length: number; document_id: string }>, topMsgId?: number, replyStoryId?: number): Promise<any> {
+        return this.send({ type: 'sendMessage', message, peer, entities, topMsgId, replyStoryId });
     }
 
     async sendMedia(peer: Record<string, any>, document: any, sticker?: boolean, topMsgId?: number): Promise<any> {
@@ -144,9 +144,9 @@ export class SharedWorkerClient {
         return this.send({ type: 'callRpc', methodName, params });
     }
 
-    async downloadFile(document: any, photo: any, opts?: { offset?: number; limit?: number; onProgress?: (pct: number) => void }): Promise<{ fileType: string; bytes: ArrayBuffer; error?: string; cacheSource?: string }> {
+    async downloadFile(document: any, photo: any, opts?: { offset?: number; limit?: number; onProgress?: (pct: number) => void; priority?: number }): Promise<{ fileType: string; bytes: ArrayBuffer; error?: string; cacheSource?: string }> {
         if (!opts || (opts.onProgress === undefined && opts.offset === undefined && opts.limit === undefined)) {
-            return this.send({ type: 'downloadFile', document, photo }, 60_000);
+            return this.send({ type: 'downloadFile', document, photo, priority: opts?.priority }, 180_000);
         }
         return new Promise((resolve, reject) => {
             if (!this.port) { reject(new Error('Not started')); return; }
@@ -155,7 +155,7 @@ export class SharedWorkerClient {
                 this.streamListeners.delete(id);
                 this.pending.delete(id);
                 reject(new Error('Download timeout'));
-            }, 120_000);
+            }, 180_000);
             this.streamListeners.set(id, (msg: any) => {
                 if (msg.progress !== undefined && opts.onProgress) {
                     opts.onProgress(msg.progress);
@@ -165,13 +165,13 @@ export class SharedWorkerClient {
                 resolve: (v: any) => { clearTimeout(timer); this.streamListeners.delete(id); resolve(v); },
                 reject: (e: Error) => { clearTimeout(timer); this.streamListeners.delete(id); reject(e); },
             });
-            this.port.postMessage({ type: 'downloadFile', document, photo, offset: opts.offset, limit: opts.limit, withProgress: opts.onProgress !== undefined, id });
+            this.port.postMessage({ type: 'downloadFile', document, photo, offset: opts.offset, limit: opts.limit, priority: opts.priority, withProgress: opts.onProgress !== undefined, id });
         });
     }
 
     async downloadFiles(docs: Array<{ document: any; priority?: number; offset?: number; limit?: number }>, onProgress?: (index: number, pct: number) => void): Promise<Array<{ index: number; type: string; bytes: ArrayBuffer; error?: string; cacheSource?: string }>> {
         if (onProgress === undefined && !(docs || []).some((d) => d && (d.offset !== undefined || d.limit !== undefined))) {
-            const resp = await this.send({ type: 'downloadFiles', docs }, 60_000);
+            const resp = await this.send({ type: 'downloadFiles', docs }, 180_000);
             return resp && Array.isArray(resp.results) ? resp.results : [];
         }
         return new Promise((resolve, reject) => {
@@ -197,6 +197,14 @@ export class SharedWorkerClient {
             });
             this.port.postMessage({ type: 'downloadFiles', docs, withProgress: onProgress !== undefined, id });
         });
+    }
+
+    attachMediaPort(port: MessagePort): void {
+        if (!this.port) {
+            try { port.close(); } catch {}
+            return;
+        }
+        this.port.postMessage({ type: 'media-port', port }, [port]);
     }
 
     async startVideoStream(document: any, onChunk: (data: ArrayBuffer, final: boolean, fileType: string) => void): Promise<{ cacheSource?: string }> {
@@ -230,7 +238,7 @@ export class SharedWorkerClient {
         try { this.port.postMessage({ type: 'cancelVideoStreams', id: ++this.msgId }); } catch {}
     }
 
-    async startPhotoDownload(photo: any, sizeType: string, messageId: number | string, onProgress: (pct: number) => void): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
+    async startPhotoDownload(photo: any, sizeType: string, messageId: number | string, onProgress: (pct: number) => void, priority?: number): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
         return new Promise((resolve, reject) => {
             if (!this.port) { reject(new Error('Not started')); return; }
             const id = ++this.msgId;
@@ -248,12 +256,12 @@ export class SharedWorkerClient {
                 resolve: (v: any) => { clearTimeout(timer); this.streamListeners.delete(id); resolve(v); },
                 reject: (e: Error) => { clearTimeout(timer); this.streamListeners.delete(id); reject(e); },
             });
-            this.port.postMessage({ type: 'startPhotoDownload', photo, sizeType, messageId, id });
+            this.port.postMessage({ type: 'startPhotoDownload', photo, sizeType, messageId, id, priority });
         });
     }
 
-    async requestPhotoDownload(photo: any, sizeType: string, messageId: number | string): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
-        return this.send({ type: 'requestPhotoDownload', photo, sizeType, messageId }, 120_000);
+    async requestPhotoDownload(photo: any, sizeType: string, messageId: number | string, priority?: number): Promise<{ bytes?: ArrayBuffer; mime?: string; photoUrl?: string | null; fileRefExpired?: boolean; photo?: any; cacheSource?: string }> {
+        return this.send({ type: 'requestPhotoDownload', photo, sizeType, messageId, priority }, 120_000);
     }
 
     async batchCheckPhotoCache(requests: Array<{ photo: any; sizeType: string }>): Promise<Record<string, string>> {
@@ -268,6 +276,18 @@ export class SharedWorkerClient {
 
     async getDialogs(limit = 100): Promise<any> {
         return this.send({ type: 'getDialogs', limit });
+    }
+
+    async getAllStories(params?: { next?: boolean; state?: string; hidden?: boolean }): Promise<any> {
+        return this.send({ type: 'getAllStories', params: params || {} });
+    }
+
+    async getChangelogStories(userId?: string): Promise<any> {
+        return this.send({ type: 'getChangelogStories', userId }, 60_000);
+    }
+
+    async warmDownloadDcs(dcIds: number[]): Promise<any> {
+        return this.send({ type: 'warmDownloadDcs', dcIds }, 5_000);
     }
 
     async getCustomEmojiDocuments(documentId: string): Promise<any[]> {
@@ -305,10 +325,12 @@ export class SharedWorkerClient {
     }
 
     destroy(): void {
+        for (const [, p] of this.pending) p.reject(new Error('Worker client destroyed'));
+        this.pending.clear();
+        this.streamListeners.clear();
         this.worker?.port.close();
         this.worker = null;
         this.port = null;
-        this.pending.clear();
         this.setStatus('idle');
     }
 }
