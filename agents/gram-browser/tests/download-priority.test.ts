@@ -64,6 +64,24 @@ describe('photoDownloadPriority (TDLib-style 1-32 scale)', () => {
     expect(TW.alignedGetFileLimit(0)).toBe(4096);
   });
 
+  test('clampGetFileLimit never requests beyond the known file size like TDLib', () => {
+    expect(TW.clampGetFileLimit(0, 262144, 500000)).toBe(262144);
+    expect(TW.clampGetFileLimit(786432, 262144, 900000)).toBe(113568);
+    expect(TW.clampGetFileLimit(900000, 262144, 900000)).toBe(0);
+    expect(TW.clampGetFileLimit(1000000, 262144, 900000)).toBe(0);
+    expect(TW.clampGetFileLimit(0, 65536, 0)).toBe(65536);
+    expect(TW.clampGetFileLimit(500, 65536, 0)).toBe(65536);
+  });
+
+  test('selectPartSize follows the TDLib growth formula capped at 512KB', () => {
+    const MB = 1024 * 1024;
+    expect(TW.selectPartSize(0)).toBe(64 * 1024);
+    expect(TW.selectPartSize(100 * MB)).toBe(64 * 1024);
+    expect(TW.selectPartSize(300 * MB)).toBe(128 * 1024);
+    expect(TW.selectPartSize(600 * MB)).toBe(256 * 1024);
+    expect(TW.selectPartSize(3 * 1024 * MB)).toBe(512 * 1024);
+  });
+
   test('halvedGetFileLimit steps down to the universally accepted 64KB floor', () => {
     expect(TW.halvedGetFileLimit(256 * 1024)).toBe(128 * 1024);
     expect(TW.halvedGetFileLimit(128 * 1024)).toBe(64 * 1024);

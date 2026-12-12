@@ -3791,7 +3791,7 @@ function dcAndSize(document?: any, photo?: any): { dc: number; size: number } {
 const MAX_PART_COUNT = IS_PREMIUM ? 8000 : 4000;
 const MAX_FILE_SIZE = (512 << 10) * MAX_PART_COUNT;
 const PART_SIZE_MAX = 512 << 10;
-function selectPartSize(size: number): number {
+export function selectPartSize(size: number): number {
     let ps = 64 << 10;
     while (ps < PART_SIZE_MAX && Math.ceil((size > 0 ? size : 0) / ps) > MAX_PART_COUNT) ps *= 2;
     return ps;
@@ -3831,6 +3831,13 @@ export function alignedGetFileLimit(limit: number): number {
 
 export function halvedGetFileLimit(limit: number): number {
     return Math.max(65536, Math.floor(limit / 2 / 4096) * 4096);
+}
+
+export function clampGetFileLimit(offset: number, limit: number, fileSize: number): number {
+    if (!fileSize || fileSize <= 0) return limit;
+    const remaining = fileSize - offset;
+    if (remaining <= 0) return 0;
+    return Math.min(limit, remaining);
 }
 
 const UPLOAD_GAP_START_MS = 50;
@@ -4148,15 +4155,17 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
 
         const doCall = async (ofs: bigint, lim: number, precise = false): Promise<any> => {
             if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen : photoDownloadGen)) throw new Error('ABORTED');
+            const reqLim = hasRange ? clampGetFileLimit(Number(ofs), lim, knownSize) : lim;
+            if (reqLim <= 0) return { _: 'upload.fileEmpty' };
             if (ofs === 0n) {
                 wlog('[dl] req0 location=' + JSON.stringify({ _: location?._, id: location?.id?.toString?.(), ah: location?.access_hash?.toString?.(),
                     frLen: location?.file_reference?.length, frHex: Buffer.isBuffer(location?.file_reference) ? location.file_reference.subarray(0, 16).toString('hex') : typeof location?.file_reference === 'string' ? location.file_reference.slice(0, 32) : location?.file_reference,
                     thumb: location?.thumb_size ?? location?.thumb, photoId: location?.photo_id?.toString?.(),
                     peer: location?.peer ? { _: location.peer._, peerId: location.peer.channel_id?.toString?.() || location.peer.user_id?.toString?.() || location.peer.chat_id?.toString?.(), ah: location.peer.access_hash?.toString?.() } : undefined,
-                    flags: location?.flags }) + ' precise=' + precise + ' lim=' + lim + ' locType=' + typeof location + ' dc=' + targetDc + ' route=' + (targetDc > 0 ? 'callRpcOnDc' : 'callRpc'));
+                    flags: location?.flags }) + ' precise=' + precise + ' lim=' + reqLim + ' locType=' + typeof location + ' dc=' + targetDc + ' route=' + (targetDc > 0 ? 'callRpcOnDc' : 'callRpc'));
             }
             if (cdnDcId > 0 && cdnFileToken) {
-                const p = { file_token: cdnFileToken, offset: ofs, limit: lim };
+                const p = { file_token: cdnFileToken, offset: ofs, limit: reqLim };
                 let result: any;
                 try {
                     result = await runWithSem(() => withTimeout(
@@ -4200,11 +4209,11 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                 return result;
             }
             if (location !== null && location._ === 'inputWebFileLocation') {
-                const res = await runWithSem(() => callRpcOnDc(WEBFILE_DC_ID, 'upload.getWebFile', { location, offset: ofs, limit: lim }), fileSmall);
+                const res = await runWithSem(() => callRpcOnDc(WEBFILE_DC_ID, 'upload.getWebFile', { location, offset: ofs, limit: reqLim }), fileSmall);
                 if (res._ !== 'upload.webFile') throw new Error('Unexpected web file response: ' + res._);
                 return { _: 'upload.file', type: res.file_type && res.file_type._ ? res.file_type : { _: 'storage.fileUnknown' }, bytes: res.bytes || '' };
             }
-            const p = { precise, location, offset: ofs, limit: lim };
+            const p = { precise, location, offset: ofs, limit: reqLim };
 
             const warmHomeRoute = fileSmall && targetDc > 0 && ses?.dcId === targetDc;
             if (targetDc > 0 && !warmHomeRoute) return await runWithSem(() => callRpcOnDc(targetDc, 'upload.getFile', p), fileSmall);
@@ -4628,8 +4637,10 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
 
     const doCall = async (ofs: bigint): Promise<any> => {
         if (location._ === 'inputWebFileLocation') throw new Error('Web files are not streamable');
+        const reqLimit = clampGetFileLimit(Number(ofs), limit, streamSize);
+        if (reqLimit <= 0) return { _: 'upload.fileEmpty' };
         if (cdnDcId > 0 && cdnFileToken) {
-            const p = { file_token: cdnFileToken, offset: ofs, limit };
+            const p = { file_token: cdnFileToken, offset: ofs, limit: reqLimit };
             let result: any;
             try {
                 result = await runWithSem(() => withTimeout(
@@ -4670,7 +4681,7 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
             }
             return result;
         }
-        const p = { precise: false, location, offset: ofs, limit };
+        const p = { precise: false, location, offset: ofs, limit: reqLimit };
         const callDc = streamDc();
         try {
             return await runWithSem(() => callRpcOnDc(callDc, 'upload.getFile', p, 'video'), false);
