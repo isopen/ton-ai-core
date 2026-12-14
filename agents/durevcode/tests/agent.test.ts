@@ -1043,6 +1043,57 @@ describe('durevcode forum control', () => {
         assert.deepEqual(state.promptQueue, []);
     });
 
+    test('a slow command in one topic does not block another topic', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            queueInbound: (telegram: unknown, opencode: unknown, message: Message) => Promise<void>;
+        };
+        const { telegram } = stubTelegram();
+        const fake = stubOpencode();
+        const slow = await attachWatched(agent, telegram, { ...SESSION, id: 'ses_slow01' });
+        const fast = await attachWatched(agent, telegram, { ...SESSION, id: 'ses_fast01' });
+        let release: (() => void) | null = null;
+        const gate = new Promise<{ admitted: boolean; busy: boolean }>((resolve) => {
+            release = () => resolve({ admitted: true, busy: false });
+        });
+        fake.setPromptImpl((sessionId) => (sessionId === 'ses_slow01'
+            ? gate
+            : Promise.resolve({ admitted: true, busy: false })));
+        const first = agent.queueInbound(telegram, fake.opencode, inboundMsg({ message_id: 801, message_thread_id: slow.threadId, text: 'slow task' }, now));
+        const second = agent.queueInbound(telegram, fake.opencode, inboundMsg({ message_id: 802, message_thread_id: fast.threadId, text: 'fast task' }, now));
+        await second;
+        assert.deepEqual(
+            fake.prompts.map((entry) => entry.sessionId),
+            ['ses_slow01', 'ses_fast01'],
+            'the second topic is dispatched while the first prompt is still in flight',
+        );
+        assert.ok(release);
+        (release as () => void)();
+        await first;
+    });
+
+    test('messages of one topic keep their order on one lane', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            queueInbound: (telegram: unknown, opencode: unknown, message: Message) => Promise<void>;
+        };
+        const { telegram } = stubTelegram();
+        const fake = stubOpencode();
+        const state = await attachWatched(agent, telegram);
+        let release: (() => void) | null = null;
+        const gate = new Promise<{ admitted: boolean; busy: boolean }>((resolve) => {
+            release = () => resolve({ admitted: true, busy: false });
+        });
+        fake.setPromptImpl(() => gate);
+        const first = agent.queueInbound(telegram, fake.opencode, inboundMsg({ message_id: 811, message_thread_id: state.threadId, text: 'one' }, now));
+        const second = agent.queueInbound(telegram, fake.opencode, inboundMsg({ message_id: 812, message_thread_id: state.threadId, text: 'two' }, now));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(fake.prompts.length, 1, 'the second message waits for the first one in the same topic');
+        assert.ok(release);
+        (release as () => void)();
+        await first;
+        await second;
+        assert.deepEqual(fake.prompts.map((entry) => entry.text), ['one', 'two']);
+    });
+
     test('a non-admin forum member can drive a watched topic', async () => {
         const chatId = -1003939221337;
         const agent = makeAgent({ chatId }) as unknown as Record<string, (...args: never[]) => Promise<never>>;

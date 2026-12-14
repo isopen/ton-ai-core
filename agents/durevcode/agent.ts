@@ -1244,7 +1244,7 @@ export class DurevcodeAgent extends BaseAgent {
     private callbackSub: string | null = null;
     private pollSub: string | null = null;
     private pollAnswerSub: string | null = null;
-    private inboundChain: Promise<void> = Promise.resolve();
+    private inboundChains = new Map<string, Promise<void>>();
     private eventUnsubs: Array<() => void> = [];
     private callbackInFlight = new Set<Promise<void>>();
     private serverEventInFlight = new Set<Promise<void>>();
@@ -4296,21 +4296,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.inboundSub = telegram.onMessage((message) => {
             const activeEngine = this.engineOrNull();
             if (!activeEngine) return;
-            this.inboundChain = this.inboundChain
-                .then(() => this.handleInbound(telegram, activeEngine, message))
-                .catch(async (error) => {
-                    console.error('Durevcode inbound failed:', error);
-                    if (this.agentStopping) return;
-                    await new Promise<void>((resolve) => {
-                        const timer = setTimeout(resolve, 1000);
-                        timer.unref?.();
-                    });
-                    const retryEngine = this.engineOrNull();
-                    if (!retryEngine) return;
-                    await this.handleInbound(telegram, retryEngine, message).catch((retryError) => {
-                        console.error('Durevcode inbound retry failed:', retryError);
-                    });
-                });
+            void this.queueInbound(telegram, activeEngine, message);
         });
         this.callbackSub = telegram.onCallbackQuery((query) => {
             if (this.agentStopping) return;
@@ -4363,7 +4349,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
         }
         const pending: Array<Promise<unknown>> = [
-            this.inboundChain,
+            ...this.inboundChains.values(),
             ...this.callbackInFlight,
             ...this.serverEventInFlight,
             ...this.pollAnswerInFlight,
@@ -4398,6 +4384,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.pollTimer = null;
         }
         this.watched.clear();
+        this.inboundChains.clear();
         this.inboundEnqueues.clear();
         this.callbackInFlight.clear();
         this.serverEventInFlight.clear();
@@ -7398,6 +7385,43 @@ export class DurevcodeAgent extends BaseAgent {
         if (!from) return '';
         if (typeof from.username === 'string' && from.username.length > 0) return `@${from.username}`;
         return [from.first_name, from.last_name].filter((part) => typeof part === 'string').join(' ').trim();
+    }
+
+    private inboundLaneKey(message: Message): string {
+        const thread = message.message_thread_id;
+        return thread === undefined || thread === null
+            ? `${message.chat.id}`
+            : `${message.chat.id}:${thread}`;
+    }
+
+    private queueInbound(
+        telegram: TelegramBotPlugin,
+        opencode: Pick<OpencodePlugin, 'replyPermission' | 'replyQuestion' | 'createSession' | 'sendPrompt' | 'getSession' | 'renameSession' | 'listModels'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'listAgents' | 'setAgent'>>,
+        message: Message,
+    ): Promise<void> {
+        const key = this.inboundLaneKey(message);
+        const previous = this.inboundChains.get(key) ?? Promise.resolve();
+        const next = previous
+            .then(() => this.handleInbound(telegram, opencode, message))
+            .catch(async (error) => {
+                console.error('Durevcode inbound failed:', error);
+                if (this.agentStopping) return;
+                await new Promise<void>((resolve) => {
+                    const timer = setTimeout(resolve, 1000);
+                    timer.unref?.();
+                });
+                const retryEngine = this.engineOrNull();
+                if (!retryEngine) return;
+                await this.handleInbound(telegram, retryEngine, message).catch((retryError) => {
+                    console.error('Durevcode inbound retry failed:', retryError);
+                });
+            });
+        this.inboundChains.set(key, next);
+        const settle = (): void => {
+            if (this.inboundChains.get(key) === next) this.inboundChains.delete(key);
+        };
+        void next.then(settle, settle);
+        return next;
     }
 
     private async handleInbound(
