@@ -189,3 +189,63 @@ describe('GramMediaRouter video streaming', () => {
         }
     });
 });
+
+describe('GramMediaRouter external video stream dispatch', () => {
+    function makeStreamRouter(streamUrl: () => string | null) {
+        const { host, actions, setTransport } = makeHost();
+        host.streamUrl = streamUrl;
+        const router = new GramMediaRouter(host);
+        return { router, actions, setTransport, host };
+    }
+
+    test('the stream dispatch releases the pending key so a retry streams again', async () => {
+        const streamUrl = jest.fn(() => '/media/stream/tok');
+        const { router, actions, setTransport } = makeStreamRouter(streamUrl);
+        setTransport(makeTransport());
+        router.queueDocumentDownload(makeVideoDocument(1000), 21, 1);
+        await flushTicks();
+        expect(streamUrl).toHaveBeenCalledTimes(1);
+        expect(lastOfType(actions, 'UPDATE_MESSAGE_DOCUMENT')!.url).toBe('/media/stream/tok');
+
+        router.queueDocumentDownload(makeVideoDocument(1000), 21, 1);
+        await flushTicks();
+        expect(streamUrl).toHaveBeenCalledTimes(2);
+    });
+
+    test('a video range request keeps offset and limit for the transport', async () => {
+        const calls: Array<{ info: any; opts: any }> = [];
+        const { router, setTransport } = makeStreamRouter(() => null);
+        setTransport(makeTransport({
+            downloadFile: async (info: any, opts: any) => {
+                calls.push({ info, opts });
+                return { bytes: makeBytes(8), type: 'video/mp4' };
+            },
+        }));
+        router.queueDocumentDownload(makeVideoDocument(1000), 22, 1, undefined, { offset: 128, limit: 64 });
+        await flushTicks();
+        expect(calls).toHaveLength(1);
+        expect(calls[0].opts.offset).toBe(128);
+        expect(calls[0].opts.limit).toBe(64);
+    });
+
+    test('a stream failure is scoped to its document and cleared on account reset', async () => {
+        const streamUrl = jest.fn(() => '/media/stream/tok');
+        const { router, setTransport } = makeStreamRouter(streamUrl);
+        setTransport(makeTransport({ downloadFile: async () => ({ bytes: makeBytes(8), type: 'video/mp4' }) }));
+        router.attach();
+        window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: 23, documentId: '777' } }));
+
+        router.queueDocumentDownload(makeVideoDocument(1000, '777'), 23, 1);
+        await flushTicks(10);
+        expect(streamUrl).not.toHaveBeenCalled();
+
+        router.queueDocumentDownload(makeVideoDocument(1000, '888'), 23, 1);
+        await flushTicks(10);
+        expect(streamUrl).toHaveBeenCalledTimes(1);
+
+        router.cancelDocumentDownloads();
+        router.queueDocumentDownload(makeVideoDocument(1000, '777'), 23, 1);
+        await flushTicks(10);
+        expect(streamUrl).toHaveBeenCalledTimes(2);
+    });
+});

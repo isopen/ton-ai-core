@@ -34,6 +34,7 @@ export interface MediaHost {
     selectedPeerRef: { current: SelectedPeer | null };
     cleanupFns: (() => void)[];
     debug?: boolean;
+    streamUrl?: (document: any, key: string) => string | null;
 }
 
 export interface PhotoCacheProbeResult {

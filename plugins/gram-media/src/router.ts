@@ -47,6 +47,7 @@ export type QueueKey = 'video_queue' | 'gif_queue' | 'photo_queue' | 'emoji_dial
 const QUEUE_CONCURRENCY: Record<QueueKey, number> = { video_queue: 1, gif_queue: 1, photo_queue: 4, emoji_dialog_queue: 16, emoji_chat_queue: 16, emoji_fx_prefetch_queue: 2, dice_queue: 4, tgs_queue: 8 };
 const DOC_DOWNLOAD_BATCH = 4;
 const DOC_PENDING_TTL_MS = 30_000;
+const STREAM_BLACKLIST_TTL_MS = 10 * 60_000;
 
 export const DOWNLOAD_PRIORITY_MIN = 1;
 export const DOWNLOAD_PRIORITY_MAX = 32;
@@ -163,6 +164,12 @@ export class GramMediaRouter {
         };
         w.addEventListener('tg-download-document-thumb', onDownloadDocumentThumb);
 
+        const onStreamFailed = (e: Event) => {
+            const detail = (e as CustomEvent).detail || {};
+            this.markStreamFailed(detail.documentId, detail.messageId);
+        };
+        w.addEventListener('tg-media-stream-failed', onStreamFailed);
+
         const onDownloadDocument = (e: Event) => {
             const { document: docParam, messageId, priority = 0, ctx } = (e as CustomEvent).detail || {};
             this.queueDocumentDownload(docParam, messageId, priority, ctx);
@@ -208,6 +215,7 @@ export class GramMediaRouter {
             w.removeEventListener('tg-download-photo', onDownloadPhoto);
             w.removeEventListener('tg-download-document-thumb', onDownloadDocumentThumb);
             w.removeEventListener('tg-download-document', onDownloadDocument);
+            w.removeEventListener('tg-media-stream-failed', onStreamFailed);
             w.removeEventListener('tg-media-viewport', onMediaViewport);
             w.removeEventListener('tg-retain-blob-url', onRetainBlobUrl);
             w.removeEventListener('tg-release-blob-url', onReleaseBlobUrl);
@@ -445,6 +453,7 @@ export class GramMediaRouter {
     cancelDocumentDownloads(): void {
         this.documentDownloadGen++;
         this.videoStreamInflight.clear();
+        this.streamBlacklist.clear();
         this.transport?.cancelVideoStreams?.();
         this.emoji.resetEmojiDownloads();
         this.documentPending.clear();
@@ -1359,6 +1368,17 @@ export class GramMediaRouter {
             if (this.debug) log.info('[gram-media] video already streaming, skip messageId=' + messageId);
             return;
         }
+        if (!isEmoji && mime.startsWith('video/') && !opts?.offset && !opts?.limit && !this.isStreamBlacklisted(document, messageId)) {
+            const external = this.host.streamUrl?.(document, String(messageId)) || null;
+            if (external) {
+                this.documentPending.delete(messageId);
+                if (!this.isSyntheticDocId(messageId)) this.host.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT_PROGRESS', messageId, progress: 100 });
+                this.notifyEmojiUrlKind(external, this.emojiKindFor(mime));
+                this.notifyEmojiUrl(String(document.id), external, mime);
+                this.dispatchDocumentUrl(messageId, external, undefined);
+                return;
+            }
+        }
         const attrs = (document.attributes || []) as any[];
         const isAnimated = attrs.some((a: any) => a._ === 'documentAttributeAnimated');
         const queueKey = isEmoji
@@ -1438,7 +1458,7 @@ export class GramMediaRouter {
             const videoItems = items.filter((it) => !isEmoji(it) && it.mime.startsWith('video/'));
             for (const it of videoItems) {
                 if (this.dropBatchOnGenChange(gen, items)) return;
-                await this.execDownloadBody(it.document, it.messageId, it.mime);
+                await this.execDownloadBody(it.document, it.messageId, it.mime, { offset: it.offset, limit: it.limit });
             }
             const rest = items.filter((it) => isEmoji(it) || !it.mime.startsWith('video/'));
             if (rest.length === 0) return;
@@ -1586,6 +1606,38 @@ export class GramMediaRouter {
         this.dispatchDocumentUrl(messageId, url, cacheSource);
     }
 
+    private streamBlacklistKey(prefix: string, id: unknown): string {
+        return prefix + String(id);
+    }
+
+    private markStreamFailed(documentId: unknown, messageId: unknown): void {
+        const now = Date.now();
+        if (documentId != null && documentId !== '') {
+            this.streamBlacklist.set(this.streamBlacklistKey('d:', documentId), now);
+            return;
+        }
+        if (messageId != null && messageId !== '') this.streamBlacklist.set(this.streamBlacklistKey('m:', messageId), now);
+    }
+
+    private isStreamBlacklisted(document: any, messageId: number | string): boolean {
+        const now = Date.now();
+        const keys = [
+            document?.id != null ? this.streamBlacklistKey('d:', document.id) : '',
+            this.streamBlacklistKey('m:', messageId),
+        ];
+        for (const key of keys) {
+            if (!key) continue;
+            const at = this.streamBlacklist.get(key);
+            if (at == null) continue;
+            if (now - at > STREAM_BLACKLIST_TTL_MS) {
+                this.streamBlacklist.delete(key);
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
     private async execDownloadBody(document: any, messageId: number | string, mime: string, opts?: { offset?: number; limit?: number }): Promise<void> {
         const gen = this.documentDownloadGen;
         const attrs = (document.attributes || []) as any[];
@@ -1593,7 +1645,19 @@ export class GramMediaRouter {
         const videoAttr = attrs.find((a: any) => a._ === 'documentAttributeVideo');
         const supportsStreaming = !videoAttr || !!(videoAttr as any).supports_streaming;
 
-        if (mime.startsWith('video/') && supportsStreaming && typeof MediaSource !== 'undefined' && !this.isEmojiKey(String(messageId))) {
+        if (mime.startsWith('video/') && !opts?.offset && !opts?.limit && !this.isEmojiKey(String(messageId)) && !this.isStreamBlacklisted(document, messageId)) {
+            const external = this.host.streamUrl?.(document, String(messageId)) || null;
+            if (external) {
+                this.dispatchDownloadProgress(messageId, 100, true);
+                this.notifyEmojiUrlKind(external, this.emojiKindFor(mime));
+                this.notifyEmojiUrl(String(document.id), external, mime);
+                this.dispatchDocumentUrl(messageId, external, undefined);
+                if (this.debug) log.info('[gram-media] external stream url messageId=' + messageId);
+                return;
+            }
+        }
+
+        if (mime.startsWith('video/') && supportsStreaming && typeof MediaSource !== 'undefined' && !this.isEmojiKey(String(messageId)) && !opts?.limit) {
             this.videoStreamInflight.add(messageId);
             try {
                 const mseSupported = typeof MediaSource.isTypeSupported === 'function' && MediaSource.isTypeSupported(mime);
@@ -1964,5 +2028,6 @@ export class GramMediaRouter {
     private thumbInflight = new Set<string>();
     private avatarRequeueCounts = new Map<string, number>();
     private videoStreamInflight = new Set<number | string>();
+    private streamBlacklist = new Map<string, number>();
     private lastEmptyChatUrl: string | null = null;
 }
