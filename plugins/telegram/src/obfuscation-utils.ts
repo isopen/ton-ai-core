@@ -14,39 +14,10 @@ export interface ObfuscationKeys {
 export function aes256CtrProcess(data: Buffer, key: Buffer, iv: Buffer, startCounter: number): Buffer {
     if (!key || key.length !== 32) throw new Error(`obfuscation key must be 32 bytes, got ${key?.length}`);
     if (!iv || iv.length !== 16) throw new Error(`obfuscation IV must be 16 bytes, got ${iv?.length}`);
-    if (!Number.isInteger(startCounter) || startCounter < 0 || startCounter > 0xFFFFFFFF) {
-        throw new Error(`CTR start counter out of range: ${startCounter}`);
-    }
+    if (!Number.isInteger(startCounter) || startCounter < 0 || startCounter > 0xFFFFFFFF) throw new Error(`CTR start counter out of range: ${startCounter}`);
     const blocks = Math.ceil(data.length / 16);
     if (startCounter + blocks > 0xFFFFFFFF + 1) throw new Error('CTR counter overflow');
-    const result = Buffer.alloc(data.length);
-    let offset = 0;
-    let counter = startCounter >>> 0;
-    const aesEcb = crypton.createObfuscationCipher(key);
-    const counterBlock = Buffer.alloc(16);
-    try {
-        while (offset < data.length) {
-            iv.copy(counterBlock);
-            if (counter > 0) {
-                let carry = counter;
-                for (let i = 15; i >= 0 && carry > 0; i--) {
-                    const sum = counterBlock[i] + carry;
-                    counterBlock[i] = sum & 0xFF;
-                    carry = sum >>> 8;
-                }
-            }
-            const encrypted = aesEcb.encryptBlock(counterBlock);
-            const chunkLen = Math.min(16, data.length - offset);
-            for (let i = 0; i < chunkLen; i++) {
-                result[offset + i] = data[offset + i] ^ encrypted[i];
-            }
-            offset += 16;
-            counter = (counter + 1) >>> 0;
-        }
-    } finally {
-        aesEcb.destroy();
-    }
-    return result;
+    return crypton.AES256CTR.process(data, key, iv, startCounter);
 }
 
 export function generateObfuscationInit(_dcId?: number): { init: Buffer; obf: Buffer; keys: ObfuscationKeys } {
