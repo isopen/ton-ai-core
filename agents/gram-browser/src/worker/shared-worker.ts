@@ -87,7 +87,8 @@ function setupMediaStreamPort(next: MessagePort): void {
         if (!data || data.type !== 'get-part') return;
         const { id, document, offset, limit } = data;
         try {
-            const result = await TW.enqueueDownload(document, undefined, 32, undefined, undefined, undefined, undefined, 'stream:' + (Number(document?.dc_id) || 0), { offset: Number(offset) || 0, limit: Number(limit) || 0 });
+            const result = await TW.downloadFile_(document, undefined, undefined, undefined, undefined, 32, undefined, 'stream:' + (Number(document?.dc_id) || 0), { offset: Number(offset) || 0, limit: Number(limit) || 0 });
+            if (result.error) throw new Error(result.error);
             const bytes = result.bytes;
             next.postMessage({ id, bytes }, [bytes]);
         } catch (e: any) {

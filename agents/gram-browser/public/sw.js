@@ -1,15 +1,25 @@
 const CACHE = 'gram-v9';
+const MEDIA_PARTS_CACHE = 'gram-media-parts-v1';
 const MEDIA_STREAM_PATH = '/media/stream/';
-const MEDIA_PART_SIZE = 512 * 1024;
+const MEDIA_PART_SIZE = 1024 * 1024;
+const MEDIA_FIRST_PART_SIZE = 256 * 1024;
+const MEDIA_STARTUP_PREFETCH_BYTES = 2 * 1024 * 1024;
 const MEDIA_PRELOAD_WINDOW_BYTES = 20 * 1024 * 1024;
+const MEDIA_PRELOAD_CONCURRENCY = 4;
 const MEDIA_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-const MEDIA_TOKEN_TTL_MS = 10 * 60 * 1000;
+const MEDIA_PERSIST_MAX_BYTES = 256 * 1024 * 1024;
+const MEDIA_PART_STORED_AT_HEADER = 'x-media-stored-at';
+const MEDIA_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 const mediaDocuments = new Map();
 const mediaTokenWaiters = new Map();
 const mediaParts = new Map();
+const mediaDocPartInflight = new Map();
 const mediaPartInflight = new Map();
 const mediaPreloadScheduled = new Set();
+const mediaPreloadQueue = [];
+const mediaPreloadQueuedKeys = new Set();
+let mediaPreloadActive = 0;
 const mediaPending = new Map();
 let mediaWorkerPort = null;
 let mediaReqId = 0;
@@ -24,6 +34,12 @@ self.addEventListener('message', (event) => {
   const data = event.data;
   if (!data) return;
   if (data.type === 'media-port' && data.port) {
+    if (mediaWorkerPort) {
+      for (const [id, pending] of mediaPending) {
+        mediaPending.delete(id);
+        pending.reject(new Error('media worker port replaced'));
+      }
+    }
     mediaWorkerPort = data.port;
     mediaWorkerPort.onmessage = onMediaWorkerMessage;
     mediaWorkerPort.start();
@@ -53,6 +69,12 @@ self.addEventListener('message', (event) => {
     for (const key of [...mediaPreloadScheduled]) {
       if (key.startsWith(prefix)) mediaPreloadScheduled.delete(key);
     }
+    for (let i = mediaPreloadQueue.length - 1; i >= 0; i--) {
+      if (mediaPreloadQueue[i].key.startsWith(prefix)) {
+        mediaPreloadQueuedKeys.delete(mediaPreloadQueue[i].key);
+        mediaPreloadQueue.splice(i, 1);
+      }
+    }
     const parts = mediaParts.get(data.token);
     if (parts) {
       for (const part of parts.values()) mediaCachedBytes -= part.byteLength;
@@ -70,26 +92,150 @@ function onMediaWorkerMessage(event) {
   else pending.resolve(data.bytes);
 }
 
-function requestMediaPart(document, offset, limit) {
-  if (!mediaWorkerPort) return Promise.reject(new Error('media worker is not ready'));
-  const id = ++mediaReqId;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      mediaPending.delete(id);
-      reject(new Error('media part timeout'));
-    }, 60000);
-    mediaPending.set(id, {
-      resolve: (bytes) => { clearTimeout(timer); resolve(bytes); },
-      reject: (error) => { clearTimeout(timer); reject(error); },
-    });
-    mediaWorkerPort.postMessage({ type: 'get-part', id, document, offset, limit });
-  });
+let mediaLastNotifyAt = 0;
+
+async function notifyMediaClients() {
+  const now = Date.now();
+  if (now - mediaLastNotifyAt < 2000) return;
+  mediaLastNotifyAt = now;
+  try {
+    const clients = await self.clients.matchAll({ includeUncontrolled: true });
+    for (const client of clients) client.postMessage({ type: 'media-need-port' });
+  } catch {}
+}
+
+async function ensureMediaPort() {
+  if (mediaWorkerPort) return true;
+  notifyMediaClients();
+  for (let i = 0; i < 12; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (mediaWorkerPort) return true;
+  }
+  return !!mediaWorkerPort;
+}
+
+async function requestMediaPart(document, offset, limit) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (!(await ensureMediaPort())) throw new Error('media worker is not ready');
+    try {
+      const id = ++mediaReqId;
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          mediaPending.delete(id);
+          reject(new Error('media part timeout'));
+        }, 60000);
+        mediaPending.set(id, {
+          resolve: (bytes) => { clearTimeout(timer); resolve(bytes); },
+          reject: (error) => { clearTimeout(timer); reject(error); },
+        });
+        try {
+          mediaWorkerPort.postMessage({ type: 'get-part', id, document, offset, limit });
+        } catch (error) {
+          mediaPending.delete(id);
+          clearTimeout(timer);
+          reject(new Error('media worker port lost'));
+        }
+      });
+    } catch (error) {
+      const message = String(error?.message || error);
+      if (attempt === 0 && (message.includes('port lost') || message.includes('not ready'))) {
+        mediaWorkerPort = null;
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error('media worker is not ready');
 }
 
 function cachedMediaPart(token, offset, limit) {
   const parts = mediaParts.get(token);
   const part = parts && parts.get(offset);
   return part && part.byteLength === limit ? part : null;
+}
+
+let mediaPartsCachePromise = null;
+function mediaPartsCache() {
+  if (!mediaPartsCachePromise) {
+    mediaPartsCachePromise = caches.open(MEDIA_PARTS_CACHE).catch(() => null);
+  }
+  return mediaPartsCachePromise;
+}
+
+function mediaPartCacheKey(entry, token, offset, limit) {
+  const docId = entry?.document?.id != null ? String(entry.document.id) : String(token);
+  const size = Number(entry?.size) || 0;
+  return 'https://media-part.local/doc-' + encodeURIComponent(docId) + '-' + size + '?offset=' + offset + '&limit=' + limit;
+}
+
+async function readPersistedMediaPart(entry, token, offset, limit) {
+  try {
+    const cache = await mediaPartsCache();
+    if (!cache) return null;
+    const res = await cache.match(mediaPartCacheKey(entry, token, offset, limit));
+    if (!res) return null;
+    const buf = await res.arrayBuffer();
+    return buf.byteLength === limit ? new Uint8Array(buf) : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistMediaPart(entry, token, offset, limit, part) {
+  mediaPartsCache().then(async (cache) => {
+    if (!cache || typeof cache.keys !== 'function' || typeof cache.delete !== 'function') return;
+    await loadMediaPersistIndex(cache);
+    const key = mediaPartCacheKey(entry, token, offset, limit);
+    if (mediaPersistIndex.has(key)) return;
+    const at = Date.now();
+    const headers = {};
+    headers[MEDIA_PART_STORED_AT_HEADER] = String(at);
+    await cache.put(key, new Response(part.slice(), { headers }));
+    mediaPersistIndex.set(key, { size: part.byteLength, at });
+    mediaPersistBytes += part.byteLength;
+    while (mediaPersistBytes > MEDIA_PERSIST_MAX_BYTES && mediaPersistIndex.size > 0) {
+      let victimKey = null;
+      let victim = null;
+      for (const [candidateKey, meta] of mediaPersistIndex) {
+        if (!victim || meta.at < victim.at) {
+          victim = meta;
+          victimKey = candidateKey;
+        }
+      }
+      if (!victimKey || !victim) break;
+      mediaPersistIndex.delete(victimKey);
+      mediaPersistBytes -= victim.size;
+      await cache.delete(victimKey).catch(() => {});
+    }
+  }).catch(() => {});
+}
+
+const mediaPersistIndex = new Map();
+let mediaPersistBytes = 0;
+let mediaPersistIndexPromise = null;
+
+function loadMediaPersistIndex(cache) {
+  if (mediaPersistIndexPromise) return mediaPersistIndexPromise;
+  mediaPersistIndexPromise = (async () => {
+    try {
+      const requests = await cache.keys();
+      for (const request of requests) {
+        const key = request.url;
+        let size = 0;
+        let at = 0;
+        try {
+          size = Number(new URL(key).searchParams.get('limit')) || 0;
+        } catch {}
+        try {
+          const response = await cache.match(request);
+          at = Number(response?.headers?.get(MEDIA_PART_STORED_AT_HEADER)) || 0;
+        } catch {}
+        mediaPersistIndex.set(key, { size, at });
+        mediaPersistBytes += size;
+      }
+    } catch {}
+  })();
+  return mediaPersistIndexPromise;
 }
 
 function storeMediaPart(token, offset, part) {
@@ -127,37 +273,117 @@ function fetchMediaPart(token, entry, offset, limit) {
   const key = token + '|' + offset + '|' + limit;
   const existing = mediaPartInflight.get(key);
   if (existing) return existing;
-  const promise = requestMediaPart(entry.document, offset, limit).then((bytes) => {
-    const part = new Uint8Array(bytes);
+  const docKey = String(entry?.document?.id ?? token) + '|' + String(entry?.size || 0) + '|' + offset + '|' + limit;
+  const docExisting = mediaDocPartInflight.get(docKey);
+  if (docExisting) {
+    return docExisting.then((part) => {
+      storeMediaPart(token, offset, part);
+      return part;
+    });
+  }
+  if (mediaPreloadQueuedKeys.has(key)) {
+    const queuedIndex = mediaPreloadQueue.findIndex((job) => job.key === key);
+    if (queuedIndex >= 0) mediaPreloadQueue.splice(queuedIndex, 1);
+    mediaPreloadQueuedKeys.delete(key);
+  }
+  const promise = (async () => {
+    const persisted = await readPersistedMediaPart(entry, token, offset, limit);
+    if (persisted) {
+      storeMediaPart(token, offset, persisted);
+      return persisted;
+    }
+    const bytes = await requestMediaPart(entry.document, offset, limit);
+    let part = new Uint8Array(bytes);
+    if (part.byteLength < limit) {
+      const chunks = [part];
+      let received = part.byteLength;
+      while (received < limit) {
+        const rest = await requestMediaPart(entry.document, offset + received, limit - received);
+        const restPart = new Uint8Array(rest);
+        if (!restPart.byteLength) break;
+        chunks.push(restPart);
+        received += restPart.byteLength;
+      }
+      if (received < limit) throw new Error('media part short read ' + received + '/' + limit);
+      const joined = new Uint8Array(received);
+      let joinedOffset = 0;
+      for (const chunk of chunks) {
+        joined.set(chunk, joinedOffset);
+        joinedOffset += chunk.byteLength;
+      }
+      part = joined;
+    }
     storeMediaPart(token, offset, part);
+    persistMediaPart(entry, token, offset, limit, part);
     return part;
-  }).finally(() => {
+  })().finally(() => {
     mediaPartInflight.delete(key);
   });
   mediaPartInflight.set(key, promise);
-  return promise;
+  mediaDocPartInflight.set(docKey, promise);
+  return promise.finally(() => {
+    if (mediaDocPartInflight.get(docKey) === promise) mediaDocPartInflight.delete(docKey);
+  });
+}
+
+function mediaPartLimit(offset, total) {
+  const start = alignedPartOffset(offset);
+  const base = start === 0 ? MEDIA_FIRST_PART_SIZE : MEDIA_PART_SIZE;
+  return Math.min(base, total - start);
+}
+
+function alignedPartOffset(offset) {
+  if (offset <= 0) return 0;
+  if (offset < MEDIA_FIRST_PART_SIZE) return 0;
+  return MEDIA_FIRST_PART_SIZE + Math.floor((offset - MEDIA_FIRST_PART_SIZE) / MEDIA_PART_SIZE) * MEDIA_PART_SIZE;
+}
+
+function nextMediaPartOffset(offset, total) {
+  return alignedPartOffset(offset) + mediaPartLimit(offset, total);
+}
+
+function fetchAlignedPart(token, entry, alignedOffset) {
+  return fetchMediaPart(token, entry, alignedOffset, mediaPartLimit(alignedOffset, entry.size));
+}
+
+function pumpPreload() {
+  while (mediaPreloadActive < MEDIA_PRELOAD_CONCURRENCY && mediaPreloadQueue.length > 0) {
+    const job = mediaPreloadQueue.shift();
+    mediaPreloadQueuedKeys.delete(job.key);
+    mediaPreloadActive++;
+    fetchMediaPart(job.token, job.entry, job.offset, job.limit).catch(() => {
+      mediaPreloadScheduled.delete(job.key);
+    }).finally(() => {
+      mediaPreloadActive--;
+      pumpPreload();
+    });
+  }
 }
 
 function preloadMediaPart(token, entry, offset) {
   if (offset >= entry.size) return;
-  const limit = Math.min(MEDIA_PART_SIZE, entry.size - offset);
+  const limit = mediaPartLimit(offset, entry.size);
   const key = token + '|' + offset + '|' + limit;
   if (mediaPreloadScheduled.has(key)) return;
   mediaPreloadScheduled.add(key);
-  fetchMediaPart(token, entry, offset, limit).catch(() => {
-    mediaPreloadScheduled.delete(key);
-  });
+  mediaPreloadQueue.push({ token, entry, offset, limit, key });
+  mediaPreloadQueuedKeys.add(key);
+  pumpPreload();
 }
 
 function preloadAhead(token, entry, fromOffset) {
   const total = entry.size;
   if (!total) return;
   if (fromOffset === 0) {
-    const lastOffset = Math.floor((total - 1) / MEDIA_PART_SIZE) * MEDIA_PART_SIZE;
+    const lastOffset = alignedPartOffset(total - 1);
     preloadMediaPart(token, entry, lastOffset);
   }
-  const windowEnd = Math.min(fromOffset + MEDIA_PRELOAD_WINDOW_BYTES, total);
-  for (let offset = fromOffset + MEDIA_PART_SIZE; offset < windowEnd; offset += MEDIA_PART_SIZE) {
+  const window = fromOffset === 0 ? MEDIA_STARTUP_PREFETCH_BYTES : MEDIA_PRELOAD_WINDOW_BYTES;
+  const windowEnd = Math.min(fromOffset + window, total);
+  let offset = alignedPartOffset(fromOffset);
+  while (offset < windowEnd && offset < total) {
+    offset = nextMediaPartOffset(offset, total);
+    if (offset >= total) break;
     preloadMediaPart(token, entry, offset);
   }
 }
@@ -188,9 +414,14 @@ function waitForMediaDocument(token, timeoutMs) {
 async function handleMediaStream(request) {
   const url = new URL(request.url);
   const token = decodeURIComponent(url.pathname.slice(MEDIA_STREAM_PATH.length));
-  const entry = await waitForMediaDocument(token, 2000);
+  let entry = await waitForMediaDocument(token, 2000);
+  if (!entry) {
+    notifyMediaClients();
+    entry = await waitForMediaDocument(token, 4000);
+  }
   if (!entry || !entry.size) return new Response('', { status: 404 });
   entry.at = Date.now();
+  if (!mediaWorkerPort) notifyMediaClients();
   const total = entry.size;
   const rangeHeader = request.headers.get('range');
   let start = 0;
@@ -202,7 +433,8 @@ async function handleMediaStream(request) {
       start = Math.max(0, total - (Number(match[2]) || 0));
       end = total - 1;
     } else {
-      start = Math.min(Number(match[1]) || 0, total - 1);
+      start = Number(match[1]) || 0;
+      if (start >= total) return new Response('', { status: 416, headers: { 'Content-Range': 'bytes */' + total } });
       if (match[2]) end = Math.min(Number(match[2]), total - 1);
     }
   }
@@ -219,6 +451,7 @@ async function handleMediaStream(request) {
   }
   let offset = start;
   let cancelled = false;
+  let partBuffer = null;
   const stream = new ReadableStream({
     async pull(controller) {
       if (cancelled) return;
@@ -226,14 +459,25 @@ async function handleMediaStream(request) {
         controller.close();
         return;
       }
-      const limit = Math.min(MEDIA_PART_SIZE, end - offset + 1);
-      const partOffset = offset;
       try {
-        const part = await fetchMediaPart(token, entry, offset, limit);
+        if (!partBuffer || offset < partBuffer.offset || offset >= partBuffer.offset + partBuffer.bytes.byteLength) {
+          const aligned = alignedPartOffset(offset);
+          const bytes = await fetchAlignedPart(token, entry, aligned);
+          partBuffer = { offset: aligned, bytes };
+        }
         if (cancelled) return;
-        offset += limit;
-        controller.enqueue(part);
-        preloadAhead(token, entry, partOffset);
+        const partEnd = partBuffer.offset + partBuffer.bytes.byteLength;
+        const sliceEnd = Math.min(end + 1, partEnd);
+        const from = offset - partBuffer.offset;
+        const slice = partBuffer.bytes.subarray(from, sliceEnd - partBuffer.offset);
+        if (!slice.byteLength) {
+          controller.error(new Error('media part empty'));
+          return;
+        }
+        offset += slice.byteLength;
+        controller.enqueue(slice);
+        preloadAhead(token, entry, partBuffer.offset);
+        if (offset > end) controller.close();
       } catch (error) {
         controller.error(error);
       }
@@ -253,7 +497,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
-        keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))
+        keys.filter((k) => k !== CACHE && k !== MEDIA_PARTS_CACHE).map((k) => caches.delete(k))
       );
     }).then(() => self.clients.claim())
   );

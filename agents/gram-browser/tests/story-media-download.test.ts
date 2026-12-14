@@ -27,7 +27,7 @@ describe('downloadStoryMedia candidate fallback', () => {
         return { bytes: new Uint8Array([1, 2, 3, 4]) };
       });
       const callbacks = createCallbacks(s, () => ({}));
-      const res = await callbacks.downloadStoryMedia!({ document: { id: 'bad', mime_type: 'video/mp4' }, alt_documents: [{ id: 'good', mime_type: 'video/mp4' }] }, 'story:user_1:5');
+      const res = await callbacks.downloadStoryMedia!({ document: { id: 'good', mime_type: 'video/mp4' }, alt_documents: [{ id: 'bad', mime_type: 'video/mp4' }] }, 'story:user_1:5');
       expect(seen).toEqual(['bad', 'good']);
       expect(seenOpts).toEqual([{ priority: 32 }, { priority: 32 }]);
       expect(res).toEqual({ codec: '' });

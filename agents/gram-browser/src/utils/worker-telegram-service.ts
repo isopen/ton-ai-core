@@ -356,8 +356,8 @@ export class WorkerTelegramService extends TelegramService {
         return this.workerClient.downloadFiles(docs || [], onProgress);
     }
 
-    attachMediaPort(port: MessagePort): void {
-        this.workerClient?.attachMediaPort(port);
+    attachMediaPort(port: MessagePort): boolean {
+        return this.workerClient ? this.workerClient.attachMediaPort(port) : false;
     }
 
     async startVideoStream(document: any, onChunk: (data: ArrayBuffer, final: boolean, fileType: string) => void): Promise<{ cacheSource?: string }> {

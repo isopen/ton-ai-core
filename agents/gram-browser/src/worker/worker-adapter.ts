@@ -23,8 +23,8 @@ export class TelegramWorkerClient {
         this.updateHandler = handler;
     }
 
-    attachMediaPort(port: MessagePort): void {
-        this.client.attachMediaPort(port);
+    attachMediaPort(port: MessagePort): boolean {
+        return this.client.attachMediaPort(port);
     }
 
     async start(apiId: number, apiHash: string): Promise<void> {

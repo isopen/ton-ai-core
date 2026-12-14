@@ -244,6 +244,7 @@ export class GramApp {
           s.tgui.current.setConnectionStatus('connected');
           s.tgui.current.setPage('dialogs');
           void setupStoryStreaming(s);
+          void service.warmDownloadDcs?.([2])?.catch(() => {});
           void fetchStories(s);
           try {
             await fetchSelfUserId(s);
@@ -333,6 +334,7 @@ export class GramApp {
       if (bootRecovered) return;
       warmupEmojiPipeline(s);
       void setupStoryStreaming(s);
+      void service.warmDownloadDcs?.([2])?.catch(() => {});
       void fetchStories(s);
       try {
         await fetchSelfUserId(s);

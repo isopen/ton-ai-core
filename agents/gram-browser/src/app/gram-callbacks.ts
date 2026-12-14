@@ -1,5 +1,6 @@
 import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity } from '@ton-ai/gram-ui';
 import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments } from '@ton-ai/gram-ui';
+import { ensureHevcWasm } from './hevc-loader';
 import { t, tpl, S } from '@ton-ai/gram-lang';
 import type { GramState } from './gram-state';
 import {
@@ -22,6 +23,31 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
     p,
     new Promise<T>((_, reject) => setTimeout(() => reject(new Error(label + ' timeout after ' + ms + 'ms')), ms)),
   ]);
+}
+
+function detachedPaths(value: any): string[] {
+  const out: string[] = [];
+  const seen = new Set<any>();
+  const walk = (v: any, path: string, depth: number): void => {
+    if (!v || typeof v !== 'object' || depth > 6 || seen.has(v)) return;
+    seen.add(v);
+    if (v instanceof ArrayBuffer) {
+      if ((v as any).detached === true) out.push(path + ':ArrayBuffer');
+      return;
+    }
+    if (ArrayBuffer.isView(v)) {
+      const buf = v.buffer as ArrayBuffer;
+      if ((buf as any).detached === true) out.push(path + ':' + String((v as any).constructor?.name || 'View'));
+      return;
+    }
+    if (Array.isArray(v)) {
+      v.forEach((x, i) => walk(x, path + '[' + i + ']', depth + 1));
+      return;
+    }
+    for (const k of Object.keys(v)) walk(v[k], path + '.' + k, depth + 1);
+  };
+  walk(value, '$', 0);
+  return out.slice(0, 12);
 }
 
 function inputPeerOf(p: PeerInfo): Record<string, any> {
@@ -403,16 +429,35 @@ export function createCallbacks(
       const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
       const candidates = orderStoryVideoDocuments(media, canPlay);
       const urlsMax = 12;
+      const publish = (bytes: any, mime: string, cacheSource?: string) => {
+        const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        const urls = s.storyMediaUrlsRef.current;
+        const prev = urls.get(key);
+        if (prev) URL.revokeObjectURL(prev);
+        urls.delete(key);
+        urls.set(key, url);
+        while (urls.size > urlsMax) {
+          const oldest = urls.keys().next().value as string | undefined;
+          if (oldest === undefined || oldest === key) break;
+          const oldUrl = urls.get(oldest);
+          urls.delete(oldest);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        }
+        s.tgui.current?.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: key, url, cacheSource });
+      };
       let lastCodec = '';
       let lastError: any = null;
       let sawUnsupported = false;
+      let hevcFallback: { bytes: any; mime: string; cacheSource?: string } | null = null;
       for (const doc of candidates) {
+        const alreadyDetached = detachedPaths(doc);
+        if (alreadyDetached.length) storyLog.warn('[stories] media document detached before download key=' + key + ' doc=' + String(doc?.id ?? '') + ' ' + alreadyDetached.join(' '));
         let result: any;
         try {
           result = await svc.downloadFile({ document: doc }, { priority: 32 });
         } catch (e: any) {
           lastError = e;
-          storyLog.warn('[stories] media candidate failed key=' + key + ' doc=' + String(doc?.id ?? '') + ' err=' + String(e?.message || e));
+          storyLog.warn('[stories] media candidate failed key=' + key + ' doc=' + String(doc?.id ?? '') + ' err=' + String(e?.message || e) + ' detached=' + detachedPaths(doc).join(' '));
           continue;
         }
         if (!result?.bytes?.byteLength) {
@@ -426,33 +471,33 @@ export function createCallbacks(
         if (codec) lastCodec = codec;
         if (!playable) {
           sawUnsupported = true;
+          if (codec === 'hvc1' || codec === 'hev1') {
+            hevcFallback = { bytes: result.bytes, mime, cacheSource: result.cacheSource };
+          }
           continue;
         }
-        const url = URL.createObjectURL(new Blob([result.bytes], { type: mime }));
-        const urls = s.storyMediaUrlsRef.current;
-        const prev = urls.get(key);
-        if (prev) URL.revokeObjectURL(prev);
-        urls.delete(key);
-        urls.set(key, url);
-        while (urls.size > urlsMax) {
-          const oldest = urls.keys().next().value as string | undefined;
-          if (oldest === undefined || oldest === key) break;
-          const oldUrl = urls.get(oldest);
-          urls.delete(oldest);
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-        }
-        s.tgui.current?.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: key, url, cacheSource: result.cacheSource });
+        publish(result.bytes, mime, result.cacheSource);
         return { codec };
+      }
+      if (hevcFallback) {
+        publish(hevcFallback.bytes, hevcFallback.mime, hevcFallback.cacheSource);
+        return { unsupported: true, codec: lastCodec, hevc: true };
       }
       if (sawUnsupported) return { unsupported: true, codec: lastCodec };
       throw lastError || new Error('story media download failed');
     },
-    storyVideoStreamUrl: (media: any, key: string) => {
+    ensureHevcDecoder: () => ensureHevcWasm(),
+    storyVideoStreamUrl: (media: any, key: string, candidateIndex = 0) => {
       const probe = document.createElement('video');
       const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
-      const doc = orderStoryVideoDocuments(media, canPlay)[0] || media?.document;
+      const doc = orderStoryVideoDocuments(media, canPlay)[candidateIndex] || null;
       if (!doc) return null;
-      return storyStreamUrl(doc, key);
+      const url = storyStreamUrl(doc, key);
+      if (!url) {
+        const hasSw = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+        storyLog.warn('[stories] stream url unavailable key=' + key + ' doc=' + String(doc?.id ?? '') + ' swApi=' + hasSw + ' controller=' + (hasSw ? String(!!navigator.serviceWorker.controller) : 'n/a'));
+      }
+      return url;
     },
     refreshStoryMedia: async (peer: PeerInfo, storyId: number) => {
       const svc = s.tgService.current;
@@ -532,6 +577,14 @@ export function createCallbacks(
           'messages.getHistory',
         );
         histLog.info('[history] fetched peer=', peerKey, 'msgs=', data?.messages?.length ?? 'null');
+        const mediaDcs = new Set<number>();
+        for (const msg of data?.messages || []) {
+          const dc = Number(msg?.media?.document?.dc_id || 0);
+          if (dc > 0) mediaDcs.add(dc);
+        }
+        if (mediaDcs.size > 0) {
+          void s.tgService.current!.warmDownloadDcs?.([...mediaDcs].slice(0, 8))?.catch(() => {});
+        }
         if (data) {
           if (data.users && Array.isArray(data.users)) {
             for (const user of data.users) {

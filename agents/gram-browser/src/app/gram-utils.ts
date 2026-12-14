@@ -367,6 +367,15 @@ async function runStoriesFetch(s: GramState, force: boolean): Promise<void> {
       }
       return count;
     };
+    const changelogIdPromise = (async (): Promise<string> => {
+      try {
+        const cfg: any = await svc.callRpc?.('help.getAppConfig', {});
+        const fromList = Array.isArray(cfg?.config) ? cfg.config.find((o: any) => o?.key === 'stories_changelog_user_id')?.value?.value : undefined;
+        const rawChangelogId = cfg?.stories_changelog_user_id ?? fromList;
+        if (rawChangelogId != null && /^\d+$/.test(String(rawChangelogId))) return String(rawChangelogId);
+      } catch {}
+      return '777000';
+    })();
     pages += await collectPages(false, first);
     if (pages > 1) publishStories();
     const peersBeforeHidden = byPeer.size;
@@ -380,13 +389,7 @@ async function runStoriesFetch(s: GramState, force: boolean): Promise<void> {
       log.warn('[stories] hidden stories fetch failed, keeping main list err=' + (e?.message || e));
     }
     const hiddenPeers = byPeer.size - peersBeforeHidden;
-    let changelogUserId = '777000';
-    try {
-      const cfg: any = await svc.callRpc?.('help.getAppConfig', {});
-      const fromList = Array.isArray(cfg?.config) ? cfg.config.find((o: any) => o?.key === 'stories_changelog_user_id')?.value?.value : undefined;
-      const rawChangelogId = cfg?.stories_changelog_user_id ?? fromList;
-      if (rawChangelogId != null && /^\d+$/.test(String(rawChangelogId))) changelogUserId = String(rawChangelogId);
-    } catch {}
+    const changelogUserId = await changelogIdPromise;
     const changelogExisting = byPeer.get('peerUser:' + changelogUserId);
     const hasChangelogStories = Array.isArray(changelogExisting?.stories) && changelogExisting.stories.some((item: any) => item?._ === 'storyItem');
     if (!hasChangelogStories) {

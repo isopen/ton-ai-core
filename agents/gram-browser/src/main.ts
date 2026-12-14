@@ -90,7 +90,7 @@ function initApp() {
     if (isDev) {
       try {
         const cacheStore = (window as any).caches;
-        cacheStore?.keys?.().then((keys: string[]) => Promise.all(keys.filter((k: string) => k.startsWith('gram-')).map((k: string) => cacheStore.delete(k)))).catch?.(() => {});
+        cacheStore?.keys?.().then((keys: string[]) => Promise.all(keys.filter((k: string) => k.startsWith('gram-') && k !== 'gram-media-parts-v1').map((k: string) => cacheStore.delete(k)))).catch?.(() => {});
       } catch {}
       navigator.serviceWorker.getRegistrations().then(async (regs) => {
         await Promise.all(regs.map((r) => r.unregister().catch(() => {})));

@@ -199,12 +199,13 @@ export class SharedWorkerClient {
         });
     }
 
-    attachMediaPort(port: MessagePort): void {
+    attachMediaPort(port: MessagePort): boolean {
         if (!this.port) {
             try { port.close(); } catch {}
-            return;
+            return false;
         }
         this.port.postMessage({ type: 'media-port', port }, [port]);
+        return true;
     }
 
     async startVideoStream(document: any, onChunk: (data: ArrayBuffer, final: boolean, fileType: string) => void): Promise<{ cacheSource?: string }> {

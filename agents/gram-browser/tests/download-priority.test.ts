@@ -55,6 +55,16 @@ describe('photoDownloadPriority (TDLib-style 1-32 scale)', () => {
     expect(src).toContain('!hasRange && !fileSmall');
   });
 
+  test('range limits stay 4KB-aligned and use precise past EOF', () => {
+    const src = readFileSync(join(__dirname, '..', 'src', 'worker', 'telegram-worker.ts'), 'utf8');
+    expect(src).toContain('const roundedUp = hasRange && reqLimRaw % 4096 !== 0');
+    expect(src).toContain('const reqLim = roundedUp ? Math.ceil(reqLimRaw / 4096) * 4096 : reqLimRaw');
+    expect(src).toContain('const preciseReq = precise || roundedUp');
+    expect(src).toContain('cdnDcId > 0 && cdnFileToken && !roundedUp');
+    expect(src).toContain('precise: preciseReq');
+    expect(src).toContain('precise: roundedUp');
+  });
+
   test('getFile limits are aligned up to a 4KB multiple', () => {
     expect(TW.alignedGetFileLimit(50302)).toBe(53248);
     expect(TW.alignedGetFileLimit(4096)).toBe(4096);

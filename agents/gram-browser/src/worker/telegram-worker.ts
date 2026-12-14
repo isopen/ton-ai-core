@@ -3968,6 +3968,7 @@ function enqueueDownload(document?: any, photo?: any, priority = 0, genRef?: Que
 async function downloadFile_(document?: any, photo?: any, genRef?: { value: number; counter: 'photo' | 'avatar' }, onProgress?: (pct: number) => void, totalSize?: number, priority = TDLIB_PRIORITY_MAX, locationOverride?: Record<string, any> | null, bucket?: string | null, range?: { offset: number; limit: number }): Promise<DownloadResult> {
     const label = photo ? 'photo' : document?.thumb_size ? `thumb:${document.thumb_size}` : 'document';
     const id = document?.id?.toString() || photo?.id?.toString() || '?';
+    const dlStartedAt = performance.now();
     wlog('[dl] start id=' + id + ' label=' + label + ' thumbSuffix=' + (document?.thumb_size || photo?.thumb_size || '') + ' totalSize=' + (totalSize || 0));
     try {
         let refRefreshed = false;
@@ -4155,8 +4156,11 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
 
         const doCall = async (ofs: bigint, lim: number, precise = false): Promise<any> => {
             if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen : photoDownloadGen)) throw new Error('ABORTED');
-            const reqLim = hasRange ? clampGetFileLimit(Number(ofs), lim, knownSize) : lim;
-            if (reqLim <= 0) return { _: 'upload.fileEmpty' };
+            const reqLimRaw = hasRange ? clampGetFileLimit(Number(ofs), lim, knownSize) : lim;
+            if (reqLimRaw <= 0) return { _: 'upload.fileEmpty' };
+            const roundedUp = hasRange && reqLimRaw % 4096 !== 0;
+            const reqLim = roundedUp ? Math.ceil(reqLimRaw / 4096) * 4096 : reqLimRaw;
+            const preciseReq = precise || roundedUp;
             if (ofs === 0n) {
                 wlog('[dl] req0 location=' + JSON.stringify({ _: location?._, id: location?.id?.toString?.(), ah: location?.access_hash?.toString?.(),
                     frLen: location?.file_reference?.length, frHex: Buffer.isBuffer(location?.file_reference) ? location.file_reference.subarray(0, 16).toString('hex') : typeof location?.file_reference === 'string' ? location.file_reference.slice(0, 32) : location?.file_reference,
@@ -4164,7 +4168,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                     peer: location?.peer ? { _: location.peer._, peerId: location.peer.channel_id?.toString?.() || location.peer.user_id?.toString?.() || location.peer.chat_id?.toString?.(), ah: location.peer.access_hash?.toString?.() } : undefined,
                     flags: location?.flags }) + ' precise=' + precise + ' lim=' + reqLim + ' locType=' + typeof location + ' dc=' + targetDc + ' route=' + (targetDc > 0 ? 'callRpcOnDc' : 'callRpc'));
             }
-            if (cdnDcId > 0 && cdnFileToken) {
+            if (cdnDcId > 0 && cdnFileToken && !roundedUp) {
                 const p = { file_token: cdnFileToken, offset: ofs, limit: reqLim };
                 let result: any;
                 try {
@@ -4204,7 +4208,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                         cdnDcId = 0; cdnFileToken = null; cdnKey = null; cdnIv = null; cdnFileHashes = [];
                         return doCall(ofs, lim, precise);
                     }
-                    return { _: 'upload.file', type: { _: 'storage.filePartial' }, bytes: decrypted.toString('hex') };
+                    return { _: 'upload.file', type: { _: 'storage.filePartial' }, bytes: decrypted };
                 }
                 return result;
             }
@@ -4213,7 +4217,7 @@ async function downloadFile_(document?: any, photo?: any, genRef?: { value: numb
                 if (res._ !== 'upload.webFile') throw new Error('Unexpected web file response: ' + res._);
                 return { _: 'upload.file', type: res.file_type && res.file_type._ ? res.file_type : { _: 'storage.fileUnknown' }, bytes: res.bytes || '' };
             }
-            const p = { precise, location, offset: ofs, limit: reqLim };
+            const p = { precise: preciseReq, location, offset: ofs, limit: reqLim };
 
             const warmHomeRoute = fileSmall && targetDc > 0 && ses?.dcId === targetDc;
             if (targetDc > 0 && !warmHomeRoute) return await runWithSem(() => callRpcOnDc(targetDc, 'upload.getFile', p), fileSmall);
@@ -4477,7 +4481,7 @@ if (genRef && genRef.value !== (genRef.counter === 'avatar' ? avatarDownloadGen 
                     .catch(() => {});
             }
         }
-        wlog('[dl] done id=' + id + ' label=' + label + ' totalChunks=' + chunks.length + ' totalParts=' + totalParts + ' totalBytes=' + chunks.reduce((s,c)=>s+c.length,0));
+        wlog('[dl] done id=' + id + ' label=' + label + ' totalChunks=' + chunks.length + ' totalParts=' + totalParts + ' totalBytes=' + chunks.reduce((s,c)=>s+c.length,0) + ' ms=' + Math.round(performance.now() - dlStartedAt));
 
         const allBytes = Buffer.concat(chunks);
         if (allBytes.length === 0) {
@@ -4555,7 +4559,7 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
     const streamSize = Number(document?.size) || 0;
     const accumulateCacheChunks = cacheKey !== '' && streamSize > 0 && streamSize <= streamCacheLimit;
     const cacheChunks: Buffer[] = [];
-    const limit = selectPartSize(Number(document?.size) || 0);
+    const limit = Math.min(256 * 1024, Math.max(64 * 1024, selectPartSize(Number(document?.size) || 0) * 4));
     const persistedMeta = cacheKey && !isNoMediaCache() && streamSize > limit ? await loadPersistedPartsMeta(cacheKey) : null;
     const freshParts = new Map<number, Buffer>();
     let partsPersist: Promise<void> | null = null;
@@ -4637,9 +4641,11 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
 
     const doCall = async (ofs: bigint): Promise<any> => {
         if (location._ === 'inputWebFileLocation') throw new Error('Web files are not streamable');
-        const reqLimit = clampGetFileLimit(Number(ofs), limit, streamSize);
-        if (reqLimit <= 0) return { _: 'upload.fileEmpty' };
-        if (cdnDcId > 0 && cdnFileToken) {
+        const reqLimitRaw = clampGetFileLimit(Number(ofs), limit, streamSize);
+        if (reqLimitRaw <= 0) return { _: 'upload.fileEmpty' };
+        const roundedUp = reqLimitRaw % 4096 !== 0;
+        const reqLimit = roundedUp ? Math.ceil(reqLimitRaw / 4096) * 4096 : reqLimitRaw;
+        if (cdnDcId > 0 && cdnFileToken && !roundedUp) {
             const p = { file_token: cdnFileToken, offset: ofs, limit: reqLimit };
             let result: any;
             try {
@@ -4677,11 +4683,11 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
                     return doCall(ofs);
                 }
                 const typeName = decrypted.length < limit ? 'storage.fileJpeg' : 'storage.filePartial';
-                return { _: 'upload.file', type: { _: typeName }, bytes: decrypted.toString('hex') };
+                return { _: 'upload.file', type: { _: typeName }, bytes: decrypted };
             }
             return result;
         }
-        const p = { precise: false, location, offset: ofs, limit: reqLimit };
+        const p = { precise: roundedUp, location, offset: ofs, limit: reqLimit };
         const callDc = streamDc();
         try {
             return await runWithSem(() => callRpcOnDc(callDc, 'upload.getFile', p, 'video'), false);
@@ -4732,40 +4738,54 @@ async function downloadFileStream_(document: any, onChunk: (ab: ArrayBuffer, fin
     };
 
     let nextPart = 0;
+    let emitPart = 0;
     const STREAM_CONCURRENCY_MAX = 8;
     const CONCURRENCY = Math.max(2, Math.min(STREAM_CONCURRENCY_MAX, Math.floor(poolBudgetOf(streamPoolKey(streamDc())) / limit)));
     vlog('BATCHES concurrency=' + CONCURRENCY + ' bucket=stream:' + streamDc());
-    while (true) {
+    const knownStreamSize = Number(document?.size) || 0;
+    const canFetch = (idx: number): boolean => {
+        if (BigInt(idx) * BigInt(limit) > BigInt(MAX_FILE_SIZE)) throw new Error('File too large (TDLib MAX_FILE_SIZE)');
+        return knownStreamSize <= 0 || idx * limit < knownStreamSize;
+    };
+    const inflight = new Map<number, Promise<{ chunk: Buffer; final: boolean }>>();
+    const fill = (): void => {
+        while (inflight.size < CONCURRENCY && canFetch(nextPart)) {
+            const idx = nextPart++;
+            inflight.set(idx, fetchPart(BigInt(idx) * BigInt(limit)));
+        }
+    };
+    const persistFresh = (): void => {
+        if (!persistedMeta || freshParts.size === 0) return;
+        const snapshot = new Map(freshParts);
+        const indexes = [...snapshot.keys()];
+        freshParts.clear();
+        partsPersist = (partsPersist || Promise.resolve())
+            .then(() => persistDownloadParts(cacheKey, snapshot, limit, finalType, indexes))
+            .catch(() => {});
+    };
+    fill();
+    let finished = false;
+    while (inflight.size > 0 && !finished) {
+        const head = inflight.get(emitPart);
+        if (!head) break;
+        let part: { chunk: Buffer; final: boolean };
+        try {
+            part = await head;
+        } catch (e) {
+            for (const pendingPart of inflight.values()) pendingPart.catch(() => {});
+            throw e;
+        }
+        inflight.delete(emitPart);
+        emitPart++;
         if (abortRef?.aborted) throw new Error('ABORTED');
-        if (BigInt(nextPart) * BigInt(limit) > BigInt(MAX_FILE_SIZE)) throw new Error('File too large (TDLib MAX_FILE_SIZE)');
-        const knownStreamSize = Number(document?.size) || 0;
-        const remainingParts = knownStreamSize > 0 ? Math.max(0, Math.ceil((knownStreamSize - nextPart * limit) / limit)) : CONCURRENCY;
-        if (knownStreamSize > 0 && remainingParts === 0) break;
-        const batchSize = Math.max(1, Math.min(CONCURRENCY, remainingParts));
-        const b0 = Date.now();
-        const batch = await Promise.all(
-            Array.from({ length: batchSize }, (_, i) => fetchPart(BigInt(nextPart + i) * BigInt(limit)))
-        );
-        vlog('BATCH nextPart=' + nextPart + ' batchSize=' + batchSize + ' done in ' + (Date.now() - b0) + 'ms');
-        let finished = false;
-        for (const { chunk, final } of batch) {
-            if (abortRef?.aborted) throw new Error('ABORTED');
-            const ab = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer;
-            onChunk(ab, final, finalType);
-            if (accumulateCacheChunks) cacheChunks.push(chunk);
-            nextPart++;
-            if (final) { finished = true; break; }
-        }
-        if (persistedMeta && freshParts.size > 0) {
-            const snapshot = new Map(freshParts);
-            const indexes = [...snapshot.keys()];
-            freshParts.clear();
-            partsPersist = (partsPersist || Promise.resolve())
-                .then(() => persistDownloadParts(cacheKey, snapshot, limit, finalType, indexes))
-                .catch(() => {});
-        }
-        if (finished) break;
+        const ab = part.chunk.buffer.slice(part.chunk.byteOffset, part.chunk.byteOffset + part.chunk.byteLength) as ArrayBuffer;
+        onChunk(ab, part.final, finalType);
+        if (accumulateCacheChunks) cacheChunks.push(part.chunk);
+        if (part.final) { finished = true; break; }
+        fill();
+        if (freshParts.size >= CONCURRENCY) persistFresh();
     }
+    persistFresh();
     vlog('DONE chunks=' + cacheChunks.length + ' total=' + (cacheChunks.reduce((s, c) => s + c.byteLength, 0)) + ' in ' + (Date.now() - t0) + 'ms');
 
     if (partsPersist) await partsPersist;
