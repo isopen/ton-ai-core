@@ -1,0 +1,23 @@
+[package]
+name = "hevc"
+version = "0.1.0"
+edition = "2021"
+description = "HEVC/H.265 decoder core for the hevc plugin, wasm-ready"
+publish = false
+
+[lib]
+name = "hevc"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rusty_h265 = { version = "1.0.0", default-features = false, features = ["simd"] }
+
+[patch.crates-io]
+rusty_h265-accel = { path = "vendor/rusty_h265-accel" }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+codegen-units = 1
+overflow-checks = false

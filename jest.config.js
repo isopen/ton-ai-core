@@ -64,6 +64,7 @@ module.exports = {
     '<rootDir>/plugins/gram-debug/tests',
     '<rootDir>/plugins/tmd/tests',
     '<rootDir>/plugins/gram-ui/tests',
+    '<rootDir>/plugins/hevc/tests',
     '<rootDir>/plugins/gram-lang/tests',
     '<rootDir>/agents/gram-browser/tests',
     '<rootDir>/agents/durevcode/tests',
@@ -103,6 +104,7 @@ module.exports = {
     '^@ton-ai/atom$': '<rootDir>/plugins/atom/src/index.ts',
     '^@ton-ai/atom/(.*)$': '<rootDir>/plugins/atom/src/$1',
     '^@ton-ai/tgs$': '<rootDir>/plugins/tgs/src/ts/index.ts',
+    '^@ton-ai/hevc$': '<rootDir>/plugins/hevc/src/ts/index.ts',
     '^@ton-ai/tmd$': '<rootDir>/plugins/tmd/src/index.ts',
     '^@ton-ai/tmd/(.*)$': '<rootDir>/plugins/tmd/src/$1',
     '^@ton-ai/comment-stripper$': '<rootDir>/plugins/comment-stripper/src/index.ts',
@@ -122,5 +124,6 @@ module.exports = {
     '^@ton-ai/telegram-bot-api$': '<rootDir>/plugins/telegram-bot-api/src/index.ts',
     '^@ton-ai/whisper$': '<rootDir>/plugins/whisper/src/index.ts',
     '^(\\.{1,2}/.*)\\.js$': '$1',
+    '\\.wasm$': '<rootDir>/scripts/jest-wasm-stub.cjs',
   },
 };

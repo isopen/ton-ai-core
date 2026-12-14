@@ -1,0 +1,22 @@
+{
+    "name": "@ton-ai/hevc",
+    "version": "0.1.0",
+    "description": "HEVC (H.265) decoder plugin with a pure-Rust WebAssembly core",
+    "main": "dist/ts/index.js",
+    "types": "dist/ts/index.d.ts",
+    "files": [
+        "dist"
+    ],
+    "scripts": {
+        "build": "rm -rf dist && tsc && mkdir -p dist/rust && cp -r src/rust/wasm dist/rust/wasm",
+        "wasm": "bash src/rust/build.sh",
+        "clean": "rm -rf dist"
+    },
+    "dependencies": {
+        "@ton-ai/gram-debug": "*"
+    },
+    "devDependencies": {
+        "typescript": "^6.0.3"
+    },
+    "private": true
+}
