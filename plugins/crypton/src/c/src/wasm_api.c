@@ -373,8 +373,8 @@ __attribute__((export_name("crw_mlkem768_decaps"))) uint32_t crw_mlkem768_decaps
         return (uint32_t)(uintptr_t)cr_block;
     }
     uint8_t ss[CRYPTON_MLKEM768_SS_BYTES];
-    crypton_mlkem768_decaps(ss, (const uint8_t *)(uintptr_t)dkp, (const uint8_t *)(uintptr_t)ctp);
-    cr_store(CRYPTON_OK, ss, sizeof(ss));
+    crypton_status st = crypton_mlkem768_decaps(ss, (const uint8_t *)(uintptr_t)dkp, (const uint8_t *)(uintptr_t)ctp);
+    cr_store(st, st == CRYPTON_OK ? ss : NULL, st == CRYPTON_OK ? sizeof(ss) : 0);
     crypton_wipe(ss, sizeof(ss));
     return (uint32_t)(uintptr_t)cr_block;
 }

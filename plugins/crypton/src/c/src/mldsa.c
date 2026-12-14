@@ -405,6 +405,7 @@ static bool mldsa_unpack_sig(const uint8_t *sig, uint8_t c_tilde[48], mldsa_poly
         if (end < k || end > MLDSA_OMEGA) return false;
         for (size_t j = k; j < end; j++) {
             size_t pos = sig[hint_off + j];
+            if (j > k && pos <= (size_t)sig[hint_off + j - 1]) return false;
             h[i][pos] = 1;
         }
         k = end;

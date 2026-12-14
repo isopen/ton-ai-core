@@ -1,4 +1,5 @@
 use crate::hashes::{shake256, KeccakState};
+use crate::CryptoError;
 
 pub const Q: i32 = 8380417;
 pub const N: usize = 256;
@@ -226,6 +227,8 @@ fn rej_eta_poly(seed: &[u8; 64], nonce: u16) -> Poly {
             }
         }
     }
+    crate::wipe(&mut input);
+    crate::wipe(&mut block);
     r
 }
 
@@ -248,6 +251,8 @@ fn expand_mask_poly(seed: &[u8; 64], nonce: u16) -> Poly {
         r[2 * j] = mod_q((GAMMA1 - t0 as i32) as i64);
         r[2 * j + 1] = mod_q((GAMMA1 - t1 as i32) as i64);
     }
+    crate::wipe(&mut input);
+    crate::wipe(&mut out);
     r
 }
 
@@ -485,8 +490,13 @@ fn unpack_sig(sig: &[u8], c_tilde: &mut [u8; 48], z: &mut [Poly; L], h: &mut [Po
         if end < k || end > OMEGA {
             return false;
         }
+        let mut prev = 0usize;
         for j in k..end {
             let pos = sig[hint_off + j] as usize;
+            if j > k && pos <= prev {
+                return false;
+            }
+            prev = pos;
             h[i][pos] = 1;
         }
         k = end;
@@ -567,7 +577,7 @@ pub fn keygen_from_seed(xi: &[u8; 32]) -> ([u8; PK_BYTES], [u8; SK_BYTES]) {
     (pk, sk)
 }
 
-pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYTES] {
+pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> Result<[u8; SIG_BYTES], CryptoError> {
     let mut rho = [0u8; 32];
     let mut key = [0u8; 32];
     let mut tr = [0u8; 64];
@@ -576,6 +586,54 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
     let mut t0 = [[0i32; N]; K];
     unpack_sk(sk, &mut rho, &mut key, &mut tr, &mut s1, &mut s2, &mut t0);
     let a = expand_a(&rho);
+
+    let mut material_ok = true;
+    for poly in s1.iter().chain(s2.iter()) {
+        for &c in poly.iter() {
+            if centered(c).abs() > ETA as i32 {
+                material_ok = false;
+            }
+        }
+    }
+    if material_ok {
+        let mut t1 = [[0i32; N]; K];
+        for i in 0..K {
+            let mut acc = [0i32; N];
+            for j in 0..L {
+                let mut sj = s1[j];
+                ntt(&mut sj);
+                let prod = poly_pointwise(&a[i][j], &sj);
+                acc = poly_add(&acc, &prod);
+                crate::wipe(&mut sj);
+            }
+            invntt(&mut acc);
+            let t = poly_add(&acc, &s2[i]);
+            for j in 0..N {
+                t1[i][j] = power2round(t[j]).0;
+            }
+            crate::wipe(&mut acc);
+        }
+        let mut pk = [0u8; PK_BYTES];
+        pack_pk(&mut pk, &rho, &t1);
+        let mut tr_check = [0u8; 64];
+        shake256(&pk, &mut tr_check);
+        if tr_check != tr {
+            material_ok = false;
+        }
+        crate::wipe(&mut tr_check);
+        crate::wipe(&mut pk);
+        wipe_polys(&mut t1);
+    }
+    if !material_ok {
+        crate::wipe(&mut key);
+        crate::wipe(&mut rho);
+        crate::wipe(&mut tr);
+        wipe_polys(&mut s1);
+        wipe_polys(&mut s2);
+        wipe_polys(&mut t0);
+        return Err(CryptoError::InvalidKeyMaterial);
+    }
+
     let mut s1_hat = s1;
     let mut s2_hat = s2;
     let mut t0_hat = t0;
@@ -655,6 +713,8 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
         if reject {
             wipe_polys(&mut y);
             wipe_polys(&mut y_hat);
+            wipe_polys(&mut z);
+            wipe_polys(&mut w);
             continue;
         }
         let mut w0 = [[0i32; N]; K];
@@ -680,6 +740,10 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
         if reject {
             wipe_polys(&mut y);
             wipe_polys(&mut y_hat);
+            wipe_polys(&mut z);
+            wipe_polys(&mut w);
+            wipe_polys(&mut w0);
+            wipe_polys(&mut ct0);
             continue;
         }
         let mut h = [[0i32; N]; K];
@@ -696,11 +760,17 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
         if hint_count > OMEGA {
             wipe_polys(&mut y);
             wipe_polys(&mut y_hat);
+            wipe_polys(&mut z);
+            wipe_polys(&mut w);
+            wipe_polys(&mut w0);
+            wipe_polys(&mut ct0);
+            wipe_polys(&mut h);
             continue;
         }
         let mut sig = [0u8; SIG_BYTES];
         pack_sig(&mut sig, &c_tilde, &z, &h);
         crate::wipe(&mut key);
+        crate::wipe(&mut rho);
         crate::wipe(&mut rho_pp);
         crate::wipe(&mut mu);
         crate::wipe(&mut mu_input);
@@ -713,7 +783,12 @@ pub fn sign(sk: &[u8; SK_BYTES], message: &[u8], rnd: &[u8; 32]) -> [u8; SIG_BYT
         wipe_polys(&mut t0_hat);
         wipe_polys(&mut y);
         wipe_polys(&mut y_hat);
-        return sig;
+        wipe_polys(&mut z);
+        wipe_polys(&mut w);
+        wipe_polys(&mut w0);
+        wipe_polys(&mut ct0);
+        crate::wipe(&mut tr);
+        break Ok(sig);
     }
 }
 
@@ -853,7 +928,7 @@ mod tests {
         let xi = [7u8; 32];
         let (pk, sk) = keygen_from_seed(&xi);
         let message = b"post quantum signatures";
-        let sig = sign(&sk, message, &[0u8; 32]);
+        let sig = sign(&sk, message, &[0u8; 32]).unwrap();
         {
             let mut rho = [0u8; 32];
             let mut key = [0u8; 32];
@@ -905,7 +980,7 @@ mod extra_tests {
         let (pk, sk) = keygen_from_seed(&[9u8; 32]);
         for i in 0..64u8 {
             let msg = [i; 17];
-            let sig = sign(&sk, &msg, &[i; 32]);
+            let sig = sign(&sk, &msg, &[i; 32]).unwrap();
             assert!(verify(&pk, &msg, &sig));
         }
     }
@@ -914,7 +989,7 @@ mod extra_tests {
     fn verify_rejects_malformed_hint_and_z() {
         let (pk, sk) = keygen_from_seed(&[7u8; 32]);
         let message = b"coverage";
-        let sig = sign(&sk, message, &[0u8; 32]);
+        let sig = sign(&sk, message, &[0u8; 32]).unwrap();
         assert!(verify(&pk, message, &sig));
         let hint_off = 48 + L * 640;
         let mut bad_end = sig;
@@ -925,5 +1000,44 @@ mod extra_tests {
         bad_z[49] = 0;
         bad_z[50] &= 0xf0;
         assert!(!verify(&pk, message, &bad_z));
+    }
+
+    #[test]
+    fn verify_rejects_non_increasing_hint_indices() {
+        let (pk, sk) = keygen_from_seed(&[7u8; 32]);
+        let message = b"hint canonicalization";
+        let sig = sign(&sk, message, &[0u8; 32]).unwrap();
+        let hint_off = 48 + L * 640;
+        let counts_off = hint_off + OMEGA;
+        let ends: Vec<usize> = (0..K).map(|i| sig[counts_off + i] as usize).collect();
+        let total = ends[K - 1];
+        assert!(total > 1, "signature carries too few hints for this probe");
+        let first = (0..K)
+            .find(|&i| ends[i] > if i == 0 { 0 } else { ends[i - 1] })
+            .expect("at least one hinted polynomial");
+        let start = if first == 0 { 0 } else { ends[first - 1] };
+        let mut forged = sig;
+        let keep = forged[hint_off + start];
+        for j in (hint_off + start + 1..counts_off).rev() {
+            forged[j] = forged[j - 1];
+        }
+        forged[hint_off + start + 1] = keep;
+        for i in first..K {
+            forged[counts_off + i] = (ends[i] + 1) as u8;
+        }
+        assert!(!verify(&pk, message, &forged));
+    }
+
+    #[test]
+    fn sign_rejects_inconsistent_key_material() {
+        let (pk, mut sk) = keygen_from_seed(&[11u8; 32]);
+        let message = b"inconsistent key";
+        assert!(sign(&sk, message, &[0u8; 32]).is_ok());
+        sk[128] ^= 0x0f;
+        assert_eq!(sign(&sk, message, &[0u8; 32]).unwrap_err(), crate::CryptoError::InvalidKeyMaterial);
+        let mut flipped = sk;
+        flipped[64] ^= 1;
+        assert_eq!(sign(&flipped, message, &[0u8; 32]).unwrap_err(), crate::CryptoError::InvalidKeyMaterial);
+        let _ = pk;
     }
 }

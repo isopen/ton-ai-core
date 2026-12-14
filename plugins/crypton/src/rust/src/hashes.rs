@@ -209,14 +209,14 @@ fn keccak_f1600(a: &mut [u64; 25]) {
     }
 }
 
-pub struct KeccakState {
+pub(crate) struct KeccakState {
     state: [u64; 25],
     rate: usize,
     pos: usize,
 }
 
 impl KeccakState {
-    pub fn new(rate: usize) -> Self {
+    pub(crate) fn new(rate: usize) -> Self {
         KeccakState { state: [0u64; 25], rate, pos: 0 }
     }
 

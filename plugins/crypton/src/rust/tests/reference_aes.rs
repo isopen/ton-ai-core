@@ -1,3 +1,12 @@
+#![allow(dead_code)]
+
+fn wipe<T: Default + Copy>(buf: &mut [T]) {
+    for x in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(x, T::default()); }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn gmul(a: u8, b: u8) -> u8 {
     let mut p = 0u8;
     let mut a = a;
@@ -48,11 +57,11 @@ pub fn inv_sbox_byte(y: u8) -> u8 {
     INV_SBOX[y as usize]
 }
 
-pub fn key_expansion(key: &[u8]) -> Result<Vec<[u8; 16]>, crate::CryptoError> {
+pub fn key_expansion(key: &[u8]) -> Result<Vec<[u8; 16]>, crypton_wasm::CryptoError> {
     const RCON: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
     let nr = 14;
     let total = 16 * (nr + 1);
-    if key.len() != 32 { return Err(crate::CryptoError::InvalidKeyLength); }
+    if key.len() != 32 { return Err(crypton_wasm::CryptoError::InvalidKeyLength); }
     let mut w = vec![0u8; total];
     w[..32].copy_from_slice(key);
     let mut rcon_i = 0;
@@ -70,7 +79,7 @@ pub fn key_expansion(key: &[u8]) -> Result<Vec<[u8; 16]>, crate::CryptoError> {
         i += 4;
     }
     let rounds = (0..nr+1).map(|r| { let mut b = [0u8;16]; b.copy_from_slice(&w[r*16..(r+1)*16]); b }).collect();
-    crate::wipe(&mut w);
+    wipe(&mut w);
     Ok(rounds)
 }
 

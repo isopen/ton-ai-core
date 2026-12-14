@@ -838,6 +838,9 @@ static crypton_status cr_mod_reduce(const crypton_limb *a, size_t an, const cryp
 
 crypton_status crypton_bigint_legacy_mod_pow(const crypton_limb *base, size_t bn, const crypton_limb *exp, size_t en, const crypton_limb *mod, size_t mn, crypton_limbs *out)
 {
+    if (mn == 0 || crypton_bigint_is_zero(mod, mn)) return CRYPTON_MODULUS_IS_ZERO;
+    if ((mod[0] & 1u) == 0u && mn > (size_t)CRYPTON_MAX_LEGACY_MODPOW_LIMBS) return CRYPTON_OPERAND_TOO_LARGE;
+    if (en > (size_t)CRYPTON_MAX_LEGACY_EXP_LIMBS) return CRYPTON_OPERAND_TOO_LARGE;
     crypton_limbs one, result, base_mod, sq_raw, sq, cand_raw, cand, nres;
     crypton_status st = CRYPTON_OK;
     crypton_limbs_init(&one);

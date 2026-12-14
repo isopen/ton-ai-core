@@ -398,15 +398,23 @@ crypton_status crypton_mlkem768_encaps_derand(uint8_t *ct, uint8_t *ss, const ui
     return CRYPTON_OK;
 }
 
-void crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct)
+crypton_status crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct)
 {
     uint8_t m[32];
     uint8_t h[32];
+    uint8_t h_check[32];
     uint8_t g_in[64];
     uint8_t g[64];
     uint8_t ct_check[MLKEM_CT_BYTES];
-    k_pke_decrypt(m, dk, ct);
+    crypton_sha3_256(dk + MLKEM_PKE_DK_BYTES, MLKEM_EK_BYTES, h_check);
     cr_memcpy(h, dk + MLKEM_PKE_DK_BYTES + MLKEM_EK_BYTES, 32);
+    if (!crypton_ct_eq(h_check, 32, h, 32)) {
+        crypton_wipe(h_check, sizeof(h_check));
+        crypton_wipe(h, sizeof(h));
+        return CRYPTON_INVALID_KEY_MATERIAL;
+    }
+    crypton_wipe(h_check, sizeof(h_check));
+    k_pke_decrypt(m, dk, ct);
     cr_memcpy(g_in, m, 32);
     cr_memcpy(g_in + 32, h, 32);
     crypton_sha3_512(g_in, sizeof(g_in), g);
@@ -425,4 +433,5 @@ void crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct)
     crypton_wipe(ct_check, sizeof(ct_check));
     crypton_wipe(m, sizeof(m));
     crypton_wipe(g, sizeof(g));
+    return CRYPTON_OK;
 }

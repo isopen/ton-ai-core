@@ -1,5 +1,8 @@
 use crypton_wasm::*;
 
+#[path = "reference_aes.rs"]
+mod reference_aes;
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i+2], 16).unwrap())
@@ -20,14 +23,45 @@ fn aes256_ecb_nist_vector() {
 }
 
 #[test]
+fn aes256_ct_matches_reference_impl() {
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..32 {
+        let mut key = [0u8; 32];
+        for b in key.iter_mut() {
+            *b = next() as u8;
+        }
+        let ct = crypton_wasm::aes_ct::Ct64Aes::new(&key);
+        let rk = reference_aes::key_expansion(&key).unwrap();
+        for _ in 0..8 {
+            let mut pt = [0u8; 16];
+            for b in pt.iter_mut() {
+                *b = next() as u8;
+            }
+            let mut expected = pt;
+            reference_aes::aes256_encrypt_block(&rk, &mut expected);
+            assert_eq!(ct.encrypt_block(&pt), expected);
+            let mut dec = expected;
+            reference_aes::aes256_decrypt_block(&rk, &mut dec);
+            assert_eq!(ct.decrypt_block(&expected), dec);
+        }
+    }
+}
+
+#[test]
 fn aes256_block_fips197() {
     let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-    let rk = crypton_wasm::aes::key_expansion(&key).unwrap();
+    let rk = reference_aes::key_expansion(&key).unwrap();
     let mut block = [0u8; 16];
     block.copy_from_slice(&hex("00112233445566778899aabbccddeeff"));
-    crypton_wasm::aes::aes256_encrypt_block(&rk, &mut block);
+    reference_aes::aes256_encrypt_block(&rk, &mut block);
     assert_eq!(to_hex(&block), "8ea2b7ca516745bfeafc49904b496089");
-    crypton_wasm::aes::aes256_decrypt_block(&rk, &mut block);
+    reference_aes::aes256_decrypt_block(&rk, &mut block);
     assert_eq!(to_hex(&block), "00112233445566778899aabbccddeeff");
 }
 
@@ -479,11 +513,11 @@ fn ctr_large_offset_streaming_no_alloc_bomb() {
 fn key_expansion_rejects_bad_length() {
     for len in [0usize, 16, 24, 31, 33, 64] {
         assert_eq!(
-            crypton_wasm::aes::key_expansion(&vec![0u8; len]),
+            reference_aes::key_expansion(&vec![0u8; len]),
             Err(CryptoError::InvalidKeyLength)
         );
     }
-    assert!(crypton_wasm::aes::key_expansion(&vec![0u8; 32]).is_ok());
+    assert!(reference_aes::key_expansion(&vec![0u8; 32]).is_ok());
 }
 
 struct XorShift(u64);
@@ -596,7 +630,7 @@ fn prop_mod_inv_known_case() {
         if bigint::is_zero(&m) || m == vec![1] { continue; }
         let two = vec![2u64];
         if test_cmp(&two, &m) == std::cmp::Ordering::Greater { continue; }
-        let a = bigint::sub(&m, &two);
+        let a = bigint::sub(&m, &two).unwrap();
         let inv = bigint::mod_inv(&a, &m).unwrap();
         let prod = bigint::divmod(&bigint::mul(&a, &inv), &m).unwrap().1;
         assert_eq!(prod, vec![1], "(m-2)*inv(m-2) != 1 mod m");
@@ -876,13 +910,6 @@ fn miller_rabin_known_values() {
     let t0 = std::time::Instant::now();
     assert!(is_probably_prime_checked(p2048, 40).unwrap());
     println!("MR 2048-bit prime: {:?}", t0.elapsed());
-    let comp2048 = format!("{:x}", u128::from_str_radix(&p2048[..32], 16).unwrap_or(1) as u128 * 0 + {
-        let mut s = p2048.to_string();
-        let last = s.pop().unwrap();
-        s.push(if last == '9' { 'b' } else { '9' });
-        u128::default() + 0
-    });
-    let _ = comp2048;
 }
 
 #[test]
@@ -926,6 +953,89 @@ fn hex_operand_length_cap_rejected() {
     ));
     let ok_len = "ab".repeat(1024);
     assert!(bigint::hex_to_limbs(&ok_len).is_ok());
+}
+
+#[test]
+fn reject_oversized_even_modulus() {
+    let allowed = format!("{}e", "f".repeat(255));
+    assert_eq!(allowed.len(), 256);
+    assert!(mod_pow_hex_checked("2", "3", &allowed).is_ok());
+    let oversized = format!("{}e", "f".repeat(271));
+    assert_eq!(oversized.len(), 272);
+    assert_eq!(
+        mod_pow_hex_checked("2", "3", &oversized),
+        Err(CryptoError::OperandTooLarge)
+    );
+    assert_eq!(
+        bigint::legacy_mod_pow(&[2], &[3], &bigint::hex_to_limbs(&oversized).unwrap()),
+        Err(CryptoError::OperandTooLarge)
+    );
+}
+
+#[test]
+fn miller_rabin_rounds_bounded_by_operand_size() {
+    let small = format!("{:x}", (1u128 << 127) - 1);
+    assert!(is_probably_prime_checked(&small, 200).is_ok());
+    assert_eq!(
+        is_probably_prime_checked(&small, 201),
+        Err(CryptoError::InvalidRounds)
+    );
+    let m2048 = "f".repeat(511) + "f";
+    assert_eq!(
+        is_probably_prime_checked(&m2048, 201),
+        Err(CryptoError::InvalidRounds)
+    );
+    let m4096 = format!("{}ac", "ab".repeat(511));
+    assert_eq!(
+        is_probably_prime_checked(&m4096, 41),
+        Err(CryptoError::InvalidRounds)
+    );
+    let m8192 = format!("{}ac", "ab".repeat(1023));
+    assert_eq!(
+        is_probably_prime_checked(&m8192, 5),
+        Err(CryptoError::InvalidRounds)
+    );
+    assert_eq!(is_probably_prime_checked(&m8192, 4), Ok(false));
+}
+
+#[test]
+fn reject_pbkdf2_iterations_over_cap() {
+    assert_eq!(
+        pbkdf2_sha256_checked(b"pw", b"salt", 1_000_001, 32),
+        Err(CryptoError::TooManyIterations)
+    );
+    assert!(pbkdf2_sha256_checked(b"pw", b"salt", 1_000_000, 1).is_ok());
+}
+
+#[test]
+fn reject_oversized_legacy_exponent() {
+    let even_mod = bigint::hex_to_limbs("1000002").unwrap();
+    let allowed = vec![1u64; 16];
+    assert!(bigint::legacy_mod_pow(&[3], &allowed, &even_mod).is_ok());
+    let oversized = vec![1u64; 17];
+    assert_eq!(
+        bigint::legacy_mod_pow(&[3], &oversized, &even_mod),
+        Err(CryptoError::OperandTooLarge)
+    );
+    assert_eq!(
+        mod_pow_hex_checked("2", &"f".repeat(2048), "1000002"),
+        Err(CryptoError::OperandTooLarge)
+    );
+}
+
+#[test]
+fn mod_inv_treats_untrimmed_one_as_identity_modulus() {
+    assert_eq!(bigint::mod_inv(&[3], &[1, 0]).unwrap(), vec![0]);
+    assert_eq!(bigint::mod_inv(&[0], &[1, 0, 0]).unwrap(), vec![0]);
+}
+
+#[test]
+fn sub_rejects_underflow() {
+    assert_eq!(
+        bigint::sub(&[2], &[5]),
+        Err(CryptoError::ArithmeticViolation)
+    );
+    assert_eq!(bigint::sub(&[5], &[2]).unwrap(), vec![3]);
 }
 
 #[test]

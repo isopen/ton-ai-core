@@ -39,8 +39,10 @@ enum {
     CRYPTON_MAX_RANDOM_BYTES = 1 << 20,
     CRYPTON_MAX_DERIVED_LEN = 255 * 64,
     CRYPTON_MAX_MODPOW_LIMBS = 128,
+    CRYPTON_MAX_LEGACY_MODPOW_LIMBS = 16,
+    CRYPTON_MAX_LEGACY_EXP_LIMBS = 16,
     CRYPTON_MAX_HEX_DIGITS = CRYPTON_MAX_MODPOW_LIMBS * 16 + 2,
-    CRYPTON_MAX_PBKDF2_ITERATIONS = 10000000
+    CRYPTON_MAX_PBKDF2_ITERATIONS = 1000000
 };
 
 typedef struct {
@@ -140,7 +142,7 @@ enum {
 
 void crypton_mlkem768_keygen_derand(uint8_t *ek, uint8_t *dk, const uint8_t d[32], const uint8_t z[32]);
 crypton_status crypton_mlkem768_encaps_derand(uint8_t *ct, uint8_t *ss, const uint8_t *ek, const uint8_t m[32]);
-void crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct);
+crypton_status crypton_mlkem768_decaps(uint8_t *ss, const uint8_t *dk, const uint8_t *ct);
 
 enum {
     CRYPTON_MLDSA65_PK_BYTES = 1952,

@@ -259,7 +259,12 @@ export function mlkem768Keygen(): MlKem768KeyPair {
   return must(wasmMlkem768Keygen(), 'mlkem768_keygen');
 }
 
-export function mlkem768Encaps(ek: Buffer, m: Buffer): MlKem768Encapsulation {
+export function mlkem768Encaps(ek: Buffer): MlKem768Encapsulation {
+  const m = getRandomBytes(32);
+  return must(wasmMlkem768Encaps(ek, m), 'mlkem768_encaps');
+}
+
+export function mlkem768EncapsDerand(ek: Buffer, m: Buffer): MlKem768Encapsulation {
   return must(wasmMlkem768Encaps(ek, m), 'mlkem768_encaps');
 }
 
@@ -325,6 +330,7 @@ export const crypton = {
   rsaEncryptRaw,
   mlkem768Keygen,
   mlkem768Encaps,
+  mlkem768EncapsDerand,
   mlkem768Decaps,
   mldsa65KeygenFromSeed,
   mldsa65Sign,

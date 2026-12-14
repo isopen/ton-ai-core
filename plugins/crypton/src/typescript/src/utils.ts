@@ -241,7 +241,10 @@ export function clearPrimeCache(): void {
 
 export function isProbablyPrime(n: bigint, k: number = 40): boolean {
   if (!Number.isInteger(k) || k <= 0) throw new Error(`Invalid Miller-Rabin rounds: ${k}`);
-  const rounds = Math.min(k, 200);
+  const bits = n > 0n ? n.toString(2).length : 1;
+  const maxRounds = bits <= 2048 ? 200 : bits <= 4096 ? 40 : 4;
+  if (k > maxRounds) throw new Error(`Miller-Rabin rounds ${k} exceed the limit of ${maxRounds} for ${bits}-bit operands`);
+  const rounds = k;
   const cacheKey = n.toString(16) + ':' + rounds;
   const cached = primeCache.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -362,7 +365,7 @@ export async function pbkdf2Sha256(
   keyLen: number,
 ): Promise<Buffer> {
   if (!Number.isInteger(iterations) || iterations <= 0) throw new Error(`Invalid PBKDF2 iterations: ${iterations}`);
-  if (iterations > 10000000) throw new Error(`PBKDF2 iterations exceed 10000000 limit: ${iterations}`);
+  if (iterations > 1000000) throw new Error(`PBKDF2 iterations exceed 1000000 limit: ${iterations}`);
   if (!Number.isInteger(keyLen) || keyLen <= 0) throw new Error(`Invalid PBKDF2 key length: ${keyLen}`);
   if (keyLen > 255 * 64) throw new Error(`PBKDF2 key length exceeds ${255 * 64} bytes: ${keyLen}`);
   const gCrypto = globalThis.crypto;

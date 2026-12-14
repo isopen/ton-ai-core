@@ -43,7 +43,7 @@ const char *crypton_status_string(crypton_status status)
     case CRYPTON_BLINDING_EXHAUSTED: return "unable to select a blinding factor for the given modulus";
     case CRYPTON_OPERAND_TOO_LARGE: return "mod_pow operand exceeds 8192 bits";
     case CRYPTON_ENTROPY_FAILURE: return "secure entropy source is unavailable";
-    case CRYPTON_INVALID_ROUNDS: return "Miller-Rabin round count must be greater than zero";
+    case CRYPTON_INVALID_ROUNDS: return "Miller-Rabin round count is invalid for the given operand";
     case CRYPTON_ARITHMETIC_VIOLATION: return "internal bignum arithmetic invariant violated";
     case CRYPTON_OUTPUT_TOO_LARGE: return "output length exceeds 1 MiB limit";
     case CRYPTON_INVALID_KEY_MATERIAL: return "invalid key material: coefficient exceeds the modulus";

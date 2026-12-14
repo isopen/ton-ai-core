@@ -1,4 +1,5 @@
 use crate::hashes::{sha3_256, sha3_512, shake256, KeccakState};
+use crate::CryptoError;
 
 pub const Q: i32 = 3329;
 pub const N: usize = 256;
@@ -204,7 +205,10 @@ fn prf(seed: &[u8; 32], nonce: u8) -> Poly {
     input[32] = nonce;
     let mut out = [0u8; 128];
     shake256(&input, &mut out);
-    cbd(&out)
+    let poly = cbd(&out);
+    crate::wipe(&mut input);
+    crate::wipe(&mut out);
+    poly
 }
 
 fn encode12(p: &Poly, out: &mut [u8]) {
@@ -335,7 +339,7 @@ fn k_pke_keygen(d: &[u8; 32]) -> ([u8; EK_BYTES], [u8; 384 * K]) {
     let mut g_in = [0u8; 33];
     g_in[..32].copy_from_slice(d);
     g_in[32] = K as u8;
-    let g = sha3_512(&g_in);
+    let mut g = sha3_512(&g_in);
     let mut rho = [0u8; 32];
     let mut sigma = [0u8; 32];
     rho.copy_from_slice(&g[..32]);
@@ -378,6 +382,9 @@ fn k_pke_keygen(d: &[u8; 32]) -> ([u8; EK_BYTES], [u8; 384 * K]) {
     }
     wipe_polys(&mut s);
     wipe_polys(&mut e);
+    crate::wipe(&mut g_in);
+    crate::wipe(&mut g);
+    crate::wipe(&mut sigma);
     (ek, dk)
 }
 
@@ -488,11 +495,12 @@ pub fn encaps_derand(ek: &[u8; EK_BYTES], m: &[u8; 32]) -> Option<([u8; CT_BYTES
     r.copy_from_slice(&g[32..]);
     let ct = k_pke_encrypt(ek, m, &r);
     crate::wipe(&mut g);
+    crate::wipe(&mut g_in);
     crate::wipe(&mut r);
     Some((ct, k))
 }
 
-pub fn decaps(dk: &[u8; DK_BYTES], ct: &[u8; CT_BYTES]) -> [u8; 32] {
+pub fn decaps(dk: &[u8; DK_BYTES], ct: &[u8; CT_BYTES]) -> Result<[u8; 32], CryptoError> {
     let mut dk_pke = [0u8; 384 * K];
     dk_pke.copy_from_slice(&dk[..384 * K]);
     let mut ek = [0u8; EK_BYTES];
@@ -501,6 +509,14 @@ pub fn decaps(dk: &[u8; DK_BYTES], ct: &[u8; CT_BYTES]) -> [u8; 32] {
     h.copy_from_slice(&dk[384 * K + EK_BYTES..384 * K + EK_BYTES + 32]);
     let mut z = [0u8; 32];
     z.copy_from_slice(&dk[384 * K + EK_BYTES + 32..]);
+
+    if sha3_256(&ek) != h {
+        crate::wipe(&mut dk_pke);
+        crate::wipe(&mut ek);
+        crate::wipe(&mut h);
+        crate::wipe(&mut z);
+        return Err(CryptoError::InvalidKeyMaterial);
+    }
 
     let mut m = k_pke_decrypt(&dk_pke, ct);
     let mut g_in = [0u8; 64];
@@ -532,7 +548,7 @@ pub fn decaps(dk: &[u8; DK_BYTES], ct: &[u8; CT_BYTES]) -> [u8; 32] {
     crate::wipe(&mut g_in);
     crate::wipe(&mut r);
     crate::wipe(&mut ct_check);
-    k
+    Ok(k)
 }
 
 pub fn keygen() -> Option<([u8; EK_BYTES], [u8; DK_BYTES])> {
@@ -645,12 +661,12 @@ mod tests {
         assert_eq!(keygen_derand(&d, &z), (ek, dk));
         let (ct, ss) = encaps_derand(&ek, &m).expect("valid encapsulation key");
         assert_eq!(encaps_derand(&ek, &m).unwrap(), (ct, ss));
-        assert_eq!(decaps(&dk, &ct), ss);
+        assert_eq!(decaps(&dk, &ct).unwrap(), ss);
         let mut bad = ct;
         bad[0] ^= 1;
-        let rejected = decaps(&dk, &bad);
+        let rejected = decaps(&dk, &bad).unwrap();
         assert_ne!(rejected, ss);
-        assert_eq!(rejected, decaps(&dk, &bad));
+        assert_eq!(rejected, decaps(&dk, &bad).unwrap());
     }
 }
 
@@ -673,7 +689,16 @@ mod extra_tests {
     fn keygen_encaps_decaps_roundtrip() {
         let (ek, dk) = keygen().unwrap();
         let (ct, ss) = encaps(&ek).unwrap();
-        assert_eq!(decaps(&dk, &ct), ss);
+        assert_eq!(decaps(&dk, &ct).unwrap(), ss);
+    }
+
+    #[test]
+    fn decaps_rejects_inconsistent_decapsulation_key() {
+        let (_, dk) = keygen().unwrap();
+        let (ct, _) = encaps(&keygen().unwrap().0).unwrap();
+        let mut bad = dk;
+        bad[384 * K + 10] ^= 1;
+        assert_eq!(decaps(&bad, &ct), Err(crate::CryptoError::InvalidKeyMaterial));
     }
 
     #[test]

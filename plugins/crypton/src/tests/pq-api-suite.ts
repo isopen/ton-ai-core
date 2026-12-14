@@ -40,7 +40,7 @@ export function describePqApi(label: string, setup: () => Promise<PqApi>): void 
             assert.ok(Buffer.isBuffer(kp.ek) && Buffer.isBuffer(kp.dk));
             assert.strictEqual(kp.ek.length, 1184);
             assert.strictEqual(kp.dk.length, 2400);
-            const enc = crypton.mlkem768Encaps(kp.ek, seq(32, 0x40));
+            const enc = crypton.mlkem768EncapsDerand(kp.ek, seq(32, 0x40));
             assert.strictEqual(enc.ct.length, 1088);
             assert.strictEqual(enc.ss.length, 32);
             const ss = crypton.mlkem768Decaps(kp.dk, enc.ct);
@@ -53,7 +53,7 @@ export function describePqApi(label: string, setup: () => Promise<PqApi>): void 
 
         test('ML-KEM-768 decaps of a corrupted ciphertext yields a different secret', () => {
             const kp = crypton.mlkem768Keygen();
-            const enc = crypton.mlkem768Encaps(kp.ek, seq(32, 0x40));
+            const enc = crypton.mlkem768EncapsDerand(kp.ek, seq(32, 0x40));
             const bad = Buffer.from(enc.ct);
             bad[0] ^= 1;
             const ss = crypton.mlkem768Decaps(kp.dk, bad);
@@ -91,8 +91,9 @@ export function describePqApi(label: string, setup: () => Promise<PqApi>): void 
         });
 
         test('PQ inputs are validated by the WASM layer', () => {
-            assert.throws(() => crypton.mlkem768Encaps(Buffer.alloc(1), Buffer.alloc(32)));
-            assert.throws(() => crypton.mlkem768Encaps(Buffer.alloc(1184), Buffer.alloc(31)));
+            assert.throws(() => crypton.mlkem768Encaps(Buffer.alloc(1)));
+            assert.throws(() => crypton.mlkem768EncapsDerand(Buffer.alloc(1), Buffer.alloc(32)));
+            assert.throws(() => crypton.mlkem768EncapsDerand(Buffer.alloc(1184), Buffer.alloc(31)));
             assert.throws(() => crypton.mlkem768Decaps(Buffer.alloc(1), Buffer.alloc(1088)));
             assert.throws(() => crypton.mlkem768Decaps(Buffer.alloc(2400), Buffer.alloc(1)));
             assert.throws(() => crypton.mldsa65KeygenFromSeed(Buffer.alloc(1)));

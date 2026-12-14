@@ -16,6 +16,10 @@ pub fn is_zero(v: &[Limb]) -> bool {
     v.iter().fold(0u64, |acc, x| acc | x) == 0
 }
 
+fn is_one(v: &[Limb]) -> bool {
+    v.iter().enumerate().all(|(i, &x)| if i == 0 { x == 1 } else { x == 0 })
+}
+
 fn trim(v: &mut Vec<Limb>) {
     while v.len() > 1 && *v.last().unwrap() == 0 { v.pop(); }
 }
@@ -171,8 +175,9 @@ pub fn divmod(a: &[Limb], b: &[Limb]) -> Result<(Vec<Limb>, Vec<Limb>), CryptoEr
     Ok((q, rem))
 }
 
-pub fn sub(a: &[Limb], b: &[Limb]) -> Vec<Limb> {
-    sub_abs(a, b)
+pub fn sub(a: &[Limb], b: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
+    if cmp(a, b) == Ordering::Less { return Err(CryptoError::ArithmeticViolation); }
+    Ok(sub_abs(a, b))
 }
 
 fn sub_abs(a: &[Limb], b: &[Limb]) -> Vec<Limb> {
@@ -205,7 +210,149 @@ fn sub_signed(a: &[Limb], aneg: bool, b: &[Limb], bneg: bool) -> (Vec<Limb>, boo
 
 pub fn mod_inv(a: &[Limb], m: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
     if is_zero(m) { return Err(CryptoError::ModulusIsZero); }
-    if m.len() == 1 && m[0] == 1 { return Ok(vec![0]); }
+    if is_one(m) { return Ok(vec![0]); }
+    if m[0] & 1 == 1 {
+        return mod_inv_odd_ct(a, m);
+    }
+    mod_inv_euclid(a, m)
+}
+
+fn ct_mask(bit: bool) -> Limb {
+    (bit as Limb).wrapping_neg()
+}
+
+fn ct_shr1(v: &mut [Limb]) {
+    let n = v.len();
+    let mut carry = 0u64;
+    for i in (0..n).rev() {
+        let x = v[i];
+        v[i] = (x >> 1) | (carry << 63);
+        carry = x & 1;
+    }
+}
+
+fn ct_assign_masked(dst: &mut [Limb], src: &[Limb], mask: Limb) {
+    for i in 0..dst.len() {
+        dst[i] = (dst[i] & !mask) | (src[i] & mask);
+    }
+}
+
+fn ct_sub_raw(dst: &mut [Limb], src: &[Limb]) -> Limb {
+    let mut brw = 0u64;
+    for i in 0..dst.len() {
+        let (r1, b1) = dst[i].overflowing_sub(src[i]);
+        let (r2, b2) = r1.overflowing_sub(brw);
+        dst[i] = r2;
+        brw = (b1 as u64) | (b2 as u64);
+    }
+    brw
+}
+
+fn ct_sub_mod(dst: &mut [Limb], src: &[Limb], m: &[Limb]) {
+    let brw = ct_sub_raw(dst, src);
+    let mask = brw.wrapping_neg();
+    let mut carry = 0u64;
+    for i in 0..dst.len() {
+        let (s1, c1) = dst[i].overflowing_add(m[i] & mask);
+        let (s2, c2) = s1.overflowing_add(carry);
+        dst[i] = s2;
+        carry = (c1 as u64) | (c2 as u64);
+    }
+}
+
+fn ct_half_mod(x: &mut [Limb], mhalf: &[Limb]) {
+    let odd = x[0] & 1;
+    ct_shr1(x);
+    let mask = odd.wrapping_neg();
+    let mut carry = 0u64;
+    for i in 0..x.len() {
+        let (s1, c1) = x[i].overflowing_add(mhalf[i] & mask);
+        let (s2, c2) = s1.overflowing_add(carry);
+        x[i] = s2;
+        carry = (c1 as u64) | (c2 as u64);
+    }
+}
+
+fn ct_ge(a: &[Limb], b: &[Limb]) -> bool {
+    let mut brw = 0u64;
+    for i in 0..a.len() {
+        let (r1, b1) = a[i].overflowing_sub(b[i]);
+        let (_, b2) = r1.overflowing_sub(brw);
+        brw = (b1 as u64) | (b2 as u64);
+    }
+    brw == 0
+}
+
+fn mod_inv_odd_ct(a_in: &[Limb], m: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
+    let n = m.len();
+    let a = divmod(a_in, m)?.1;
+    if is_zero(&a) { return Err(CryptoError::NoModularInverse); }
+    let mut u = a;
+    u.resize(n, 0);
+    let mut v = m.to_vec();
+    let mut x1 = vec![0u64; n];
+    x1[0] = 1;
+    let mut x2 = vec![0u64; n];
+    let mut mhalf = m.to_vec();
+    ct_shr1(&mut mhalf);
+    let mut carry = 1u64;
+    for i in 0..n {
+        if carry == 0 { break; }
+        let (s, c) = mhalf[i].overflowing_add(carry);
+        mhalf[i] = s;
+        carry = c as u64;
+    }
+    let mut cand_u = vec![0u64; n];
+    let mut cand_x = vec![0u64; n];
+    let iters = 4 * 64 * n + 64;
+    for _ in 0..iters {
+        let ue = (u[0] & 1) == 0;
+        let ve = (v[0] & 1) == 0;
+        let both_odd = !ue && !ve;
+        let ge = if both_odd { ct_ge(&u, &v) } else { false };
+        let m_a = ct_mask(ue);
+        let m_b = ct_mask(!ue && ve);
+        let m_c = ct_mask(both_odd && ge);
+        let m_d = ct_mask(both_odd && !ge);
+
+        cand_u.copy_from_slice(&u);
+        ct_shr1(&mut cand_u);
+        ct_assign_masked(&mut u, &cand_u, m_a);
+        cand_x.copy_from_slice(&x1);
+        ct_half_mod(&mut cand_x, &mhalf);
+        ct_assign_masked(&mut x1, &cand_x, m_a);
+
+        cand_u.copy_from_slice(&v);
+        ct_shr1(&mut cand_u);
+        ct_assign_masked(&mut v, &cand_u, m_b);
+        cand_x.copy_from_slice(&x2);
+        ct_half_mod(&mut cand_x, &mhalf);
+        ct_assign_masked(&mut x2, &cand_x, m_b);
+
+        cand_u.copy_from_slice(&u);
+        ct_sub_raw(&mut cand_u, &v);
+        ct_assign_masked(&mut u, &cand_u, m_c);
+        cand_x.copy_from_slice(&x1);
+        ct_sub_mod(&mut cand_x, &x2, m);
+        ct_assign_masked(&mut x1, &cand_x, m_c);
+
+        cand_u.copy_from_slice(&v);
+        ct_sub_raw(&mut cand_u, &u);
+        ct_assign_masked(&mut v, &cand_u, m_d);
+        cand_x.copy_from_slice(&x2);
+        ct_sub_mod(&mut cand_x, &x1, m);
+        ct_assign_masked(&mut x2, &cand_x, m_d);
+    }
+    if is_one(&v) {
+        return Ok(x2);
+    }
+    if is_one(&u) {
+        return Ok(x1);
+    }
+    Err(CryptoError::NoModularInverse)
+}
+
+fn mod_inv_euclid(a: &[Limb], m: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
 
     let mut t: Vec<Limb> = vec![0];
     let mut t_neg = false;
@@ -222,6 +369,7 @@ pub fn mod_inv(a: &[Limb], m: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
         crate::wipe(&mut qnt);
         std::mem::swap(&mut t, &mut new_t);
         std::mem::swap(&mut t_neg, &mut new_t_neg);
+        crate::wipe(&mut new_t);
         new_t = diff;
         new_t_neg = diff_neg;
 
@@ -230,6 +378,7 @@ pub fn mod_inv(a: &[Limb], m: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
         crate::wipe(&mut q);
         crate::wipe(&mut qr);
         std::mem::swap(&mut r, &mut new_r);
+        crate::wipe(&mut new_r);
         new_r = rsum;
     }
 
@@ -403,9 +552,11 @@ pub fn mont_mod_pow(base_red: &[Limb], exp: &[Limb], ctx: &MontCtx) -> Result<Ve
         let bit = (exp[i / 64] >> (i % 64)) & 1;
         let mut sq = ctx.mont_mul(&result, &result)?;
         let mut cand = ctx.mont_mul(&sq, &base_m)?;
-        result = select(bit == 1, &cand, &sq);
+        let next = select(bit == 1, &cand, &sq);
         crate::wipe(&mut sq);
         crate::wipe(&mut cand);
+        crate::wipe(&mut result);
+        result = next;
     }
     let mut out_full = ctx.from_mont(&result)?;
     crate::wipe(&mut base_m);
@@ -440,6 +591,13 @@ pub fn mod_pow(base: &[Limb], exp: &[Limb], modulus: &[Limb]) -> Result<Vec<Limb
 }
 
 pub fn legacy_mod_pow(base: &[Limb], exp: &[Limb], modulus: &[Limb]) -> Result<Vec<Limb>, CryptoError> {
+    if is_zero(modulus) { return Err(CryptoError::ModulusIsZero); }
+    if modulus[0] & 1 == 0 && modulus.len() > crate::MAX_LEGACY_MODPOW_LIMBS {
+        return Err(CryptoError::OperandTooLarge);
+    }
+    if exp.len() > crate::MAX_LEGACY_EXP_LIMBS {
+        return Err(CryptoError::OperandTooLarge);
+    }
     let mut result = mod_reduce(&[1], modulus)?;
     let mut base_mod = mod_reduce(base, modulus)?;
 
@@ -448,9 +606,11 @@ pub fn legacy_mod_pow(base: &[Limb], exp: &[Limb], modulus: &[Limb]) -> Result<V
         let bit = (exp[i / 64] >> (i % 64)) & 1;
         let mut sq = mod_reduce(&mul_schoolbook(&result, &result), modulus)?;
         let mut cand = mod_reduce(&mul_schoolbook(&sq, &base_mod), modulus)?;
-        result = select(bit == 1, &cand, &sq);
+        let next = select(bit == 1, &cand, &sq);
         crate::wipe(&mut sq);
         crate::wipe(&mut cand);
+        crate::wipe(&mut result);
+        result = next;
     }
     crate::wipe(&mut base_mod);
     Ok(result)
@@ -519,5 +679,40 @@ mod tests {
         assert_eq!(bytes_to_limbs_be(&[0x01, 0x02]), vec![0x0102]);
         let b: Vec<u8> = (1..=17).collect();
         assert_eq!(bytes_to_limbs_be(&b), vec![0x0a0b0c0d0e0f1011, 0x0203040506070809, 1]);
+    }
+
+    #[test]
+    fn ct_mod_inv_matches_euclid_for_odd_moduli() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..300 {
+            let n = 1 + (next() as usize % 8);
+            let mut m: Vec<u64> = (0..n).map(|_| next()).collect();
+            while m.len() > 1 && *m.last().unwrap() == 0 { m.pop(); }
+            m[0] |= 1;
+            let a: Vec<u64> = (0..n).map(|_| next()).collect();
+            let ct = mod_inv(&a, &m);
+            let eu = mod_inv_euclid(&a, &m);
+            assert_eq!(ct.is_ok(), eu.is_ok(), "mismatch status m={:?} a={:?}", m, a);
+            if let (Ok(c), Ok(e)) = (&ct, &eu) {
+                assert_eq!(c, e, "mismatch value m={:?} a={:?}", m, a);
+                let prod = divmod(&mul(c, &a), &m).unwrap().1;
+                assert_eq!(prod, vec![1], "inverse property m={:?}", m);
+            }
+        }
+    }
+
+    #[test]
+    fn ct_mod_inv_handles_large_odd_modulus() {
+        let m = hex_to_limbs("ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507ab1").unwrap();
+        let a = hex_to_limbs("123456789abcdef0fedcba98765432100123456789abcdef").unwrap();
+        let inv = mod_inv(&a, &m).unwrap();
+        let prod = divmod(&mul(&a, &inv), &m).unwrap().1;
+        assert_eq!(prod, vec![1]);
     }
 }

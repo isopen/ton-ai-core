@@ -2273,12 +2273,19 @@ static void test_mlkem768_kat(void)
     kat_expect_sha256("mlkem768 ss", ss, sizeof(ss),
         "3211693eed5183e918a272986290fdf7419bcae0f2f648533dcfb290ca670c19");
 
-    crypton_mlkem768_decaps(back, dk, ct);
+    if (crypton_mlkem768_decaps(back, dk, ct) != CRYPTON_OK) kat_fail("mlkem768 decaps status");
     if (memcmp(back, ss, sizeof(ss)) != 0) kat_fail("mlkem768 decaps roundtrip");
+
+    uint8_t bad_dk[CRYPTON_MLKEM768_DK_BYTES];
+    cr_memcpy(bad_dk, dk, sizeof(bad_dk));
+    bad_dk[384 * 3 + 10] ^= 1;
+    if (crypton_mlkem768_decaps(back, bad_dk, ct) != CRYPTON_INVALID_KEY_MATERIAL) {
+        kat_fail("mlkem768 inconsistent dk must be rejected");
+    }
 
     cr_memcpy(bad, ct, sizeof(bad));
     bad[0] ^= 1;
-    crypton_mlkem768_decaps(back, dk, bad);
+    if (crypton_mlkem768_decaps(back, dk, bad) != CRYPTON_OK) kat_fail("mlkem768 rejection status");
     kat_expect_sha256("mlkem768 rejection", back, sizeof(back),
         "27904a199811e6d041a9084eeeaed64d96e576bdd66202de7f00778072f55c85");
     if (memcmp(back, ss, sizeof(ss)) == 0) kat_fail("mlkem768 rejection must differ");

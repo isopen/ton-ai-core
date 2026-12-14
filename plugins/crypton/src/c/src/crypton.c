@@ -888,6 +888,8 @@ done:
 crypton_status crypton_miller_rabin(const crypton_limb *n, size_t nn, uint32_t rounds, bool *result)
 {
     if (rounds == 0) return CRYPTON_INVALID_ROUNDS;
+    uint32_t max_rounds = nn <= 32u ? 200u : (nn <= 64u ? 40u : 4u);
+    if (rounds > max_rounds) return CRYPTON_INVALID_ROUNDS;
     if (crypton_bigint_is_zero(n, nn) || crl_eq_limb(n, nn, 1)) {
         *result = false;
         return CRYPTON_OK;
@@ -954,7 +956,7 @@ crypton_status crypton_miller_rabin(const crypton_limb *n, size_t nn, uint32_t r
         st = CRYPTON_ARITHMETIC_VIOLATION;
         goto done;
     }
-    uint32_t rounds_eff = rounds < 1u ? 1u : (rounds > 200u ? 200u : rounds);
+    uint32_t rounds_eff = rounds;
     for (uint32_t ri = 0; ri < rounds_eff; ri++) {
         st = crl_random_in_range(n, nn, &a);
         if (st != CRYPTON_OK) goto done;
