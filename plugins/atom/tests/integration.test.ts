@@ -95,6 +95,27 @@ describe('integration: conditional rendering', () => {
       });
     });
   });
+
+  test('root component mounting content after an initial null render', (done) => {
+    let showNow: any;
+
+    const Root: ComponentType = () => {
+      const [show, setShow] = useState(false);
+      showNow = () => setShow(true);
+      return show ? h('div', { 'data-testid': 'root-content' }, 'ready') : null;
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    render(Root, container);
+    expect(container.querySelector('[data-testid="root-content"]')).toBeNull();
+
+    showNow();
+    queueMicrotask(() => {
+      expect(container.querySelector('[data-testid="root-content"]')!.textContent).toBe('ready');
+      done();
+    });
+  });
 });
 
 describe('integration: list rendering with keys', () => {

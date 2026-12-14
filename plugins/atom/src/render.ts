@@ -130,7 +130,7 @@ function flushRenderInternal(rd: RootData) {
   }
 
   try {
-    if (rd.needsRemount) {
+    if (rd.needsRemount || (!oldVNode && newVNode)) {
       setMountRoot(rd);
       rebuildRoot(rd, newVNode);
       rd.needsRemount = false;
