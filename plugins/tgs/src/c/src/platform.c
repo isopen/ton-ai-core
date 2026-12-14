@@ -195,6 +195,7 @@ void *tgs_malloc(size_t size)
 {
     heap_alloc_calls++;
     if (size == 0) size = 1;
+    if (size > SIZE_MAX - 15) return 0;
     size = align_up(size, 16);
     tgs_block *b = find_free(size);
     if (b) {
