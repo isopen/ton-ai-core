@@ -63,11 +63,12 @@ describe('interrupted benchmark resume', () => {
             `import { INTERRUPTED_ERROR, resumeCandidate, saveCheckpoint } from ${JSON.stringify(CHECKPOINT)};`,
             'const config = { mode: "all", px: 64, frames: 2, backends: ["tgs"], limit: 4 };',
             'saveCheckpoint("mine", config, { backends: { tgs: { done: 1, errors: 0, perFile: [{ file: "f", pack: "P", renderMs: 1 }] } } });',
+            'const at = new Date().toISOString();',
             'const rows = [',
-            '  { id: "cli", source: "cli", state: "cancelled", error: INTERRUPTED_ERROR, config },',
-            '  { id: "user-cancel", source: "ui", state: "cancelled", error: "cancelled from chat", config },',
-            '  { id: "other", source: "ui", state: "cancelled", error: INTERRUPTED_ERROR, config: { ...config, px: 128 } },',
-            '  { id: "mine", source: "ui", state: "cancelled", error: INTERRUPTED_ERROR, config },',
+            '  { id: "cli", source: "cli", state: "cancelled", error: INTERRUPTED_ERROR, config, updatedAt: at },',
+            '  { id: "user-cancel", source: "ui", state: "cancelled", error: "cancelled from chat", config, updatedAt: at },',
+            '  { id: "other", source: "ui", state: "cancelled", error: INTERRUPTED_ERROR, config: { ...config, px: 128 }, updatedAt: at },',
+            '  { id: "mine", source: "ui", state: "cancelled", error: INTERRUPTED_ERROR, config, updatedAt: at },',
             '];',
             'const found = resumeCandidate(rows);',
             'console.log(JSON.stringify({ found: found && { id: found.row.id, done: found.checkpoint.backends.tgs.done, px: found.config.px }, none: resumeCandidate(rows.slice(0, 3)) }));',
@@ -83,15 +84,28 @@ describe('interrupted benchmark resume', () => {
             `import { resumeCandidate, saveCheckpoint } from ${JSON.stringify(CHECKPOINT)};`,
             'const config = { mode: "all", px: 64, frames: 2, backends: ["tgs"], limit: 4 };',
             'saveCheckpoint("sleeping", config, { backends: { tgs: { done: 1, errors: 0, perFile: [{ file: "f", pack: "P", renderMs: 1 }] } } });',
+            'const at = new Date().toISOString();',
             'const rows = [',
-            '  { id: "sleeping", source: "ui", state: "running", error: "", cancelRequested: false, config },',
-            '  { id: "chat-cancel", source: "ui", state: "running", error: "cancelled from chat", cancelRequested: true, config },',
+            '  { id: "sleeping", source: "ui", state: "running", error: "", cancelRequested: false, config, updatedAt: at },',
+            '  { id: "chat-cancel", source: "ui", state: "running", error: "cancelled from chat", cancelRequested: true, config, updatedAt: at },',
             '];',
             'const found = resumeCandidate(rows);',
             'console.log(JSON.stringify({ found: found && { id: found.row.id, done: found.checkpoint.backends.tgs.done } }));',
         ]);
         const result = JSON.parse(stdout);
         assert.deepEqual(result.found, { id: 'sleeping', done: 1 });
+    });
+
+    test('a stale interrupted row is not resumed', () => {
+        const stdout = runModule([
+            STORE,
+            `import { resumeCandidate, saveCheckpoint } from ${JSON.stringify(CHECKPOINT)};`,
+            'const config = { mode: "all", px: 64, frames: 2, backends: ["tgs"], limit: 4 };',
+            'saveCheckpoint("old", config, { backends: { tgs: { done: 1, errors: 0, perFile: [{ file: "f", pack: "P", renderMs: 1 }] } } });',
+            'const rows = [{ id: "old", source: "ui", state: "running", error: "", config, updatedAt: "2020-01-01T00:00:00.000Z" }];',
+            'console.log(String(resumeCandidate(rows)));',
+        ]);
+        assert.equal(stdout.trim(), 'null');
     });
 
     test('runBackend resumes at the saved file and rebuilds the summary from both sessions', () => {

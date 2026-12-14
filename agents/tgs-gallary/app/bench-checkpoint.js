@@ -123,12 +123,16 @@ export function clearCheckpoint(runId) {
     return false;
 }
 
-export function resumeCandidate(rows) {
+const RESUME_TTL_MS = 10 * 60 * 1000;
+
+export function resumeCandidate(rows, now = Date.now()) {
     for (const row of (Array.isArray(rows) ? rows : [])) {
         if (!row || row.source !== 'ui' || row.cancelRequested) continue;
         const sleeping = row.state === 'running' && !row.error;
         const interrupted = row.state === 'cancelled' && row.error === INTERRUPTED_ERROR;
         if (!sleeping && !interrupted) continue;
+        const updatedAt = Date.parse(row.updatedAt || row.createdAt || '');
+        if (!Number.isFinite(updatedAt) || now - updatedAt > RESUME_TTL_MS) continue;
         const checkpoint = readCheckpoint(row.id, row.config);
         if (!checkpoint) continue;
         return { row, config: normalizeConfig(row.config), checkpoint };

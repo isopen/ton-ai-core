@@ -48,7 +48,7 @@ describe('gallery renderer backends', () => {
     test('both backends copy straight RGBA into the canvas buffer', () => {
         const text = readFileSync(join(APP_DIR, 'render-backends.js'), 'utf8');
         assert.match(text, /renderer\.renderStraight\(frameFor\('tgs', first, localFrame\), px, px\)/);
-        assert.match(text, /out\.set\(new Uint8Array\(getMemory\(\)\.buffer, renderer\.data_ptr\(\), renderer\.data_len\(\)\)\)/);
+        assert.match(text, /out\.set\(new Uint8Array\(getMemory\(\)\.buffer, renderer\.data_ptr\(\) >>> 0, renderer\.data_len\(\)\)\)/);
         assert.match(text, /out\.set\(new Uint8Array\(ex\.memory\.buffer, ptr, out\.length\)\)/);
         assert.match(text, /tlottie_drop\(handle\)/);
         assert.ok(!text.includes('unpremulInto'), 'unpremultiply must happen inside the tgs WASM');
@@ -84,5 +84,23 @@ describe('gallery renderer backends', () => {
             'console.log(JSON.stringify([first, second, liveCount()]));',
         ]);
         assert.deepEqual(JSON.parse(stdout), [true, false, 0]);
+    });
+
+    test('a straight render keeps the premultiplied frame buffer intact', () => {
+        const stdout = runModule([
+            `import init, { TgsRender } from ${JSON.stringify(pathToFileURL(join(APP_DIR, 'vendor', 'tgs-c', 'tgs_wasm.js')).href)};`,
+            'await init();',
+            'const anim = { v: "5.9.6", fr: 30, ip: 0, op: 30, w: 100, h: 100, nm: "t", assets: [], layers: [{ ddd: 0, ind: 1, ty: 4, nm: "l", hd: false, ks: { o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [50, 50, 0] }, a: { a: 0, k: [0, 0, 0] }, s: { a: 0, k: [100, 100, 100] } }, ip: 0, op: 30, st: 0, bm: 0, sr: 1, shapes: [{ ty: "gr", nm: "gr", np: 2, it: [{ ty: "el", p: { a: 0, k: [50, 50] }, s: { a: 0, k: [40, 40] }, d: 1, nm: "el" }, { ty: "fl", c: { a: 0, k: [0.9, 0.2, 0.1, 1] }, o: { a: 0, k: 100 }, r: 1, nm: "fl" }] }] }] };',
+            'const r = new TgsRender(JSON.stringify(anim), 64, 64);',
+            'const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);',
+            'const s1 = r.frame_bytes_straight(0, 64, 64);',
+            'const s2 = r.frame_bytes_straight(0, 64, 64);',
+            'const n1 = r.frame_bytes(0, 64, 64);',
+            'r.frame_bytes_straight(0, 64, 64);',
+            'const n2 = r.frame_bytes(0, 64, 64);',
+            'r.free();',
+            'console.log(JSON.stringify([eq(s1, s2), eq(n1, n2)]));',
+        ]);
+        assert.deepEqual(JSON.parse(stdout), [true, true]);
     });
 });

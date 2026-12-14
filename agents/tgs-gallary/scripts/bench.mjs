@@ -76,6 +76,7 @@ Options:
   --stress             run the C heap-leak stress instead of a speed bench
   --hold <n>           renderers held alive per stress cycle (default 40)
   --cycles <n>         stress cycles (default 10)
+  --profile <file>     write a Chrome CPU profile for the run
   --print-config       print the normalized config and exit
   --help               show this help
 
@@ -102,12 +103,13 @@ function parseArgs(argv) {
         stress: false,
         hold: 40,
         cycles: 10,
+        profile: '',
         config: {},
     };
     const known = new Set([
         'url', 'mode', 'packs', 'files', 'whole-packs', 'per-pack', 'limit', 'px', 'frames',
         'samples', 'backends', 'backend-order', 'basis', 'label', 'config', 'out', 'progress-file', 'timeout', 'chrome', 'port',
-        'stress', 'hold', 'cycles',
+        'stress', 'hold', 'cycles', 'profile',
     ]);
 
     for (let i = 0; i < argv.length; i++) {
@@ -179,6 +181,7 @@ function parseArgs(argv) {
             case 'samples': opts.config.sampleRenders = Number(value); break;
             case 'hold': opts.hold = Number(value); break;
             case 'cycles': opts.cycles = Number(value); break;
+            case 'profile': opts.profile = value; break;
             default: break;
         }
     }
@@ -630,10 +633,28 @@ async function main() {
             process.stdout.write(json + '\n');
             return;
         }
-        report = await cdp.evaluate('globalThis.__TGS_BENCH__.run(' + JSON.stringify({ ...config, runId, source: 'cli' }) + ')', {
-            awaitPromise: true,
-            timeout: opts.timeout + 30000,
-        });
+        let profilerOn = false;
+        if (opts.profile) {
+            await cdp.send('Profiler.enable');
+            await cdp.send('Profiler.setSamplingInterval', { interval: 100 });
+            await cdp.send('Profiler.start');
+            profilerOn = true;
+        }
+        try {
+            report = await cdp.evaluate('globalThis.__TGS_BENCH__.run(' + JSON.stringify({ ...config, runId, source: 'cli' }) + ')', {
+                awaitPromise: true,
+                timeout: opts.timeout + 30000,
+            });
+        } finally {
+            if (profilerOn) {
+                const stopped = await cdp.send('Profiler.stop', {}, 60000);
+                const profile = stopped && stopped.result ? stopped.result.profile : null;
+                if (profile) {
+                    await writeFile(opts.profile, JSON.stringify(profile), 'utf8');
+                    process.stderr.write('[bench] cpu profile written to ' + opts.profile + '\n');
+                }
+            }
+        }
         if (!report || report.schema !== 'tgs-bench/2') throw new Error('the page returned an invalid benchmark report');
         const warnings = (report.warnings || []).concat(registryWarnings, cdp.diagnostics);
         let pageStats = null;

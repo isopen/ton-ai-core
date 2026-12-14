@@ -640,6 +640,7 @@ function onMonitorRoute() {
 
 async function resumeInterruptedBench() {
     if (onMonitorRoute()) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (!benchApi || !benchRegistry || resumePending || benchApi.status.running) return;
     resumePending = true;
     try {
@@ -659,7 +660,6 @@ async function resumeInterruptedBench() {
     }
 }
 resumeInterruptedBench();
-setInterval(() => { resumeInterruptedBench(); }, 5000);
 
 if (typeof window !== 'undefined' && benchApi) {
     window.addEventListener('pagehide', () => { benchApi.suspend(); });
