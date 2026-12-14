@@ -324,6 +324,7 @@ const MAX_QUEUED_PROMPTS = 5;
 const PERSISTED_PROMPT_CAP = 200_000;
 const PROMPT_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
 const POLL_VOTERS_CAP = 2000;
+const POLL_RESTART_LIMIT = 2;
 const SUBAGENT_PARALLEL_CAP = 8;
 const SUBAGENT_THINKING_REPAINT_MS = 2000;
 const SUBAGENT_RETENTION_MS = 30 * 60 * 1000;
@@ -1176,6 +1177,7 @@ interface PollRef {
     voters?: Map<number, number[]>;
     votersTracked?: boolean;
     closed?: boolean;
+    restarts?: number;
     authorUid?: number;
 }
 
@@ -12152,10 +12154,67 @@ export class DurevcodeAgent extends BaseAgent {
         const questions = liveRef && liveRef.reqId === tracked.reqId ? liveRef.questions : tracked.questions;
         const ref = { sessionId: tracked.sessionId, reqId: tracked.reqId, questions, pollId };
         if (labels.length === 0) {
+            if ((tracked.restarts ?? 0) < POLL_RESTART_LIMIT
+                && await this.repostQuestionPoll(telegram, state, pollId, tracked)) {
+                return;
+            }
             await this.resolveQuestion(telegram, opencode, state, ref, [[en.POLL_NO_VOTES]]);
             return;
         }
         await this.resolveQuestion(telegram, opencode, state, ref, [labels]);
+    }
+
+    private async repostQuestionPoll(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        pollId: string,
+        tracked: PollRef,
+    ): Promise<boolean> {
+        const en = this.lp(this.stateScope(state));
+        const item = tracked.questions[0];
+        const question = truncate(
+            `${item?.header ? `${item.header}: ` : ''}${item?.question ?? ''}`.trim(),
+            POLL_QUESTION_CHARS,
+        );
+        if (!question || tracked.labels.length < POLL_OPTIONS_MIN) return false;
+        const finToken = String((this.questSeq += 1));
+        let sent: { msgId: number; pollId: string | null };
+        try {
+            sent = await this.sendQuestionPoll(telegram, state, {
+                question,
+                labels: tracked.labels,
+                multiple: item?.multiple === true,
+            }, finToken);
+        } catch (error) {
+            if (isRateLimitError(error)) {
+                this.absorbRateLimit('topic-send', error, 'question poll', state.session.id);
+            } else {
+                console.debug('Durevcode poll repost failed:', errorText(error));
+            }
+            return false;
+        }
+        if (!sent.pollId) return false;
+        this.questPolls.delete(pollId);
+        this.questReplies.delete(tracked.msgId);
+        this.questPolls.set(sent.pollId, {
+            ...tracked,
+            msgId: sent.msgId,
+            finToken,
+            votes: undefined,
+            voters: new Map(),
+            closed: false,
+            restarts: (tracked.restarts ?? 0) + 1,
+        });
+        this.questReplies.set(sent.msgId, {
+            sessionId: tracked.sessionId,
+            reqId: tracked.reqId,
+            questions: tracked.questions,
+            pollId: sent.pollId,
+            ...(tracked.authorUid ? { authorUid: tracked.authorUid } : {}),
+        });
+        this.savePersistedCoalesced();
+        await this.safeReply(telegram, state, en.POLL_RESTARTED);
+        return true;
     }
 
     private scheduleStaleQuestionDisarm(telegram: TelegramBotPlugin, state: WatchedSession, messageIds: number[], attempt: number): void {

@@ -9157,7 +9157,7 @@ describe('durevcode questions', () => {
         assert.deepEqual(handle.pollVoteLabels(handle.questPolls.get(pollId)), ['Beta'], 'the allowed user vote counts');
     });
 
-    test('finishing without votes closes the question with a no-votes answer', async () => {
+    test('finishing without votes re-sends the poll instead of consuming the question', async () => {
         const agent = makeAgent({ nativeQuestions: true }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls, setStopPollImpl } = stubTelegram();
         const state = await attachWatched(agent, telegram);
@@ -9173,28 +9173,27 @@ describe('durevcode questions', () => {
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
         await agent.pollQuestions(telegram, fake, state);
-        const pollId = [...(agent as unknown as { questPolls: Map<string, unknown> }).questPolls.keys()][0];
+        const questPolls = (agent as unknown as { questPolls: Map<string, unknown> }).questPolls;
+        const pollId = [...questPolls.keys()][0];
         (agent as unknown as { handlePollCount: (poll: unknown) => void }).handlePollCount({ id: pollId, options: [{ voter_count: 0 }, { voter_count: 0 }] });
         setStopPollImpl(async () => stopPollResult([0, 0]));
         const pollsBefore = calls.filter((c) => c.op === 'poll').length;
         const token = pollFinToken(agent);
         await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_zero', from: { id: 77, is_bot: false, first_name: 'Author' }, data: `pollfin:${token}` }));
-        assert.deepEqual(
-            answered,
-            [{ sessionId: 'ses_test01', reqId: 'que_1', answers: [['Poll closed — no votes cast.']] }],
-            'the pending question is answered so the turn unblocks',
-        );
-        assert.equal(calls.filter((c) => c.op === 'stoppoll').length, 1, 'the empty vote still closes the poll');
-        assert.equal(calls.filter((c) => c.op === 'poll').length, pollsBefore, 'the same poll is not re-sent');
-        assert.ok(calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('no votes cast')), 'the resolved summary names the no-votes outcome');
-        assert.equal((agent as unknown as { questPolls: Map<string, unknown> }).questPolls.size, 0, 'the closed poll ref is dropped');
+        assert.deepEqual(answered, [], 'an empty vote must not be sent to the model');
+        assert.equal(calls.filter((c) => c.op === 'stoppoll').length, 1, 'the empty poll is closed to read the counts');
+        assert.equal(calls.filter((c) => c.op === 'poll').length, pollsBefore + 1, 'a fresh poll is posted');
+        assert.equal(questPolls.size, 1);
+        assert.notEqual([...questPolls.keys()][0], pollId, 'the fresh poll carries a new id');
+        assert.ok(calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('re-sent')), 'the repost is explained in the topic');
+        await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_stale', from: { id: 77, is_bot: false, first_name: 'Author' }, data: `pollfin:${token}` }));
+        assert.equal(answered.length, 0, 'the old finish button is stale after the repost');
+        setStopPollImpl(async () => stopPollResult([1, 0]));
+        await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_voted', from: { id: 77, is_bot: false, first_name: 'Author' }, data: `pollfin:${pollFinToken(agent)}` }));
+        assert.deepEqual(answered.map((entry) => entry.answers), [[['Alpha']]], 'a vote cast after the repost is counted');
+        assert.equal(questPolls.size, 0, 'the closed poll ref is dropped');
         assert.equal((agent as unknown as { questReplies: Map<unknown, unknown> }).questReplies.size, 0, 'the question refs are cleaned');
         assert.deepEqual((state as unknown as { knownQuestions: string[] }).knownQuestions, [], 'the answered question leaves the known list');
-        await agent.handleCallback(telegram, fake, finishMsg({ id: 'cb_again', from: { id: 77, is_bot: false, first_name: 'Author' }, data: `pollfin:${token}` }));
-        assert.equal(answered.length, 1, 'a second press on the closed poll is ignored');
-        assert.equal(calls.filter((c) => c.op === 'stoppoll').length, 1, 'the closed poll is not stopped twice');
-        const staleAck = [...calls].reverse().find((c) => c.op === 'ack');
-        assert.ok(String((staleAck?.params as Record<string, unknown> | undefined)?.text ?? '').includes('Outdated'), 'a stale finish press says so');
     });
 
     test('only the prompt author can finish the poll', async () => {

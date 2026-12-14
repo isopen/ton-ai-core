@@ -75,6 +75,7 @@ export const ANSWER_ALL_QUESTIONS = 'Answer every question first.';
 export const POLL_FINISH_BUTTON = '✅ Finish vote';
 export const POLL_NO_VOTES = 'Poll closed — no votes cast.';
 export const POLL_AUTHOR_ONLY = 'Only the prompt author can finish this vote.';
+export const POLL_RESTARTED = 'No votes yet — the poll was re-sent. Vote, then press Finish again.';
 export const THOUGHT_FULL_TEXT_BUTTON = '📄 Full text';
 export const THOUGHT_DOC_FAILED = `${icon('fail')} Document upload failed — posting the full text as messages instead.`;
 export const PERMISSION_DECISION_LABELS: Record<PermissionDecision, string> = {

@@ -85,6 +85,7 @@ export const ANSWER_ALL_QUESTIONS = 'पहले सभी प्रश्न�
 export const POLL_FINISH_BUTTON = '✅ वोट समाप्त करें';
 export const POLL_NO_VOTES = 'पोल बंद — कोई वोट नहीं डाला गया।';
 export const POLL_AUTHOR_ONLY = 'केवल प्रश्न का लेखक ही यह वोट समाप्त कर सकता है।';
+export const POLL_RESTARTED = 'अभी कोई वोट नहीं — पोल फिर से भेजा गया। वोट करें, फिर Finish दबाएँ।';
 export const THOUGHT_FULL_TEXT_BUTTON = '📄 पूरा टेक्स्ट';
 export const THOUGHT_DOC_FAILED = `${icon('fail')} दस्तावेज़ अपलोड असफल — पूरा टेक्स्ट संदेशों के रूप में पोस्ट किया जा रहा है।`;
 export const PERMISSION_DECISION_LABELS: Record<PermissionDecision, string> = {

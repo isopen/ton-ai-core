@@ -85,6 +85,7 @@ export const ANSWER_ALL_QUESTIONS = '请先回答所有问题。';
 export const POLL_FINISH_BUTTON = '✅ 结束投票';
 export const POLL_NO_VOTES = '投票已关闭 — 没有收到任何投票。';
 export const POLL_AUTHOR_ONLY = '只有提问的作者才能结束此投票。';
+export const POLL_RESTARTED = '还没有投票 — 投票已重新发送。请投票后再按“结束投票”。';
 export const THOUGHT_FULL_TEXT_BUTTON = '📄 完整文本';
 export const THOUGHT_DOC_FAILED = `${icon('fail')} 文档上传失败 — 改用消息发布完整文本。`;
 export const PERMISSION_DECISION_LABELS: Record<PermissionDecision, string> = {

@@ -85,6 +85,7 @@ export const ANSWER_ALL_QUESTIONS = 'Сначала ответьте на все
 export const POLL_FINISH_BUTTON = '✅ Завершить голосование';
 export const POLL_NO_VOTES = 'Опрос закрыт — голосов не было.';
 export const POLL_AUTHOR_ONLY = 'Завершить голосование может только автор вопроса.';
+export const POLL_RESTARTED = 'Голосов пока нет — опрос отправлен заново. Проголосуйте и нажмите «Завершить» ещё раз.';
 export const THOUGHT_FULL_TEXT_BUTTON = '📄 Полный текст';
 export const THOUGHT_DOC_FAILED = `${icon('fail')} Не удалось загрузить документ — публикую полный текст сообщениями.`;
 export const PERMISSION_DECISION_LABELS: Record<PermissionDecision, string> = {
