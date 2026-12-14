@@ -1,6 +1,6 @@
 import type { AnimatedRendererParams, AnimatedRendererView, IAnimatedRenderer } from './types.js';
 import { getMediaWorkers, MAX_WORKERS, respawnWorker } from './media-workers.js';
-import { registerTickClient, setTickClientHost } from './tick-coordinator.js';
+import { registerTickClient, setTickClientHost, tickClientState } from './tick-coordinator.js';
 import { shouldFullCacheFrames, createPaintRateState, notePaintLatency, skipPaintTick } from './frame-cache-policy.js';
 import type { MediaWorker } from './media-workers.js';
 import { isPageFocused } from './page-focus.js';
@@ -191,6 +191,7 @@ export class TgsRenderer implements IAnimatedRenderer {
         views: this.views.size,
         pageFocused: isPageFocused(),
         raf: this.raf,
+        tick: this.tickUnregister ? tickClientState(this.tickUnregister) : null,
         url: this.tgsUrl.slice(0, 48),
       },
     );

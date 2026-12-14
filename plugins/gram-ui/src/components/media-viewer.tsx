@@ -4,6 +4,8 @@ import { useState, useEffect, useRef, useDomEvent } from '@ton-ai/atom/hooks';
 import type { ImageSpec } from '../types.js';
 import { buildImageSpec, VIEWER_PHOTO_PRIO, getPhotoQuality } from './photo-spec.js';
 import { requestPhoto, requestDocument } from './media-source.js';
+import { VideoPlayer } from './video-player.js';
+import { Spinner } from '../primitives/spinner.js';
 
 export interface MediaViewerPhotoItem {
   kind: 'photo';
@@ -253,7 +255,11 @@ function VideoViewerContent({ item, documentUrls }: { item: MediaViewerVideoItem
   const m = item.m;
   const url = documentUrls?.[m.id] || '';
   const requestedRef = useRef(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [broken, setBroken] = useState(false);
+
+  useEffect(() => {
+    setBroken(false);
+  }, [url]);
 
   useEffect(() => {
     if (!url && !requestedRef.current) {
@@ -262,30 +268,31 @@ function VideoViewerContent({ item, documentUrls }: { item: MediaViewerVideoItem
     }
   }, [url, m]);
 
-  useEffect(() => {
-    if (url && videoRef.current) {
-      videoRef.current.play().catch(() => {});
-    }
-  }, [url]);
+  const fail = () => {
+    setBroken(true);
+    try { window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: m.id, documentId: m.media?.document?.id } })); } catch {}
+    requestDocument(m.media?.document, m.id, 2, { tag: 'MediaViewer' });
+  };
 
   return (
     <div class="MediaViewer__container">
       {!url && item.thumbUrl ? (
         <img class="MediaViewer__thumb" src={item.thumbUrl} />
       ) : null}
-      {url ? (
-        <video
-          ref={(el: HTMLVideoElement | null) => { videoRef.current = el; }}
-          class="MediaViewer__video"
+      {url && !broken ? (
+        <VideoPlayer
           src={url}
-          poster={item.thumbUrl || undefined}
-          controls
-          autoPlay
+          posterUrl={item.thumbUrl || undefined}
+          allowMutedFallback
           loop
-          playsInline
+          preload="auto"
+          showControls
+          showVolume
+          className="MediaViewer__video"
+          onPlaybackFailed={fail}
         />
       ) : (
-        <div class="MediaViewer__spinner" />
+        <Spinner />
       )}
     </div>
   );

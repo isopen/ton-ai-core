@@ -1,0 +1,141 @@
+import { HevcPlayback } from '@ton-ai/hevc';
+import type { HevcOutput } from '@ton-ai/hevc';
+
+export type HevcWorkerPost = (msg: any, transfer?: Transferable[]) => void;
+
+const PRESENT_MARGIN_MS = 50;
+const TICK_MS = 40;
+const PUMP_BUDGET_MS = 25;
+const PUMP_MAX_FRAMES = 24;
+
+export class HevcWorkerCore {
+    private playback: HevcPlayback | null = null;
+    private post: HevcWorkerPost;
+    private clock = 0;
+    private playing = false;
+    private lastPostedPts = -1;
+    private timer: ReturnType<typeof setInterval> | null = null;
+    private pending = new Uint8Array(0);
+    private streaming = false;
+    private output: HevcOutput = 'rgba';
+    private lastSeekAt = -Infinity;
+
+    constructor(post: HevcWorkerPost) {
+        this.post = post;
+    }
+
+    openStream(output: HevcOutput = 'rgba'): void {
+        this.close();
+        this.streaming = true;
+        this.output = output;
+        this.pending = new Uint8Array(0);
+    }
+
+    open(bytes: Uint8Array, output: HevcOutput = 'rgba'): boolean {
+        this.openStream(output);
+        this.append(bytes);
+        return this.playback !== null;
+    }
+
+    append(chunk: Uint8Array): void {
+        if (!this.streaming) return;
+        if (!this.playback) {
+            const merged = new Uint8Array(this.pending.length + chunk.length);
+            merged.set(this.pending);
+            merged.set(chunk, this.pending.length);
+            this.pending = merged;
+            const playback = HevcPlayback.createStream(this.pending);
+            if (!playback) return;
+            this.pending = new Uint8Array(0);
+            this.playback = playback;
+            playback.setOutput(this.output);
+            this.post({ type: 'ready', width: playback.width, height: playback.height, durationMs: playback.durationMs });
+        } else {
+            this.playback.appendBytes(chunk);
+        }
+        this.pump();
+    }
+
+    end(): void {
+        if (!this.playback) {
+            this.post({ type: 'failed' });
+            return;
+        }
+        this.playback.endStream();
+        this.pump();
+    }
+
+    setPlaying(playing: boolean): void {
+        this.playing = playing;
+        if (playing) this.start();
+        else this.stop();
+    }
+
+    setClock(ms: number): void {
+        this.clock = ms;
+        this.pump();
+    }
+
+    seek(ms: number): void {
+        this.clock = ms;
+        this.lastPostedPts = -1;
+        this.lastSeekAt = ms;
+        this.playback?.seek(ms);
+        this.pump();
+    }
+
+    close(): void {
+        this.stop();
+        this.playback?.dispose();
+        this.playback = null;
+        this.lastPostedPts = -1;
+        this.pending = new Uint8Array(0);
+        this.streaming = false;
+    }
+
+    private start(): void {
+        if (this.timer) return;
+        this.timer = setInterval(() => this.pump(), TICK_MS);
+    }
+
+    private stop(): void {
+        if (!this.timer) return;
+        clearInterval(this.timer);
+        this.timer = null;
+    }
+
+    private pump(): void {
+        const playback = this.playback;
+        if (!playback || !this.playing) return;
+        if (this.lastPostedPts >= 0 && this.clock - this.lastPostedPts > 1500 && this.clock - this.lastSeekAt > 2000) {
+            this.lastSeekAt = this.clock;
+            playback.seek(this.clock);
+            this.lastPostedPts = -1;
+            this.post({ type: 'resync', at: this.clock });
+        }
+        const deadline = performance.now() + PUMP_BUDGET_MS;
+        for (let i = 0; i < PUMP_MAX_FRAMES; i += 1) {
+            if (i > 0 && performance.now() >= deadline) return;
+            const pushed = playback.decodeMore();
+            let any = false;
+            for (;;) {
+                const due = playback.takeDue(this.clock + PRESENT_MARGIN_MS);
+                if (!due) break;
+                this.postFrame(due);
+                any = true;
+            }
+            if (pushed === 0 && !any) return;
+        }
+    }
+
+    private postFrame(frame: { pts: number; width: number; height: number; yuv?: Uint8Array; rgba?: Uint8Array; chromaWidth?: number; chromaHeight?: number }): void {
+        this.lastPostedPts = frame.pts;
+        if (frame.yuv) {
+            const buffer = frame.yuv.buffer;
+            this.post({ type: 'frame', pts: frame.pts, width: frame.width, height: frame.height, yuv: frame.yuv, chromaWidth: frame.chromaWidth, chromaHeight: frame.chromaHeight }, buffer instanceof ArrayBuffer ? [buffer] : []);
+        } else if (frame.rgba) {
+            const buffer = frame.rgba.buffer;
+            this.post({ type: 'frame', pts: frame.pts, width: frame.width, height: frame.height, rgba: frame.rgba }, buffer instanceof ArrayBuffer ? [buffer] : []);
+        }
+    }
+}

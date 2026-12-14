@@ -49,6 +49,35 @@ export function requestPhoto(photo: any, messageId: number | string, opts: Photo
   return { sizeType, id: Number(photo.id ?? 0) };
 }
 
+const WARMED_STREAMS_MAX = 256;
+
+export function warmStoryStreamUrl(url: string, warmed: Set<string>): void {
+  if (!url || warmed.has(url)) return;
+  warmed.add(url);
+  while (warmed.size > WARMED_STREAMS_MAX) {
+    const oldest = warmed.values().next().value;
+    if (oldest === undefined) break;
+    warmed.delete(oldest);
+  }
+  try {
+    if (typeof fetch !== 'function') return;
+    fetch(url, { headers: { Range: 'bytes=0-' } }).then(async (response) => {
+      try {
+        const reader = response.body?.getReader();
+        if (reader) {
+          await reader.read().catch(() => null);
+          await reader.cancel().catch(() => {});
+        }
+      } catch {}
+      if (!response.ok) warmed.delete(url);
+    }).catch(() => {
+      warmed.delete(url);
+    });
+  } catch {
+    warmed.delete(url);
+  }
+}
+
 export function retainPhotoBlobUrl(url: string): void {
   const w = eventTarget();
   if (!w || !url || !url.startsWith('blob:')) return;

@@ -12,7 +12,7 @@ import { ensureEmojiStickers } from './emoji-store.js';
 import type { AppState } from '../types.js';
 import type { Dispatch } from '../state.js';
 
-function SidebarView({ state, dispatch }: { state: AppState; dispatch: Dispatch }) {
+function SidebarView({ state, dispatch, storyVideoStreamUrl }: { state: AppState; dispatch: Dispatch; storyVideoStreamUrl?: (media: any, key: string, candidateIndex?: number) => string | null }) {
   const collapsed = state.sidebarCollapsed;
 
   useEffect(() => {
@@ -48,7 +48,7 @@ function SidebarView({ state, dispatch }: { state: AppState; dispatch: Dispatch 
             <ActionMenu />
           </div>
         </div>
-        <StoriesRail state={state} dispatch={dispatch} />
+        <StoriesRail state={state} dispatch={dispatch} storyVideoStreamUrl={storyVideoStreamUrl} />
         <CustomScrollbar className="tgui-sidebar-list">
           {state.dialogs.length === 0
             ? <div class="tgui-sidebar-loader"><Spinner /></div>
@@ -86,6 +86,7 @@ function SidebarView({ state, dispatch }: { state: AppState; dispatch: Dispatch 
 
 export const Sidebar = memo(SidebarView as ComponentType, (a, b) =>
   a.dispatch === b.dispatch &&
+  a.storyVideoStreamUrl === b.storyVideoStreamUrl &&
   a.state.sidebarCollapsed === b.state.sidebarCollapsed &&
   a.state.connectionStatus === b.state.connectionStatus &&
   a.state.dialogs === b.state.dialogs &&

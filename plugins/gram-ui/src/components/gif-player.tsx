@@ -1,10 +1,11 @@
 import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
-import { useEffect, useRef, useDomEvent } from '@ton-ai/atom/hooks';
+import { useEffect, useRef, useState, useDomEvent } from '@ton-ai/atom/hooks';
 import { buildDocumentThumb } from '../utils.js';
-import { PhotoLoader } from './photo-loader.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE } from './emoji-source.js';
 import { requestDocument } from './media-source.js';
+import { VideoPlayer } from './video-player.js';
+import { Spinner } from '../primitives/spinner.js';
 import type { MediaViewerItem } from './media-viewer.js';
 import type { ImageSpec } from '../types.js';
 
@@ -36,25 +37,23 @@ export function GifPlayer(props: GifPlayerProps) {
   const displayH = videoH && videoW ? Math.round(videoH * (displayW / videoW)) : 0;
   const containerStyle = displayW && displayH ? `width:${displayW}px;height:${displayH}px` : displayW ? `width:${displayW}px` : '';
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const obsRef = useRef<IntersectionObserver | null>(null);
   const visibleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wasPlayingRef = useRef(false);
+  const playingRef = useRef(false);
+  const [pausedIntent, setPausedIntent] = useState(false);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') return;
     const io = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) {
-        if (wasPlayingRef.current && videoRef.current) videoRef.current.play().catch(() => {});
+        if (wasPlayingRef.current) setPausedIntent(false);
         wasPlayingRef.current = false;
-      } else {
-        const v = videoRef.current;
-        if (v && !v.paused) {
-          wasPlayingRef.current = true;
-          v.pause();
-        }
+      } else if (playingRef.current) {
+        wasPlayingRef.current = true;
+        setPausedIntent(true);
       }
     }, { rootMargin: '150px' });
     io.observe(el);
@@ -62,11 +61,14 @@ export function GifPlayer(props: GifPlayerProps) {
   }, []);
 
   const onVis = () => {
-    if (document.visibilityState !== 'hidden') return;
-    const v = videoRef.current;
-    if (v && !v.paused) {
-      wasPlayingRef.current = true;
-      v.pause();
+    if (document.visibilityState === 'hidden') {
+      if (playingRef.current) {
+        wasPlayingRef.current = true;
+        setPausedIntent(true);
+      }
+    } else if (wasPlayingRef.current) {
+      wasPlayingRef.current = false;
+      setPausedIntent(false);
     }
   };
   useDomEvent(document, 'visibilitychange', onVis, []);
@@ -115,12 +117,7 @@ export function GifPlayer(props: GifPlayerProps) {
       onOpenViewer({ kind: 'video', m, thumbUrl: thumb?.url || '' });
       return;
     }
-    if (!videoRef.current) return;
-    if (videoRef.current.paused) {
-      videoRef.current.play();
-    } else {
-      videoRef.current.pause();
-    }
+    setPausedIntent((p) => !p);
   };
 
   const handleImageClick = () => {
@@ -135,15 +132,17 @@ export function GifPlayer(props: GifPlayerProps) {
       {url ? (
         <>
           {isVideoGif ? (
-            <video
-              ref={videoRef}
-              class={'tgui-media-video tgui-media-gif' + (onOpenViewer ? ' tgui-media-gif_viewer' : '')}
+            <VideoPlayer
               src={url}
-              autoPlay
-              loop
+              posterUrl={thumb?.url || undefined}
+              paused={pausedIntent}
               muted
-              playsInline
+              loop
+              preload="auto"
+              className={'tgui-media-video tgui-media-gif' + (onOpenViewer ? ' tgui-media-gif_viewer' : '')}
               onClick={handleClick}
+              onPlayingChange={(playing: boolean) => { playingRef.current = playing; }}
+              onPlaybackFailed={() => setPausedIntent(true)}
             />
           ) : (
             <img
@@ -160,8 +159,7 @@ export function GifPlayer(props: GifPlayerProps) {
           {thumb?.url ? (
             <img class="tgui-media-thumb" src={thumb.url} alt="" />
           ) : null}
-          <div class="tgui-photo-scrim" />
-          <PhotoLoader percent={Math.max(0, progress)} />
+          <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
         </div>
       )}
     </div>

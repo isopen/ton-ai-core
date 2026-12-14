@@ -1501,6 +1501,10 @@ body {
   background: #000000;
 }
 
+.StoryViewer__poster {
+  pointer-events: none;
+}
+
 .StoryViewer__placeholder {
   position: absolute;
   inset: 0;
@@ -1517,7 +1521,25 @@ body {
 }
 
 .StoryViewer__preview {
-  filter: blur(1px);
+}
+
+.StoryViewer__hevc {
+  position: absolute;
+  inset: 0;
+}
+
+.StoryViewer__hevcAudio {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.StoryViewer__hevcCanvas {
+  object-fit: contain;
+  pointer-events: none;
 }
 
 .StoryViewer__shade {
@@ -2976,8 +2998,6 @@ body {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  filter: blur(12px);
-  transform: scale(1.05);
 }
 
 .tgui-media-preview_loading {
@@ -3051,6 +3071,7 @@ body {
   inset: 0;
   width: 100%;
   height: 100%;
+  object-fit: cover;
   display: block;
   transition: filter 0.25s ease, transform 0.25s ease;
 }
@@ -3064,6 +3085,155 @@ body {
   filter: blur(25px) brightness(0.6);
   transform: scale(1.1);
   transition: filter 0.25s ease, transform 0.25s ease;
+}
+.VideoPlayer__posterImg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+.VideoPlayer__loader {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.VideoPlayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.VideoPlayer__chrome {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 26px 10px 8px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.55), transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+.VideoPlayer:hover .VideoPlayer__chrome,
+.VideoPlayer_is-paused .VideoPlayer__chrome {
+  opacity: 1;
+  pointer-events: auto;
+}
+.VideoPlayer__btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.VideoPlayer__btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+.VideoPlayer__time {
+  flex: none;
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+.VideoPlayer__seek {
+  position: relative;
+  flex: 1;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.VideoPlayer__seekTrack {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.35);
+}
+.VideoPlayer__seekFill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+  background: #fff;
+}
+.VideoPlayer__seekKnob {
+  position: absolute;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #fff;
+  transform: translate(-50%, -50%);
+}
+.VideoPlayer__volumeWrap {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+.VideoPlayer__volume {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: width 0.18s ease, opacity 0.18s ease;
+  accent-color: #fff;
+}
+.VideoPlayer__volumeWrap:hover .VideoPlayer__volume {
+  width: 64px;
+  opacity: 1;
+  pointer-events: auto;
+}
+.VideoPlayer__centerBtn {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 64px;
+  height: 64px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+.VideoPlayer_is-paused .VideoPlayer__centerBtn {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .VideoPlayer__chrome,
+  .VideoPlayer__centerBtn,
+  .VideoPlayer__volume {
+    transition: none;
+  }
 }
 [data-state="loading"] .video-message__poster-blur,
 [data-state="error"] .video-message__poster-blur {
@@ -4075,20 +4245,6 @@ body {
   filter: blur(10px);
   opacity: 0.9;
   pointer-events: none;
-}
-
-.MediaViewer__spinner {
-  width: 42px;
-  height: 42px;
-  border-radius: 50%;
-  border: 3px solid rgba(255,255,255,0.15);
-  border-top-color: #fff;
-  animation: MediaViewer-spin 0.9s linear infinite;
-  pointer-events: none;
-}
-
-@keyframes MediaViewer-spin {
-  to { transform: rotate(360deg); }
 }
 
 @media (max-width: 640px) {

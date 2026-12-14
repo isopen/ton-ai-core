@@ -40,7 +40,7 @@ function h(type: any, props: Record<string, any> = {}, ...children: any[]): any 
   return { type, props: { ...props }, children: children.flat(), key: (props as any)?.key ?? null };
 }
 
-function mountRail(raw: any = RAW) {
+function mountRail(raw: any = RAW, extraProps: Record<string, any> = {}) {
   const entries = storiesFromAllStories(raw, '');
   let state = reducer(defaultState(), { type: 'SET_STORIES', stories: entries });
   const dispatchRef: { current: ((action: any) => void) | null } = { current: null };
@@ -53,7 +53,7 @@ function mountRail(raw: any = RAW) {
       setSt((prev: any) => reducer(prev, action));
     };
     dispatchRef.current = dispatch;
-    return h(StoriesRail as any, { state: st, dispatch });
+    return h(StoriesRail as any, { state: st, dispatch, ...extraProps });
   }
   render(Probe, container);
   return { container, dispatchRef };
@@ -157,6 +157,52 @@ describe('StoriesRail loading ring', () => {
     expect(parseFloat(thumb.style.width)).toBeGreaterThan(60);
     expect(parseFloat(thumb.style.left)).toBeGreaterThan(50);
     container.remove();
+  });
+
+  test('hovering a rail avatar warms the first unseen video stream', async () => {
+    const fetchCalls: any[] = [];
+    const originalFetch = (globalThis as any).fetch;
+    (globalThis as any).fetch = jest.fn(async (...args: any[]) => {
+      fetchCalls.push(args);
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => ({ done: true, value: undefined }),
+            cancel: async () => {},
+          }),
+        },
+      };
+    });
+    try {
+      const raw = {
+        _: 'stories.allStories',
+        peer_stories: [{
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 111 },
+          max_read_id: 3,
+          stories: [
+            { _: 'storyItem', id: 3, date: 300, media: { _: 'messageMediaPhoto', photo: { id: 'p1', sizes: [] } } },
+            { _: 'storyItem', id: 7, date: 700, media: { _: 'messageMediaDocument', document: { id: 'd7', mime_type: 'video/mp4', size: 4000000, attributes: [{ _: 'documentAttributeVideo', duration: 9 }] } } },
+          ],
+        }],
+        users: [{ id: 111, first_name: 'Anna', access_hash: 4242 }],
+        chats: [],
+      };
+      const { container } = mountRail(raw, { storyVideoStreamUrl: () => '/media/stream/rail-warm-token' });
+      await new Promise((r) => setTimeout(r, 50));
+      const button = container.querySelector('[data-story-peer="user_111"]') as HTMLElement;
+      expect(button).not.toBeNull();
+      button.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+      const warm = fetchCalls.find((args) => args[0] === '/media/stream/rail-warm-token');
+      expect(warm).toBeTruthy();
+      expect(warm[1]).toEqual({ headers: { Range: 'bytes=0-' } });
+      container.remove();
+    } finally {
+      if (originalFetch === undefined) delete (globalThis as any).fetch;
+      else (globalThis as any).fetch = originalFetch;
+    }
   });
 
   test('photo story shows the loading ring until the photo url arrives', async () => {

@@ -1,6 +1,5 @@
 import { getLogger } from '@ton-ai/gram-debug';
 import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
-import { useRef } from '@ton-ai/atom/hooks';
 import { Checkmark } from './checkmark.js';
 import { buildDocumentThumb, isAnimatedMedia } from '../utils.js';
 import { GifPlayer } from './gif-player.js';
@@ -8,6 +7,8 @@ import { MediaCaption } from './media-caption.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE } from './emoji-source.js';
 import { requestDocument } from './media-source.js';
+import { VideoPlayer } from './video-player.js';
+import { Spinner } from '../primitives/spinner.js';
 import type { MediaViewerItem } from './media-viewer.js';
 
 const log = getLogger('gram-ui');
@@ -73,20 +74,9 @@ export function MediaPlayer(props: MediaPlayerProps) {
   const displayW = videoW ? Math.min(videoW, 320) : 0;
   const displayH = videoH && videoW ? Math.round(videoH * (displayW / videoW)) : 0;
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-
   const triggerDownload = () => {
     if (url) return;
     requestDocument(doc, m.id, 1, { tag: 'MediaPlayer' });
-  };
-
-  const handleVideoClick = () => {
-    if (!videoRef.current) return;
-    if (videoRef.current.paused) {
-      videoRef.current.play();
-    } else {
-      videoRef.current.pause();
-    }
   };
 
   let cls = 'MessageBubble MessageBubble_media';
@@ -111,22 +101,17 @@ export function MediaPlayer(props: MediaPlayerProps) {
       <div class="tgui-media-container" style={containerStyle}>
         {url ? (
           <>
-          <video
-            ref={videoRef}
-            class="tgui-media-video"
+          <VideoPlayer
             src={url}
-            controls
-            onClick={handleVideoClick}
-            onLoadedData={() => {
-              const v = videoRef.current;
-              if (v && v.paused) {
-                v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
-              }
-            }}
-            onError={(e: any) => {
-              const el = e.target as HTMLVideoElement;
-              const mc = el?.error?.message || 'unknown';
-              log.error('[MediaPlayer] video error code:', el?.error?.code, 'msg:', mc, 'src:', el?.src?.slice(0, 60));
+            allowMutedFallback
+            preload="auto"
+            showControls
+            showVolume
+            className="tgui-media-video"
+            onPlaybackFailed={(reason: string) => {
+              log.error('[MediaPlayer] video failed reason=' + reason + ' messageId=' + m.id + ' src=' + String(url).slice(0, 60));
+              try { window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: m.id, documentId: doc?.id } })); } catch {}
+              requestDocument(doc, m.id, 2, { tag: 'MediaPlayer' });
             }}
           />
           <MediaSourceBadge source={cacheSource || UNKNOWN_SOURCE} />
@@ -143,12 +128,7 @@ export function MediaPlayer(props: MediaPlayerProps) {
               </div>
             )}
             {isLoading ? (
-              <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,0.4)">
-                <div style="width:60%;height:4px;background:rgba(255,255,255,0.3);border-radius:2px;overflow:hidden">
-                  <div style={`width:${progress}%;height:100%;background:#fff;border-radius:2px;transition:width 0.3s`}></div>
-                </div>
-                <span style="color:#fff;font-size:12px;margin-top:6px">{progress}%</span>
-              </div>
+              <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
             ) : (
               <div class="tgui-media-play-overlay">
                 <svg width="48" height="48" viewBox="0 0 24 24" fill="currentColor">

@@ -273,6 +273,11 @@ export function orderStoryVideoDocuments(media: any, canPlay: (codec: string) =>
   };
   return docs
     .map((doc, index) => ({ doc, index, rank: rank(doc), size: typeof doc?.size === 'number' && doc.size > 0 ? doc.size : Infinity }))
-    .sort((a, b) => (a.rank - b.rank) || (a.size === b.size ? 0 : a.size < b.size ? -1 : 1) || (a.index - b.index))
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      if (a.rank > 0 && a.index !== b.index) return b.index - a.index;
+      if (a.size !== b.size) return a.size < b.size ? -1 : 1;
+      return a.index - b.index;
+    })
     .map((entry) => entry.doc);
 }

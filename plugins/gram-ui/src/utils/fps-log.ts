@@ -8,6 +8,7 @@ let winStart = 0;
 let frames = 0;
 let maxGap = 0;
 let longInWin = 0;
+let longestTask = 0;
 let lowSince = 0;
 let switchUntil = 0;
 let switchLastLog = 0;
@@ -45,6 +46,7 @@ function startWindow(): void {
   frames = 0;
   maxGap = 0;
   longInWin = 0;
+  longestTask = 0;
 }
 
 function onFrame(ts: number): void {
@@ -69,7 +71,7 @@ function onFrame(ts: number): void {
 
   if (fps < 40) {
     if (!lowSince) lowSince = ts;
-    log.warn('LOW fps=' + fps.toFixed(0) + ' gap=' + Math.round(maxGap) + 'ms long=' + longInWin + ' during=' + Math.round((ts - lowSince) / 1000) + 's ' + diag());
+    log.warn('LOW fps=' + fps.toFixed(0) + ' gap=' + Math.round(maxGap) + 'ms long=' + longInWin + ' longest=' + Math.round(longestTask) + 'ms during=' + Math.round((ts - lowSince) / 1000) + 's ' + diag());
   } else {
     lowSince = 0;
   }
@@ -105,7 +107,11 @@ export function startFpsLogging(): void {
   if (typeof PerformanceObserver !== 'undefined') {
     try {
       const obs = new PerformanceObserver((list) => {
-        longInWin += list.getEntries().length;
+        const entries = list.getEntries();
+        longInWin += entries.length;
+        for (const entry of entries) {
+          if (entry.duration > longestTask) longestTask = entry.duration;
+        }
       });
       obs.observe({ entryTypes: ['longtask'] });
     } catch {}

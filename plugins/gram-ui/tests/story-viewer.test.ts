@@ -9,6 +9,7 @@ import { reducer, defaultState } from '../dist/state.js';
 import { StoryViewer } from '../dist/components/story-viewer.js';
 import { Shimmer } from '../dist/primitives/shimmer.js';
 import { storiesFromAllStories } from '../dist/components/stories-utils.js';
+import { initHevcWasm } from '@ton-ai/hevc';
 
 const RAW = {
   _: 'stories.allStories',
@@ -93,6 +94,12 @@ function fillRatio(container: HTMLElement, segIndex: number): number {
   if (!el) return -1;
   const m = /scaleX\(([\d.]+)\)/.exec(el.getAttribute('style') || '');
   return m ? parseFloat(m[1]) : -1;
+}
+
+function markVideoPlaying(video: HTMLVideoElement, time = 1): void {
+  Object.defineProperty(video, 'paused', { value: false, configurable: true });
+  Object.defineProperty(video, 'readyState', { value: 4, configurable: true });
+  Object.defineProperty(video, 'currentTime', { value: time, configurable: true });
 }
 
 describe('StoryViewer media requests', () => {
@@ -235,10 +242,51 @@ describe('StoryViewer media requests', () => {
     await new Promise((r) => setTimeout(r, 350));
     expect(container.querySelector('.StoryViewer_is-buffering')).not.toBeNull();
     expect(fillRatio(container, 1)).toBe(0);
+    markVideoPlaying(video!);
     video!.dispatchEvent(new Event('canplay'));
     video!.dispatchEvent(new Event('loadeddata'));
     await new Promise((r) => setTimeout(r, 350));
     expect(container.querySelector('.StoryViewer_is-buffering')).toBeNull();
+    expect(fillRatio(container, 1)).toBeGreaterThan(0);
+    container.remove();
+  });
+
+  test('a waiting event does not freeze the progress bar when the video keeps advancing', async () => {
+    const { container, dispatchRef } = mountViewer(1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement | null;
+    expect(video).not.toBeNull();
+    markVideoPlaying(video!, 0.5);
+    video!.dispatchEvent(new Event('canplay'));
+    video!.dispatchEvent(new Event('loadeddata'));
+    await new Promise((r) => setTimeout(r, 300));
+    const before = fillRatio(container, 1);
+    expect(before).toBeGreaterThan(0);
+    video!.dispatchEvent(new Event('waiting'));
+    await new Promise((r) => setTimeout(r, 250));
+    const frozen = fillRatio(container, 1);
+    Object.defineProperty(video!, 'currentTime', { value: 3, configurable: true });
+    video!.dispatchEvent(new Event('timeupdate'));
+    await new Promise((r) => setTimeout(r, 350));
+    expect(fillRatio(container, 1)).toBeGreaterThan(frozen);
+    container.remove();
+  });
+
+  test('progress does not run ahead while the video element is not playing', async () => {
+    const { container, dispatchRef } = mountViewer(1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement | null;
+    expect(video).not.toBeNull();
+    video!.dispatchEvent(new Event('canplay'));
+    video!.dispatchEvent(new Event('loadeddata'));
+    await new Promise((r) => setTimeout(r, 400));
+    expect(fillRatio(container, 1)).toBe(0);
+    markVideoPlaying(video!, 2);
+    await new Promise((r) => setTimeout(r, 350));
     expect(fillRatio(container, 1)).toBeGreaterThan(0);
     container.remove();
   });
@@ -257,27 +305,36 @@ describe('StoryViewer media requests', () => {
     container.remove();
   });
 
-  test('video download failure with failed refresh ends in the placeholder instead of eternal buffering', async () => {
+  test('video playback failure ends in the placeholder instead of eternal buffering', async () => {
     const callbacks = {
       downloadStoryMedia: async () => { throw new Error('download failed'); },
-      refreshStoryMedia: async () => { throw new Error('refresh failed'); },
     };
-    const { container } = mountViewer(1, callbacks);
-    await new Promise((r) => setTimeout(r, 120));
+    const { container, dispatchRef } = mountViewer(1, callbacks);
+    await new Promise((r) => setTimeout(r, 50));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+    await new Promise((r) => setTimeout(r, 50));
+    let video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 50));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:whole-file' });
+    await new Promise((r) => setTimeout(r, 50));
+    video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    video.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 80));
     expect(container.querySelector('.StoryViewer_is-buffering')).toBeNull();
     expect(container.querySelector('video.StoryViewer__media')).toBeNull();
     expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
     container.remove();
   });
 
-  test('video download marks the rail pending flag and clears it when settled', async () => {
-    const callbacks = {
-      downloadStoryMedia: async () => ({ unsupported: true, codec: 'hvc1' }),
-    };
-    const { container, stateRef } = mountViewer(1, callbacks);
-    await new Promise((r) => setTimeout(r, 120));
+  test('video request marks the rail pending flag and clears it when the url arrives', async () => {
+    const { container, dispatchRef, stateRef } = mountViewer(1, {});
+    await new Promise((r) => setTimeout(r, 50));
+    expect(stateRef.current.storyMediaPending['story:user_111:7']).toBe(true);
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+    await new Promise((r) => setTimeout(r, 50));
     expect(stateRef.current.storyMediaPending['story:user_111:7']).toBeUndefined();
-    expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
     container.remove();
   });
 
@@ -437,8 +494,7 @@ describe('StoryViewer media requests', () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(container.querySelector('.StoryViewer')).not.toBeNull();
     expect(container.querySelector('.StoryViewer_is-buffering')).not.toBeNull();
-    expect(container.querySelector('.StoryViewer__placeholder .Shimmer')).not.toBeNull();
-    expect(container.querySelector('.StoryViewer .Spinner')).toBeNull();
+    expect(container.querySelector('.StoryViewer__placeholder .Spinner')).not.toBeNull();
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_PHOTO', messageId: 'story:user_111:3', sizeType: 'x', url: 'blob:story-photo' });
     await new Promise((r) => setTimeout(r, 50));
     expect(container.querySelector('.StoryViewer_is-buffering')).toBeNull();
@@ -476,12 +532,12 @@ describe('StoryViewer media requests', () => {
     expect(preview).not.toBeNull();
     expect(preview!.getAttribute('src')).toBe('blob:thumb');
     expect(container.querySelector('.StoryViewer_is-buffering')).not.toBeNull();
-    expect(container.querySelector('.StoryViewer .Shimmer')).not.toBeNull();
+    expect(container.querySelector('.StoryViewer__buffering .Spinner')).not.toBeNull();
     expect(fillRatio(container, 0)).toBe(0);
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_PHOTO', messageId: 'story:user_111:3', sizeType: 'x', url: 'blob:big' });
     await new Promise((r) => setTimeout(r, 50));
     expect(container.querySelector('.StoryViewer_is-buffering')).toBeNull();
-    expect(container.querySelector('.StoryViewer .Shimmer')).toBeNull();
+    expect(container.querySelector('.StoryViewer__buffering')).toBeNull();
     expect(container.querySelector('img.StoryViewer__media:not(.StoryViewer__preview)')!.getAttribute('src')).toBe('blob:big');
     window.removeEventListener('tg-download-photo', onPhoto);
     container.remove();
@@ -508,13 +564,12 @@ describe('StoryViewer media requests', () => {
     }
   });
 
-  test('buffering video shows only the shimmer wave overlay until canplay', async () => {
+  test('buffering video shows the ordinary spinner overlay until canplay', async () => {
     const { container, dispatchRef } = mountViewer(1);
     await new Promise((r) => setTimeout(r, 50));
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
     await new Promise((r) => setTimeout(r, 50));
-    expect(container.querySelector('.StoryViewer__buffering .Shimmer')).not.toBeNull();
-    expect(container.querySelector('.StoryViewer .Spinner')).toBeNull();
+    expect(container.querySelector('.StoryViewer__buffering .Spinner')).not.toBeNull();
     const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
     video.dispatchEvent(new Event('canplay'));
     await new Promise((r) => setTimeout(r, 50));
@@ -625,9 +680,17 @@ describe('StoryViewer media requests', () => {
     };
     const { container, dispatchRef } = mountViewer(1, callbacks);
     await new Promise((r) => setTimeout(r, 50));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+    await new Promise((r) => setTimeout(r, 50));
+    let video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 50));
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
     await new Promise((r) => setTimeout(r, 50));
-    expect(container.querySelector('video.StoryViewer__media')).not.toBeNull();
+    video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    video.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 50));
     dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 0 } });
     await new Promise((r) => setTimeout(r, 30));
     dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 1 } });
@@ -716,25 +779,66 @@ describe('StoryViewer media requests', () => {
     }
   });
 
-  test('video streams through the story stream url when the callback is available', async () => {
-    const seen: any[] = [];
-    const onDoc = (e: Event) => seen.push((e as CustomEvent).detail);
+  test('stream error blacklists the document and re-requests through the router, then falls back', async () => {
+    let api: any = null;
+    const downloadCalls: any[] = [];
+    const requests: any[] = [];
+    const failures: any[] = [];
+    const onDoc = (e: Event) => requests.push((e as CustomEvent).detail);
+    const onFailed = (e: Event) => failures.push((e as CustomEvent).detail);
     window.addEventListener('tg-download-document', onDoc);
-    let mediaCalls = 0;
+    window.addEventListener('tg-media-stream-failed', onFailed);
     const callbacks = {
-      storyVideoStreamUrl: () => '/media/stream/story%3Auser_111%3A7%3A999',
-      downloadStoryMedia: async () => {
-        mediaCalls += 1;
+      downloadStoryMedia: async (media: any, key: string) => {
+        downloadCalls.push([media, key]);
+        api.dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: key, url: 'blob:whole-file' });
         return {};
       },
     };
-    const { container, stateRef } = mountViewer(1, callbacks);
+    api = mountViewer(1, callbacks);
+    const { container } = api;
     await new Promise((r) => setTimeout(r, 80));
+    expect(requests.find((d) => d && d.messageId === 'story:user_111:7')).toBeTruthy();
+    api.dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+    await new Promise((r) => setTimeout(r, 50));
+    let video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    expect(video.getAttribute('src')).toBe('/media/stream/token');
+    const requestCountAfterMount = requests.length;
+    video.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(failures.length).toBe(1);
+    expect(failures[0].documentId).toBe('d1');
+    expect(requests.length).toBe(requestCountAfterMount + 1);
+    expect(downloadCalls.length).toBe(0);
+    api.dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:whole-file' });
+    await new Promise((r) => setTimeout(r, 50));
+    video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video.getAttribute('src')).toBe('blob:whole-file');
+    video.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(downloadCalls.length).toBe(1);
+    expect(container.querySelector('video.StoryViewer__media')!.getAttribute('src')).toBe('blob:whole-file');
+    window.removeEventListener('tg-download-document', onDoc);
+    window.removeEventListener('tg-media-stream-failed', onFailed);
+    container.remove();
+  });
+
+  test('video requests through the shared media router like chats', async () => {
+    const seen: any[] = [];
+    const onDoc = (e: Event) => seen.push((e as CustomEvent).detail);
+    window.addEventListener('tg-download-document', onDoc);
+    const { container, dispatchRef, stateRef } = mountViewer(1, {});
+    await new Promise((r) => setTimeout(r, 80));
+    const req = seen.find((d) => d && d.messageId === 'story:user_111:7');
+    expect(req).toBeTruthy();
+    expect(req.document?.id).toBe('d1');
+    expect(req.priority).toBe(32);
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/story%3Auser_111%3A7%3Ad1' });
+    await new Promise((r) => setTimeout(r, 50));
     const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
     expect(video).not.toBeNull();
-    expect(video.getAttribute('src')).toBe('/media/stream/story%3Auser_111%3A7%3A999');
-    expect(seen.find((d) => d && d.messageId === 'story:user_111:7')).toBeUndefined();
-    expect(mediaCalls).toBe(0);
+    expect(video.getAttribute('src')).toContain('/media/stream/');
     video.dispatchEvent(new Event('canplay'));
     await new Promise((r) => setTimeout(r, 50));
     expect(stateRef.current.storyMediaPending['story:user_111:7']).toBeUndefined();
@@ -789,6 +893,153 @@ describe('StoryViewer media requests', () => {
       jest.useRealTimers();
     }
   });
+
+  test('video poster covers the frame until the first frame is presented', async () => {
+    const { container, dispatchRef } = mountViewer(1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT_THUMB', messageId: 'story:user_111:7', thumbType: 'w', url: 'blob:story-poster' });
+    await new Promise((r) => setTimeout(r, 80));
+    const poster = container.querySelector('img.VideoPlayer__posterImg');
+    expect(poster).not.toBeNull();
+    expect(poster!.getAttribute('src')).toBe('blob:story-poster');
+    expect(poster!.getAttribute('style') || '').toContain('opacity:1');
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(poster!.getAttribute('style') || '').toContain('opacity:0');
+    container.remove();
+  });
+
+  test('a video that plays without presenting a frame is marked broken', async () => {
+    jest.useFakeTimers();
+    const proto = HTMLVideoElement.prototype as any;
+    const originalFrame = proto.requestVideoFrameCallback;
+    const originalCancel = proto.cancelVideoFrameCallback;
+    proto.requestVideoFrameCallback = () => 1;
+    proto.cancelVideoFrameCallback = () => {};
+    try {
+      const { container, dispatchRef } = mountViewer(1);
+      dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+      jest.advanceTimersByTime(100);
+      const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+      expect(video).not.toBeNull();
+      markVideoPlaying(video, 1);
+      jest.advanceTimersByTime(2600);
+      expect(container.querySelector('video.StoryViewer__media')).toBeNull();
+      expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
+      container.remove();
+    } finally {
+      if (originalFrame === undefined) delete proto.requestVideoFrameCallback;
+      else proto.requestVideoFrameCallback = originalFrame;
+      if (originalCancel === undefined) delete proto.cancelVideoFrameCallback;
+      else proto.cancelVideoFrameCallback = originalCancel;
+      jest.useRealTimers();
+    }
+  });
+
+  test('a video with no picture dimension goes through candidate/fallback recovery, not straight to poster', async () => {
+    const downloadCalls: any[] = [];
+    const callbacks = {
+      downloadStoryMedia: async (_media: any, key: string) => {
+        downloadCalls.push(key);
+        return { unsupported: true, codec: 'hvc1' };
+      },
+    };
+    const { container, dispatchRef } = mountViewer(1, callbacks);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    Object.defineProperty(video, 'videoWidth', { value: 0, configurable: true });
+    Object.defineProperty(video, 'videoHeight', { value: 0, configurable: true });
+    Object.defineProperty(video, 'duration', { value: 9, configurable: true });
+    video.dispatchEvent(new Event('loadedmetadata'));
+    await new Promise((r) => setTimeout(r, 120));
+    expect(downloadCalls.length).toBe(1);
+    expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
+    container.remove();
+  });
+
+  test('switching slides closes the previous story stream', async () => {
+    const closes: any[] = [];
+    const onClose = (e: Event) => closes.push((e as CustomEvent).detail);
+    window.addEventListener('tg-media-stream-close', onClose);
+    try {
+      const { container, dispatchRef } = mountViewer(1, {});
+      await new Promise((r) => setTimeout(r, 50));
+      dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(container.querySelector('video.StoryViewer__media')).not.toBeNull();
+      dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 0 } });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(closes).toContainEqual({ messageId: 'story:user_111:7', documentId: 'd1' });
+      container.remove();
+    } finally {
+      window.removeEventListener('tg-media-stream-close', onClose);
+    }
+  });
+
+  test('a stream that presents no frame switches to the next candidate document', async () => {
+    jest.useFakeTimers();
+    const proto = HTMLVideoElement.prototype as any;
+    const originalFrame = proto.requestVideoFrameCallback;
+    const originalCancel = proto.cancelVideoFrameCallback;
+    proto.requestVideoFrameCallback = () => 1;
+    proto.cancelVideoFrameCallback = () => {};
+    const requests: any[] = [];
+    const onDoc = (e: Event) => requests.push((e as CustomEvent).detail);
+    window.addEventListener('tg-download-document', onDoc);
+    try {
+      const raw = {
+        _: 'stories.allStories',
+        peer_stories: [{
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 111 },
+          max_read_id: 0,
+          stories: [{
+            _: 'storyItem',
+            id: 7,
+            date: 700,
+            media: {
+              _: 'messageMediaDocument',
+              document: { id: 'main', mime_type: 'video/mp4', size: 5000, attributes: [{ _: 'documentAttributeVideo', duration: 9 }] },
+              alt_documents: [{ id: 'alt', mime_type: 'video/mp4', size: 4000, attributes: [{ _: 'documentAttributeVideo', duration: 9 }] }],
+            },
+          }],
+        }],
+        users: [{ id: 111, first_name: 'Anna', access_hash: 4242 }],
+        chats: [],
+      };
+      const { container, dispatchRef } = mountViewerRaw(raw, 0);
+      jest.advanceTimersByTime(100);
+      const firstReq = requests.find((d) => d && d.messageId === 'story:user_111:7');
+      expect(firstReq?.document?.id).toBe('alt');
+      dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/alt' });
+      jest.advanceTimersByTime(100);
+      let video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement | null;
+      expect(video).not.toBeNull();
+      expect(video!.getAttribute('src')).toContain('alt');
+      markVideoPlaying(video!, 1);
+      jest.advanceTimersByTime(2600);
+      const lastReq = requests.filter((d) => d && d.messageId === 'story:user_111:7').pop();
+      expect(lastReq?.document?.id).toBe('main');
+      dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/main' });
+      jest.advanceTimersByTime(100);
+      video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement | null;
+      expect(video).not.toBeNull();
+      expect(video!.getAttribute('src')).toContain('main');
+      container.remove();
+    } finally {
+      window.removeEventListener('tg-download-document', onDoc);
+      if (originalFrame === undefined) delete proto.requestVideoFrameCallback;
+      else proto.requestVideoFrameCallback = originalFrame;
+      if (originalCancel === undefined) delete proto.cancelVideoFrameCallback;
+      else proto.cancelVideoFrameCallback = originalCancel;
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('story chrome css', () => {
@@ -825,6 +1076,86 @@ describe('story chrome css', () => {
     expect(el).not.toBeNull();
     expect(el!.className).toContain('Shimmer_bright');
     expect(el!.getAttribute('aria-hidden')).toBe('true');
+    container.remove();
+  });
+});
+
+
+describe('StoryViewer HEVC fallback', () => {
+  const sleep = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+  const mockFetch = (impl: () => Promise<any>) => { (global as any).fetch = impl; };
+
+  beforeAll(async () => {
+    const wasm = readFileSync(join(process.cwd(), 'plugins/hevc/src/rust/wasm/hevc_wasm.wasm'));
+    await initHevcWasm(wasm);
+  });
+
+  test('an unsupported HEVC story switches to the wasm canvas player', async () => {
+    mockFetch(() => new Promise(() => {}));
+    const calls: string[] = [];
+    const { container, dispatchRef } = mountViewer(1, {
+      downloadStoryMedia: async (_media: any, key: string) => {
+        calls.push(key);
+        return { unsupported: true, codec: 'hvc1', hevc: true };
+      },
+    });
+    await sleep();
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:hevc' });
+    await sleep();
+    const video = container.querySelector('.StoryViewer__stage video') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    await sleep();
+    expect(calls).toContain('story:user_111:7');
+    expect(container.querySelector('.StoryViewer__hevcAudio')).not.toBeNull();
+    expect(container.querySelector('.StoryViewer__hevcCanvas')).not.toBeNull();
+    container.remove();
+  });
+
+  test('an HEVC-only story loads the decoder on demand and streams the media url', async () => {
+    mockFetch(() => new Promise(() => {}));
+    const downloads: any[] = [];
+    const onDoc = (e: Event) => downloads.push((e as CustomEvent).detail);
+    window.addEventListener('tg-download-document', onDoc);
+    let ensured = 0;
+    const wholeFile: string[] = [];
+    const raw = JSON.parse(JSON.stringify(RAW));
+    raw.peer_stories[0].stories[1].media.document.attributes = [{ _: 'documentAttributeVideo', duration: 9, video_codec: 'hevc' }];
+    const { container, stateRef } = mountViewerRaw(raw, 1, {
+      ensureHevcDecoder: async () => {
+        ensured += 1;
+        return true;
+      },
+      storyVideoStreamUrl: () => 'http://localhost:8080/media/stream/story:user_111:7',
+      downloadStoryMedia: async (_media: any, key: string) => {
+        wholeFile.push(key);
+        return { unsupported: true, codec: 'hvc1', hevc: true };
+      },
+    });
+    await sleep(80);
+    expect(ensured).toBe(1);
+    expect(wholeFile).toHaveLength(0);
+    expect(downloads.filter((d) => d && d.messageId === 'story:user_111:7')).toHaveLength(0);
+    expect(stateRef.current.documentUrls['story:user_111:7']).toBe('http://localhost:8080/media/stream/story:user_111:7');
+    expect(container.querySelector('.StoryViewer__hevcCanvas')).not.toBeNull();
+    window.removeEventListener('tg-download-document', onDoc);
+    container.remove();
+  });
+
+  test('a failing decoder falls back to the placeholder instead of a black screen', async () => {
+    mockFetch(() => Promise.reject(new Error('offline test')));
+    const { container, dispatchRef } = mountViewer(1, {
+      downloadStoryMedia: async () => ({ unsupported: true, codec: 'hvc1', hevc: true }),
+    });
+    await sleep();
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:hevc' });
+    await sleep();
+    const video = container.querySelector('.StoryViewer__stage video') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    await sleep();
+    expect(container.querySelector('.StoryViewer__hevcCanvas')).toBeNull();
+    expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
     container.remove();
   });
 });

@@ -40,4 +40,24 @@ describe('video fullscreen', () => {
         expect(seen[0].m).toBe(msg);
         document.body.removeChild(container);
     });
+
+    test('chat video starts with sound on', async () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const Probe: any = () => h(VideoMessage as any, {
+            m: msg,
+            timeStr: '12:00',
+            out: false,
+            status: 'sent',
+            documentUrls: { 201: 'blob:vid1' },
+        });
+        render(Probe, container);
+        await new Promise((r) => setTimeout(r, 50));
+        const video = container.querySelector('video') as HTMLVideoElement | null;
+        expect(video).not.toBeNull();
+        expect(video!.muted).toBe(false);
+        expect(video!.volume).toBe(1);
+        expect(container.querySelector('.video-message__frame')!.getAttribute('data-muted')).toBe('false');
+        document.body.removeChild(container);
+    });
 });

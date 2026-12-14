@@ -23,31 +23,18 @@ function mountFresh(progress: number): HTMLElement {
     return container;
 }
 
-async function pctText(c: HTMLElement, want: string): Promise<string> {
-    const t0 = Date.now();
-    let text = '';
-    while (Date.now() - t0 < 2000) {
-        await new Promise((r) => setTimeout(r, 50));
-        const el = c.querySelector('[data-role="loading-pct"]');
-        text = el ? (el.textContent || '') : '';
-        if (text === want) return text;
-    }
-    return text;
-}
-
-describe('video loader percent', () => {
-    test('ticks to target instead of jumping', async () => {
+describe('video loader', () => {
+    test('shows the ordinary spinner while the document loads', async () => {
         const c = mountFresh(30);
-        expect(await pctText(c, '30%')).toBe('30%');
+        await new Promise((r) => setTimeout(r, 50));
+        expect(c.querySelector('.VideoPlayer__loader .Spinner')).not.toBeNull();
+        c.remove();
     });
 
-    test('animations off jumps straight to target', async () => {
-        (document.documentElement as any).dataset.animations = 'off';
-        try {
-            const c = mountFresh(70);
-            expect(await pctText(c, '70%')).toBe('70%');
-        } finally {
-            (document.documentElement as any).dataset.animations = 'on';
-        }
+    test('spinner also shows at zero progress', async () => {
+        const c = mountFresh(0);
+        await new Promise((r) => setTimeout(r, 50));
+        expect(c.querySelector('.VideoPlayer__loader .Spinner')).not.toBeNull();
+        c.remove();
     });
 });

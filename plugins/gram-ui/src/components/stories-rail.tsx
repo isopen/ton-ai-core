@@ -6,9 +6,11 @@ import type { AppState } from '../types.js';
 import type { Dispatch } from '../state.js';
 import { buildPeerBlurThumb, getInitials, getPeerName, peerKeyOf } from '../utils.js';
 import { firstUnseenIndex, isEntryUnseen, storyKey, storyMediaKind, storyPhotoUrl } from './stories-utils.js';
-import { requestPhoto } from './media-source.js';
+import { requestPhoto, warmStoryStreamUrl } from './media-source.js';
 
-export function StoriesRail({ state, dispatch }: { state: AppState; dispatch: Dispatch }) {
+const warmedRailStreams = new Set<string>();
+
+export function StoriesRail({ state, dispatch, storyVideoStreamUrl }: { state: AppState; dispatch: Dispatch; storyVideoStreamUrl?: (media: any, key: string, candidateIndex?: number) => string | null }) {
   const visibleStories = state.stories.filter((entry) => !entry.hidden);
   if (state.sidebarCollapsed || visibleStories.length === 0) return null;
   const onWheel = (e: any) => {
@@ -27,10 +29,19 @@ export function StoriesRail({ state, dispatch }: { state: AppState; dispatch: Di
   };
   const prefetchFirstStory = (key: string, entry: (typeof visibleStories)[number]) => {
     const item = entry.stories[firstUnseenIndex(entry)];
-    if (!item || storyMediaKind(item) !== 'photo') return;
-    const photo = item.media?.photo;
-    if (!photo || photo.failed === true || storyPhotoUrl(photo)) return;
-    requestPhoto(photo, storyKey(key, item.id), { largest: true, ctx: 'story', tag: 'Story', priority: 16 });
+    if (!item) return;
+    const itemKey = storyKey(key, item.id);
+    const kind = storyMediaKind(item);
+    if (kind === 'photo') {
+      const photo = item.media?.photo;
+      if (!photo || photo.failed === true || storyPhotoUrl(photo)) return;
+      requestPhoto(photo, itemKey, { largest: true, ctx: 'story', tag: 'Story', priority: 16 });
+      return;
+    }
+    if (kind === 'video' && storyVideoStreamUrl) {
+      const stream = storyVideoStreamUrl(item.media, itemKey) || '';
+      if (stream) warmStoryStreamUrl(stream, warmedRailStreams);
+    }
   };
   return (
     <div class="StoriesRail" role="region" aria-label={t(S.STORIES_LABEL)}>

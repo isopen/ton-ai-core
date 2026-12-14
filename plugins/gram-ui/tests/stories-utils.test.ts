@@ -347,7 +347,13 @@ describe('media helpers', () => {
     expect(orderStoryVideoDocuments({ document: h264, alt_documents: [hevc] }, canPlayH264).map((d) => d.id)).toEqual(['h264', 'hevc']);
     const unknown = { id: 'unknown' };
     expect(orderStoryVideoDocuments({ document: unknown, alt_documents: [hevc] }, canPlayH264).map((d) => d.id)).toEqual(['unknown', 'hevc']);
-    expect(orderStoryVideoDocuments({ document: hevc, alt_documents: [h264] }, () => false).map((d) => d.id)).toEqual(['hevc', 'h264']);
+    expect(orderStoryVideoDocuments({ document: hevc, alt_documents: [h264] }, () => false).map((d) => d.id)).toEqual(['h264', 'hevc']);
+  });
+
+  test('orderStoryVideoDocuments prefers the alt document when both codecs are unknown', () => {
+    const main = { id: 'main', size: 1000 };
+    const alt = { id: 'alt', size: 9000 };
+    expect(orderStoryVideoDocuments({ document: main, alt_documents: [alt] }, () => false).map((d) => d.id)).toEqual(['alt', 'main']);
   });
 
   test('orderStoryVideoDocuments with unknown codecs tries the smaller document first', () => {

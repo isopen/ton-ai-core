@@ -5,6 +5,8 @@ import { MediaCaption } from './media-caption.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE } from './emoji-source.js';
 import { requestDocument, requestDocumentThumb } from './media-source.js';
+import { VideoPlayer } from './video-player.js';
+import { Spinner } from '../primitives/spinner.js';
 import { useDocProgress, useDocSource, useDocSourcesMap } from '../doc-state.js';
 import type { MediaViewerItem } from './media-viewer.js';
 
@@ -19,49 +21,6 @@ function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
 
-function PosterThumb() {
-  return (
-    <div class="video-message__thumb video-message__poster-blur" aria-hidden="true" />
-  );
-}
-
-function IconPlay(props: { cls?: string }) {
-  return (
-    <svg class={'icon icon-play' + (props.cls ? ' ' + props.cls : '')} width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-      <polygon points="8,5 19,12 8,19"/>
-    </svg>
-  );
-}
-function IconPause() {
-  return (
-    <svg class="icon icon-pause" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-      <rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>
-    </svg>
-  );
-}
-function IconWarning() {
-  return (
-    <svg class="icon icon-warning" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-      <rect x="11" y="5" width="2" height="9" rx="1"/><rect x="11" y="16.5" width="2" height="2" rx="1"/>
-    </svg>
-  );
-}
-function IconVolume() {
-  return (
-    <svg class="icon icon-volume" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-      <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/>
-      <path d="M16.2 8.6c1.4.9 2.3 2.5 2.3 4.2s-.9 3.3-2.3 4.2"/><path d="M18.6 6.3c2.2 1.4 3.6 3.9 3.6 6.6s-1.4 5.2-3.6 6.6"/>
-    </svg>
-  );
-}
-function IconMute() {
-  return (
-    <svg class="icon icon-mute" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-      <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/>
-      <path d="M15.2 9.2l6 6M21.2 9.2l-6 6"/>
-    </svg>
-  );
-}
 function IconDownload() {
   return (
     <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -73,13 +32,6 @@ function IconMore() {
   return (
     <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
       <circle cx="12" cy="5.5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="18.5" r="1.8"/>
-    </svg>
-  );
-}
-function IconFullscreen() {
-  return (
-    <svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>
     </svg>
   );
 }
@@ -128,12 +80,13 @@ export function VideoMessage(props: VideoMessageProps) {
   const rafRef = useRef<number | null>(null);
   const playingRef = useRef(false);
   const wasLoadingRef = useRef(false);
+  const pendingSeekRef = useRef<number | null>(null);
   const autoPlayFlagRef = useRef(false);
+  const failedUrlRef = useRef('');
   const lastStepAtRef = useRef(0);
 
   const [inView, setInView] = useState(true);
   const [isHover, setIsHover] = useState(false);
-  const [volHover, setVolHover] = useState(false);
   const inViewRef = useRef(true);
   useEffect(() => {
     const el = frameRef.current;
@@ -185,11 +138,10 @@ export function VideoMessage(props: VideoMessageProps) {
       }
     };
   }, [lpct]);
-  const [muted, setMuted] = useState(true);
-  const [videoMuted, setVideoMuted] = useState(true);
-  const [volume, setVolume] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [videoMuted, setVideoMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
   const prevVolumeRef = useRef(0);
-  const [forceAutoplay, setForceAutoplay] = useState(false);
 
   const doc = m.media?.document;
   const url = documentUrls[m.id] || '';
@@ -208,6 +160,25 @@ export function VideoMessage(props: VideoMessageProps) {
   const thumb = buildDocumentThumb(doc);
 
   const thumbReqSentRef = useRef(false);
+  const streamDocRef = useRef<any>(null);
+  if (url && url.startsWith('/media/stream/')) streamDocRef.current = doc;
+  useEffect(() => {
+    failedUrlRef.current = '';
+    setMediaDuration(0);
+    pendingSeekRef.current = null;
+    setLoaded(false);
+    if (url && url.startsWith('/media/stream/')) {
+      try { window.dispatchEvent(new CustomEvent('tg-media-stream-warm', { detail: { document: doc, messageId: m.id } })); } catch {}
+    }
+  }, [url]);
+
+  useEffect(() => () => {
+    const d = streamDocRef.current;
+    if (d?.id != null) {
+      try { window.dispatchEvent(new CustomEvent('tg-media-stream-close', { detail: { messageId: m.id, documentId: d.id } })); } catch {}
+    }
+  }, []);
+
   useEffect(() => {
     if (thumb && !thumb.url && doc?.video_thumbs?.length && m.id && !thumbReqSentRef.current) {
       thumbReqSentRef.current = true;
@@ -217,14 +188,12 @@ export function VideoMessage(props: VideoMessageProps) {
     }
   }, [thumb?.url]);
 
-  const durLabel = fmt(duration);
-  const pct = duration > 0 ? (ct / duration) * 100 : 0;
+  const [mediaDuration, setMediaDuration] = useState(0);
+  const dur = mediaDuration > 0 ? mediaDuration : duration;
+  const durLabel = fmt(dur);
+  const pct = dur > 0 ? clamp((ct / dur) * 100, 0, 100) : 0;
   const isRealVideo = !!url;
   const [loaded, setLoaded] = useState(false);
-
-  const onTimeUpdate = useCallback(() => {
-    if (videoRef.current) setCt(videoRef.current.currentTime);
-  }, []);
 
   const startRaf = useCallback(() => {
     const data = { t0: null as number | null };
@@ -249,15 +218,7 @@ export function VideoMessage(props: VideoMessageProps) {
   const play = useCallback(() => {
     playingRef.current = true;
     setUiState('playing');
-    if (isRealVideo) {
-      const v = videoRef.current;
-      if (v) {
-        v.muted = videoMuted;
-        v.volume = volume;
-        v.play().catch(() => {});
-        return;
-      }
-    }
+    if (isRealVideo) return;
     lastStepAtRef.current = 0;
     startRaf();
   }, [isRealVideo, duration, startRaf, videoMuted, volume]);
@@ -266,7 +227,6 @@ export function VideoMessage(props: VideoMessageProps) {
     playingRef.current = false;
     setUiState('ready');
     if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null; }
-    if (isRealVideo) videoRef.current?.pause();
   }, [isRealVideo]);
 
   useEffect(() => {
@@ -293,7 +253,6 @@ export function VideoMessage(props: VideoMessageProps) {
 
   useEffect(() => {
     if (inView && autoPlayFlagRef.current && !playingRef.current && url) {
-      setForceAutoplay(true);
       setUiState('playing');
       playingRef.current = true;
     }
@@ -315,59 +274,69 @@ export function VideoMessage(props: VideoMessageProps) {
     if (wasLoadingRef.current) {
       wasLoadingRef.current = false;
       autoPlayFlagRef.current = true;
-      setVideoMuted(true);
       setLoaded(true);
       if (inView) {
-        setForceAutoplay(true);
         setUiState('playing');
         playingRef.current = true;
       } else {
         setUiState('ready');
       }
-    } else if (!playingRef.current) {
+    } else if (playingRef.current) {
+      setUiState('playing');
+    } else if (autoPlayFlagRef.current && inView) {
+      setUiState('playing');
+      playingRef.current = true;
+    } else {
       setUiState('ready');
     }
   }, [url, progress, inView]);
 
-  const onErr = () => setUiState('error');
+  const onErr = () => {
+    if (failedUrlRef.current === url) return;
+    failedUrlRef.current = url;
+    try { window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: m.id, documentId: doc?.id } })); } catch {}
+    setLoaded(false);
+    setUiState('error');
+    requestDocument(doc, m.id, 2, { tag: 'VideoMessage' });
+  };
   const onReady = () => {
     setLoaded(true);
     if (playingRef.current) {
       if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null; }
-      const v = videoRef.current;
-      if (v) { v.muted = videoMuted; v.volume = volume; v.play().catch(() => {}); }
     } else {
       setUiState('ready');
     }
   };
   const onTime = () => { setCt(videoRef.current?.currentTime ?? 0); };
+  const onMeta = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (Number.isFinite(v.duration) && v.duration > 0) setMediaDuration(v.duration);
+    const pending = pendingSeekRef.current;
+    if (pending != null) {
+      pendingSeekRef.current = null;
+      try { v.currentTime = clamp(pending, 0, Number.isFinite(v.duration) && v.duration > 0 ? v.duration : pending); } catch {}
+    }
+  };
   const onEnd = () => {
     setCt(0);
     autoPlayFlagRef.current = false;
   };
-  const onPlaying = () => {
-    if (autoPlayFlagRef.current) {
-      autoPlayFlagRef.current = false;
-      setForceAutoplay(false);
+  const onPlayingChangeCb = (playing: boolean) => {
+    if (playing) {
+      playingRef.current = true;
+      setUiState('playing');
+      if (autoPlayFlagRef.current) autoPlayFlagRef.current = false;
+    } else if (!playingRef.current && !rafRef.current) {
+      setUiState((s) => (s === 'playing' ? 'ready' : s));
     }
   };
-  useDomEvent(() => videoRef.current, 'error', onErr, [isRealVideo]);
-  useDomEvent(() => videoRef.current, 'canplay', onReady, [isRealVideo]);
-  useDomEvent(() => videoRef.current, 'timeupdate', onTime, [isRealVideo]);
-  useDomEvent(() => videoRef.current, 'ended', onEnd, [isRealVideo]);
-  useDomEvent(() => videoRef.current, 'playing', onPlaying, [isRealVideo]);
 
   useEffect(() => {
     const v = videoRef.current;
     if (!isRealVideo || !v) return;
     if (v.readyState >= 2) onReady();
   }, [isRealVideo]);
-
-  useEffect(() => {
-    if (!isRealVideo || !videoRef.current) return;
-    videoRef.current.muted = videoMuted;
-    videoRef.current.volume = volume;
-  }, [volume, videoMuted, isRealVideo]);
 
   const toggle = useCallback(() => {
     if (uiState === 'loading') return;
@@ -378,51 +347,12 @@ export function VideoMessage(props: VideoMessageProps) {
     }
     if (uiState === 'playing') { pause(); return; }
     if (!url) {
+      autoPlayFlagRef.current = true;
       requestDocument(doc, m.id, 1, { tag: 'VideoMessage' });
       return;
     }
     play();
   }, [uiState, url, doc, m.id, play, pause]);
-
-  const toggleMute = useCallback(() => {
-    setMuted(v => {
-      const nv = !v;
-      setVideoMuted(nv);
-      if (isRealVideo && videoRef.current) {
-        videoRef.current.muted = nv;
-        if (!nv) {
-          videoRef.current.volume = 1;
-          setVolume(1);
-          prevVolumeRef.current = 1;
-        }
-      }
-      return nv;
-    });
-  }, [isRealVideo]);
-
-  const handleVolumeChange = useCallback((e: any) => {
-    const v = parseFloat(e.target?.value ?? e);
-    prevVolumeRef.current = v;
-    setVolume(v);
-    if (isRealVideo && videoRef.current) {
-      videoRef.current.volume = v;
-      if (v > 0) {
-        videoRef.current.muted = false;
-        setMuted(false);
-      }
-    }
-  }, [isRealVideo]);
-
-  const seek = useCallback((clientX: number) => {
-    const track = frameRef.current?.querySelector('[data-role="seek-track"]');
-    if (!track) return;
-    const rect = track.getBoundingClientRect();
-    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
-    const newCt = ratio * duration;
-    setCt(newCt);
-    if (rafRef.current) { cancelAnimationFrame(rafRef.current); startRaf(); }
-    if (isRealVideo && videoRef.current) videoRef.current.currentTime = newCt;
-  }, [duration, isRealVideo, startRaf]);
 
   const frameClick = useCallback((e: any) => {
     if (e.target.closest('[data-action]') || e.target.closest('[data-role="seek-track"]') || e.target.closest('.dropdown-menu')) return;
@@ -459,39 +389,61 @@ export function VideoMessage(props: VideoMessageProps) {
           onMouseLeave={() => setIsHover(false)}
         >
           {isRealVideo && url ? (
-            <video ref={videoRefCb} class="video-message__thumb" src={url}
-              poster={thumb?.url || undefined}
+            <VideoPlayer
+              src={url}
+              posterUrl={thumb?.url || undefined}
+              paused={uiState !== 'playing'}
+              muted={videoMuted}
+              volume={volume}
               loop
-              autoplay={forceAutoplay} playsinline preload="metadata"
-              style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000"
-              onTimeUpdate={onTimeUpdate}
-              onCanPlay={() => setLoaded(true)} />
-          ) : thumb?.url ? (
-            <img class="video-message__thumb video-message__thumb-blurred" src={thumb.url} alt=""
-              style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000"
+              preload="metadata"
+              showControls
+              showVolume
+              durationHint={duration}
+              allowMutedFallback
+              onMutedFallback={() => { setVideoMuted(true); setMuted(true); }}
+              onTogglePlay={() => toggle()}
+              onMutedChange={(m: boolean) => { setVideoMuted(m); setMuted(m); }}
+              onVolumeChange={(v: number) => {
+                prevVolumeRef.current = v;
+                setVolume(v);
+                if (v > 0) { setVideoMuted(false); setMuted(false); }
+              }}
+              onFullscreen={() => onOpenViewer?.({ kind: 'video', m, thumbUrl: thumb?.url || '' })}
+              className="video-message__thumb"
+              videoRef={videoRefCb}
+              onReady={onReady}
+              onPlaybackFailed={onErr}
+              onEnded={onEnd}
+              onTimeUpdate={onTime}
+              onLoadedMetadata={onMeta}
+              onPlayingChange={onPlayingChangeCb}
             />
-          ) : (
-            <PosterThumb />
-          )}
+          ) : thumb?.url ? (
+            <img class="video-message__thumb" src={thumb.url} alt=""
+              style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;"
+            />
+          ) : null}
+          {!isRealVideo && uiState === 'loading' ? (
+            <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
+          ) : null}
+          {!isRealVideo && uiState === 'ready' ? (
+            <button
+              type="button"
+              class="VideoPlayer__centerBtn"
+              style="opacity:1;pointer-events:auto;"
+              data-action="center"
+              aria-label="Play"
+              onClick={(e: any) => { e.stopPropagation(); toggle(); }}
+            >
+              <svg class="icon icon-play" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <polygon points="8,5 19,12 8,19" />
+              </svg>
+            </button>
+          ) : null}
 
           {}
           <div class="video-message__top">
-            <div class="video-message__top-left">
-              <span class="badge badge--duration">{uiState === 'playing' ? fmt(ct) : durLabel}</span>
-              <div class={'volume-control' + (volHover ? ' is-hover' : '')}
-                onMouseEnter={() => setVolHover(true)}
-                onMouseLeave={() => setVolHover(false)}>
-                <button type="button" class="badge badge--icon" data-action="mute" onClick={(e: any) => { e.stopPropagation(); toggleMute(); }}>
-                  <IconVolume />
-                  <IconMute />
-                </button>
-                <div class="volume-slider-wrap" onClick={(e: any) => e.stopPropagation()}>
-                  <input type="range" class="volume-slider" min="0" max="1" step="0.05" value={muted ? 0 : volume}
-                    onInput={(e: any) => { e.stopPropagation(); handleVolumeChange(e); }}
-                    onChange={(e: any) => { e.stopPropagation(); handleVolumeChange(e); }} />
-                </div>
-              </div>
-            </div>
             <div class="video-message__top-right">
               <MediaSourceBadge source={cacheSource || UNKNOWN_SOURCE} absolute={false} />
               <button type="button" class="badge badge--icon video-message__action" data-action="download" onClick={(e: any) => {
@@ -512,41 +464,10 @@ export function VideoMessage(props: VideoMessageProps) {
           </div>
 
           {}
-          <button type="button" class="video-message__center-btn" data-action="center" onClick={(e: any) => { e.stopPropagation(); toggle(); }}>
-            <IconPlay />
-            <IconPause />
-            <IconWarning />
-          </button>
-
-          {}
-          <div class="video-message__loading-ring">
-            <svg viewBox="0 0 64 64" aria-hidden="true">
-              <circle class="ring-bg" cx="32" cy="32" r="28" />
-              <circle class="ring-fg" data-role="ring-fg" cx="32" cy="32" r="28"
-                style={`stroke-dashoffset: ${RING_CIRC * (1 - lpct / 100)}`} />
-            </svg>
-            <span class="loading-pct" data-role="loading-pct">{shownPct}%</span>
-          </div>
-
-          {}
           {!m.message ? <div class="video-message__meta-overlay">
             <span>{timeStr}</span>
             {out ? <IconCheckDouble /> : null}
           </div> : null}
-
-          {}
-          <div class="video-message__mini-progress" data-role="seek-track" onClick={(e: any) => { e.stopPropagation(); seek(e.clientX); }}>
-            <span class="track"><span class="fill" style={`width:${pct}%`} /></span>
-          </div>
-
-          {}
-          <div class="video-message__controls">
-            <span class="ctrl-time">{fmt(ct)} / {durLabel}</span>
-            <span style="flex:1" />
-            <button type="button" class="ctrl-btn" data-action="fullscreen" onClick={(e: any) => { e.stopPropagation(); onOpenViewer?.({ kind: 'video', m, thumbUrl: thumb?.url || '' }); }}>
-              <IconFullscreen />
-            </button>
-          </div>
 
         </div>
 

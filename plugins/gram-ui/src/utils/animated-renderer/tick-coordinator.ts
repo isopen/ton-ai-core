@@ -177,3 +177,13 @@ export function tickVisibilityStats(): { total: number; hidden: number } {
   }
   return { total, hidden };
 }
+
+export function tickClientState(unregister: () => void): { registered: boolean; visible: boolean; hostConnected: boolean } | null {
+  const entry = entriesByUnregister.get(unregister);
+  if (!entry) return null;
+  return {
+    registered: true,
+    visible: entry.visible,
+    hostConnected: !!entry.host && entry.host.isConnected,
+  };
+}

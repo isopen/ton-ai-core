@@ -144,7 +144,7 @@ describe('video display', () => {
         const c = mount(h(MessageItem as any, itemProps(m)));
         await new Promise((r) => setTimeout(r, 50));
         expect(c.textContent || '').not.toContain(t(S.MESSAGE_UNSUPPORTED));
-        expect(c.querySelectorAll('[data-role="loading-pct"], .video-message__loading-ring, video').length).toBeGreaterThan(0);
+        expect(c.querySelectorAll('.VideoPlayer__centerBtn, .VideoPlayer__loader, video').length).toBeGreaterThan(0);
     });
 });
 

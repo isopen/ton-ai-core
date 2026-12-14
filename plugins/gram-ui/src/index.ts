@@ -20,6 +20,8 @@ export { buildPeerBlurThumb } from './utils.js';
 export { peerKeyOf, findChatWallpaper, wallpaperIdentity, wallpaperUrlKey, isPatternWallpaper, wallpaperPhotoDoc, wallpaperThumbType, wallColorToCss, wallpaperSettingsColors, wallpaperGradient, wallpaperRotation, wallpaperFlowValue, wallpaperFlowProps, wallpaperPatternOpacity, wallpaperIntensityOf, wallpaperRender, wallpaperDownloadPlan } from './utils.js';
 export { storiesFromAllStories, storyItemFromRaw, isEntryUnseen, firstUnseenIndex, entryByKey, dialogStoryInfo, resolveNext, resolvePrev, clampStoryViewer, storyMediaKind, storyPhotoUrl, storyLargePhotoUrl, storyThumbPhotoUrl, storyThumbSizeType, storyVideoDuration, storyKey, storyVideoDocuments, guessVideoCodec, orderStoryVideoDocuments } from './components/stories-utils.js';
 export { sniffMp4VideoCodec } from './components/video-codec.js';
+export { VideoPlayer } from './components/video-player.js';
+export type { VideoPlayerProps } from './components/video-player.js';
 export type { StoryMediaKind, DialogStoryRing } from './components/stories-utils.js';
 export type { PeerStories, StoryItemView, StoryViewerState } from './types.js';
 export { requestPhoto, requestDocument, requestDocumentThumb, photoAvailability, bestSourceUrl, retainPhotoBlobUrl, releasePhotoBlobUrl } from './components/media-source.js';

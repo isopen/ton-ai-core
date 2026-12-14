@@ -3,13 +3,16 @@ import { useState, useEffect, useRef, useDomEvent } from '@ton-ai/atom/hooks';
 import { t, S } from '@ton-ai/gram-lang';
 import { getLogger } from '@ton-ai/gram-debug';
 import { Avatar } from '../primitives/avatar.js';
-import { Shimmer } from '../primitives/shimmer.js';
+import { Spinner } from '../primitives/spinner.js';
 import type { AppState, StoryViewerState } from '../types.js';
 import type { Dispatch } from '../state.js';
 import type { TelegramUICallbacks } from '../telegram-ui.js';
 import { buildDocumentThumb, buildPeerBlurThumb, formatDialogDate, getInitials, getPeerName, peerKeyOf } from '../utils.js';
 import { EmojiText } from './emoji-text.js';
-import { requestDocument, requestDocumentThumb, requestPhoto } from './media-source.js';
+import { requestDocument, requestDocumentThumb, requestPhoto, warmStoryStreamUrl } from './media-source.js';
+import { VideoPlayer } from './video-player.js';
+import { HevcStoryMedia } from './hevc-story-media.js';
+import { isHevcWasmActive } from '@ton-ai/hevc';
 import {
   clampStoryViewer,
   entryByKey,
@@ -22,6 +25,7 @@ import {
   storyThumbSizeType,
   storyVideoDuration,
   orderStoryVideoDocuments,
+  guessVideoCodec,
 } from './stories-utils.js';
 
 const PHOTO_SLIDE_MS = 6000;
@@ -37,11 +41,14 @@ const prefetchedStreams = new Set<string>();
 
 const storyLog = getLogger('gram-ui:stories');
 
-function pickStoryVideoDocument(media: any): any {
+function storyVideoCandidateDocs(media: any): any[] {
   const probe = document.createElement('video');
   const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
-  const ordered = orderStoryVideoDocuments(media, canPlay);
-  return ordered[0] || media?.document;
+  return orderStoryVideoDocuments(media, canPlay);
+}
+
+function pickStoryVideoDocument(media: any): any {
+  return storyVideoCandidateDocs(media)[0] || media?.document;
 }
 
 function IconClose() {
@@ -113,6 +120,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
 
   const [slideDuration, setSlideDuration] = useState(PHOTO_SLIDE_MS);
   const [holdPaused, setHoldPaused] = useState(false);
+  const [manualPaused, setManualPaused] = useState(false);
   const [spacePaused, setSpacePaused] = useState(false);
   const [inputPaused, setInputPaused] = useState(false);
   const [docPaused, setDocPaused] = useState(false);
@@ -122,7 +130,8 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const [videoBroken, setVideoBroken] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   const [videoWaiting, setVideoWaiting] = useState(false);
-  const [streamUrl, setStreamUrl] = useState('');
+  const [hevcMode, setHevcMode] = useState(false);
+  const [hevcReady, setHevcReady] = useState(false);
 
   const elapsedRef = useRef(0);
   const fillRef = useRef<HTMLSpanElement | null>(null);
@@ -131,6 +140,17 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressClickRef = useRef(false);
   const markedRef = useRef<Set<string>>(new Set());
+  const streamFallbackRef = useRef<Set<string>>(new Set());
+  const streamRetryRef = useRef<Set<string>>(new Set());
+  const streamCandidateRef = useRef(0);
+  const lastStreamRef = useRef<{ key: string; doc: any } | null>(null);
+
+  useEffect(() => () => {
+    const last = lastStreamRef.current;
+    if (last?.doc?.id != null) {
+      try { window.dispatchEvent(new CustomEvent('tg-media-stream-close', { detail: { messageId: last.key, documentId: last.doc.id } })); } catch {}
+    }
+  }, []);
   const openerRef = useRef<Element | null>(null);
   const wasOpenRef = useRef(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -140,33 +160,14 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const autoAdvancedRef = useRef('');
   const slideResetRef = useRef('');
   const slideSeqRef = useRef(0);
+  const lastVideoTimeRef = useRef(0);
   const burstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const photoFailed = kind === 'photo' && item?.media?.photo?.failed === true;
-  const contentReady = !item ? false : kind === 'photo' ? (!!photoUrl || photoFailed) : kind === 'video' ? (videoBroken || videoReady) : true;
-  const userPaused = holdPaused || spacePaused || inputPaused || docPaused;
-  const paused = userPaused || !contentReady || videoWaiting;
-  const pausedRef = useRef(paused);
-  pausedRef.current = paused;
-
-  const tryPlayVideo = (el: HTMLVideoElement | null) => {
-    if (!el || typeof el.play !== 'function') return;
-    const playMuted = () => {
-      el.muted = true;
-      storyLog.warn('[stories] video muted fallback ' + skey);
-      try {
-        const retried = el.play() as unknown as Promise<void> | undefined;
-        if (retried && typeof retried.catch === 'function') retried.catch(() => {});
-      } catch {}
-    };
-    el.muted = false;
-    try {
-      const played = el.play() as unknown as Promise<void> | undefined;
-      if (played && typeof played.catch === 'function') played.catch(playMuted);
-    } catch {
-      playMuted();
-    }
-  };
+  const contentReady = !item ? false : kind === 'photo' ? (!!photoUrl || photoFailed) : kind === 'video' ? (hevcMode ? hevcReady : (videoBroken || videoReady)) : true;
+  const userPaused = holdPaused || spacePaused || inputPaused || docPaused || manualPaused;
+  const paused = userPaused || !contentReady;
+  const slidePaused = paused || videoWaiting;
 
   const resetFillDom = () => {
     const fill = fillRef.current;
@@ -259,7 +260,17 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       setVideoBroken(false);
       setVideoReady(false);
       setVideoWaiting(false);
-      setStreamUrl('');
+      setHevcMode(false);
+      setHevcReady(false);
+      lastVideoTimeRef.current = 0;
+      streamCandidateRef.current = 0;
+      const prevStream = lastStreamRef.current;
+      if (prevStream && prevStream.key !== skey && prevStream.doc?.id != null) {
+        try { window.dispatchEvent(new CustomEvent('tg-media-stream-close', { detail: { messageId: prevStream.key, documentId: prevStream.doc.id } })); } catch {}
+        lastStreamRef.current = null;
+      }
+      streamRetryRef.current.delete(skey);
+      streamFallbackRef.current.delete(skey);
       setSpacePaused(false);
       setReplyText('');
       setReplyStatus('');
@@ -275,7 +286,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       markedRef.current.add(thumbKey);
       requestDocumentThumb(doc, key, candidate.type, { tag: 'Story' });
     };
-    const prefetchStory = (next: StoryViewerState | null, priority: number) => {
+    const prefetchStory = (next: StoryViewerState | null, priority: number, warmStream: boolean) => {
       if (!next) return;
       const nextEntry = entryByKey(state.stories, next.peerKey);
       const nextItem = nextEntry?.stories[next.index];
@@ -291,27 +302,9 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
         requestPhoto(photo, nextKey, { largest: true, ctx: 'story', tag: 'Story', priority });
       } else if (nextKind === 'video') {
         ensureStoryThumb(nextItem.media?.document, nextKey);
-        const stream = callbacks.storyVideoStreamUrl?.(nextItem.media, nextKey) || '';
-        if (stream && !prefetchedStreams.has(stream)) {
-          prefetchedStreams.add(stream);
-          try {
-            if (typeof fetch === 'function') {
-              fetch(stream, { headers: { Range: 'bytes=0-' } }).then(async (response) => {
-                try {
-                  const reader = response.body?.getReader();
-                  if (reader) {
-                    await reader.read().catch(() => null);
-                    await reader.cancel().catch(() => {});
-                  }
-                } catch {}
-                if (!response.ok) prefetchedStreams.delete(stream);
-              }).catch(() => {
-                prefetchedStreams.delete(stream);
-              });
-            }
-          } catch {
-            prefetchedStreams.delete(stream);
-          }
+        if (warmStream) {
+          const stream = callbacks.storyVideoStreamUrl?.(nextItem.media, nextKey) || '';
+          if (stream) warmStoryStreamUrl(stream, prefetchedStreams);
         }
       }
     };
@@ -322,44 +315,47 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       const doc = item.media.document;
       ensureStoryThumb(doc, storyKey(peerKey, item.id));
       const dlKey = 'dl:' + storyKey(peerKey, item.id);
-      const stream = callbacks.storyVideoStreamUrl?.(item.media, storyKey(peerKey, item.id)) || '';
-      setStreamUrl(stream);
-      if (stream) {
-        if (!markedRef.current.has(dlKey)) {
-          markedRef.current.add(dlKey);
-          dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: storyKey(peerKey, item.id), pending: true });
-        }
-      } else if (!markedRef.current.has(dlKey)) {
+      const slideKey = storyKey(peerKey, item.id);
+      const candidateDocs = storyVideoCandidateDocs(item.media);
+      const currentDoc = candidateDocs[streamCandidateRef.current] || candidateDocs[0] || doc;
+      const probe = document.createElement('video');
+      const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
+      const codecs = candidateDocs.map((d: any) => guessVideoCodec(d));
+      const hevcOnly = codecs.length > 0 && codecs.every((c: string) => c === 'hvc1' || c === 'hev1');
+      const anyPlayable = codecs.some((c: string) => !!c && canPlay(c));
+      const hevcDirect = hevcOnly && !anyPlayable && !!callbacks.ensureHevcDecoder;
+      const directHevc = hevcDirect && !!callbacks.downloadStoryMedia;
+      storyLog.info('[stories] video path ' + slideKey + ' hevcOnly=' + hevcOnly + ' anyPlayable=' + anyPlayable + ' direct=' + hevcDirect);
+      if (!hevcDirect) {
+        lastStreamRef.current = { key: slideKey, doc: currentDoc };
+        const stream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
+        if (stream) warmStoryStreamUrl(stream, prefetchedStreams);
+      }
+      if (!markedRef.current.has(dlKey)) {
         markedRef.current.add(dlKey);
-        if (typeof MediaSource !== 'undefined') {
-          dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: storyKey(peerKey, item.id), pending: true });
-          requestDocument(pickStoryVideoDocument(item.media), storyKey(peerKey, item.id), STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
-        } else if (callbacks.downloadStoryMedia) {
-          const requestSeq = slideSeqRef.current;
-          dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: storyKey(peerKey, item.id), pending: true });
-          callbacks.downloadStoryMedia(item.media, storyKey(peerKey, item.id)).then((res) => {
-            dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: storyKey(peerKey, item.id), pending: false });
-            if (!res || !res.unsupported) return;
-            storyLog.warn('[stories] media unsupported key=' + storyKey(peerKey, item.id) + ' codec=' + String(res.codec || '?'));
-            if (slideSeqRef.current === requestSeq) setVideoBroken(true);
-          }).catch((e: any) => {
-            dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: storyKey(peerKey, item.id), pending: false });
-            markedRef.current.delete(dlKey);
-            storyLog.warn('[stories] media download failed key=' + storyKey(peerKey, item.id) + ' err=' + String(e?.message || e));
-            if (slideSeqRef.current !== requestSeq) return;
-            const refreshKey = 'refresh:' + storyKey(peerKey, item.id);
-            if (callbacks.refreshStoryMedia && !markedRef.current.has(refreshKey)) {
-              markedRef.current.add(refreshKey);
-              callbacks.refreshStoryMedia(entry.peer, item.id).catch(() => {
-                if (slideSeqRef.current === requestSeq) setVideoBroken(true);
-              });
+        dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: slideKey, pending: true });
+        if (hevcDirect) {
+          const seq = slideSeqRef.current;
+          callbacks.ensureHevcDecoder!().then((ok) => {
+            if (slideSeqRef.current !== seq) return;
+            storyLog.info('[stories] hevc decoder ok=' + ok);
+            const stream = ok ? (callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '') : '';
+            if (stream) {
+              warmStoryStreamUrl(stream, prefetchedStreams);
+              dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: slideKey, url: stream });
+              setHevcMode(true);
+            } else if (ok && directHevc) {
+              fallbackStreamToDownload();
             } else {
-              setVideoBroken(true);
+              requestDocument(currentDoc, slideKey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
             }
           });
         } else {
-          requestDocument(item.media.document, storyKey(peerKey, item.id), STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
+          requestDocument(currentDoc, slideKey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
         }
+      } else if (hevcDirect && videoUrl && !hevcMode && isHevcWasmActive()) {
+        storyLog.info('[stories] hevc revisit ' + slideKey);
+        setHevcMode(true);
       }
     } else {
       setSlideDuration(PHOTO_SLIDE_MS);
@@ -383,7 +379,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     }
     let prefetchCursor = resolveNext(state.stories, peerKey, index);
     for (let prefetchIndex = 0; prefetchIndex < STORY_PREFETCH_PRIORITIES.length && prefetchCursor; prefetchIndex += 1) {
-      prefetchStory(prefetchCursor, STORY_PREFETCH_PRIORITIES[prefetchIndex]);
+      prefetchStory(prefetchCursor, STORY_PREFETCH_PRIORITIES[prefetchIndex], prefetchIndex === 0);
       prefetchCursor = resolveNext(state.stories, prefetchCursor.peerKey, prefetchCursor.index);
     }
     const markKey = `${entry.mine ? 'v' : 'r'}:${peerKey}:${item.id}`;
@@ -399,16 +395,17 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   }, [peerKey, index, item?.id, item?.media, item?.media?.photo?.failed === true]);
 
   useEffect(() => {
-    if (!viewer || !item || paused) return;
+    if (!viewer || !item || slidePaused) return;
     let raf = 0;
     let last = performance.now();
     const step = (now: number) => {
       const dt = Math.max(0, now - last);
       last = now;
       const video = videoRef.current;
-      if (video && !video.paused && video.readyState >= 2 && Number.isFinite(video.currentTime) && video.currentTime > 0) {
+      const videoPlaying = !!video && !video.paused && video.readyState >= 2 && Number.isFinite(video.currentTime) && video.currentTime > 0;
+      if (videoPlaying && video) {
         elapsedRef.current = Math.max(elapsedRef.current, video.currentTime * 1000);
-      } else {
+      } else if (!video) {
         elapsedRef.current += dt;
       }
       const ratio = slideDuration > 0 ? Math.min(1, elapsedRef.current / slideDuration) : 0;
@@ -427,28 +424,10 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     };
     raf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf);
-  }, [paused, peerKey, index, !!item, item?.id, slideDuration]);
+  }, [slidePaused, peerKey, index, !!item, item?.id, slideDuration, videoBroken]);
 
   useEffect(() => {
-    const video = videoRef.current;
-    storyLog.info('[stories] video play effect key=' + skey + ' ref=' + (video ? 'set' : 'null') + ' paused=' + String(paused));
-    if (!video) return;
-    if (paused) {
-      video.pause();
-    } else {
-      tryPlayVideo(video);
-    }
-  }, [paused, kind, item?.id, videoUrl]);
-
-  useDomEvent(() => videoRef.current, 'canplay', () => {
-    setVideoReady(true);
-    const v = videoRef.current;
-    if (!v || pausedRef.current) return;
-    tryPlayVideo(v);
-  }, [kind === 'video']);
-
-  useEffect(() => {
-    if (kind !== 'video' || !videoUrl) return;
+    if (kind !== 'video' || !videoUrl || hevcMode) return;
     const v = videoRef.current;
     if (!v) return;
     if (v.readyState >= 3) {
@@ -464,10 +443,20 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       v.removeEventListener('loadeddata', onReady);
       v.removeEventListener('playing', onReady);
     };
-  }, [kind, videoUrl, skey]);
+  }, [kind, videoUrl, skey, hevcMode]);
 
   useEffect(() => {
-    if (kind !== 'video' || !videoUrl || videoReady || videoBroken) return;
+    if (kind !== 'video' || !videoUrl || videoReady || videoBroken || hevcMode) return;
+    const timer = setTimeout(() => {
+      storyLog.warn('[stories] video reveal timeout ' + skey);
+      dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: skey, pending: false });
+      setVideoReady(true);
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [kind, videoUrl, videoReady, videoBroken, skey, hevcMode]);
+
+  useEffect(() => {
+    if (kind !== 'video' || !videoUrl || videoReady || videoBroken || hevcMode) return;
     let id: ReturnType<typeof setTimeout> | null = setTimeout(function check() {
       const v = videoRef.current;
       if (!v) {
@@ -491,45 +480,77 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     };
   }, [kind, videoUrl, videoReady, videoBroken, skey]);
 
-  useEffect(() => {
-    if (kind !== 'video' || !videoUrl || videoReady || videoBroken) return;
-    const timer = setTimeout(() => {
-      storyLog.warn('[stories] video reveal timeout ' + skey);
+  const fallbackStreamToDownload = (): boolean => {
+    if (!item || streamFallbackRef.current.has(skey) || !callbacks.downloadStoryMedia) return false;
+    streamFallbackRef.current.add(skey);
+    const requestSeq = slideSeqRef.current;
+    const docs = storyVideoCandidateDocs(item.media);
+    const currentDoc = docs[streamCandidateRef.current] || docs[0];
+    if (currentDoc?.id != null) {
+      try { window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: skey, documentId: currentDoc.id } })); } catch {}
+    }
+    callbacks.downloadStoryMedia(item.media, skey).then((res) => {
       dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: skey, pending: false });
-      setVideoReady(true);
-    }, 4000);
-    return () => clearTimeout(timer);
-  }, [kind, videoUrl, videoReady, videoBroken, skey]);
-
-  useEffect(() => {
-    if (kind !== 'video' || !videoUrl || videoReady || videoBroken) return;
-    const key = skey;
-    const timer = setTimeout(() => {
-      const v = videoRef.current;
-      if (!v || v.dataset.storyKey !== key) return;
-      storyLog.warn('[stories] video buffering watchdog ' + key + ' rs=' + v.readyState);
-      if (v.readyState >= 2) {
-        setVideoReady(true);
-      } else {
-        v.load();
+      if (res?.unsupported && slideSeqRef.current === requestSeq) {
+        storyLog.warn('[stories] media unsupported key=' + skey + ' codec=' + String(res.codec || '?'));
+        if (res.hevc && isHevcWasmActive()) setHevcMode(true);
+        else setVideoBroken(true);
       }
-    }, 2500);
-    return () => clearTimeout(timer);
-  }, [kind, videoUrl, skey, videoReady, videoBroken]);
+    }).catch(() => {
+      dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: skey, pending: false });
+      if (slideSeqRef.current === requestSeq) setVideoBroken(true);
+    });
+    return true;
+  };
 
-  useEffect(() => {
-    if (kind !== 'video' || !videoUrl || paused) return;
-    const key = skey;
-    const timer = setTimeout(() => {
-      const v = videoRef.current;
-      if (!v || v.dataset.storyKey !== key) return;
-      storyLog.info('[stories] video watchdog ' + key + ' ct=' + v.currentTime + ' ready=' + v.readyState + ' pausedEl=' + String(v.paused) + ' dur=' + v.duration);
-      if (v.currentTime < 0.05) {
-        tryPlayVideo(v);
+  const tryNextStreamCandidate = (): boolean => {
+    if (!item) return false;
+    const docs = storyVideoCandidateDocs(item.media);
+    const prevDoc = docs[streamCandidateRef.current];
+    const nextIndex = streamCandidateRef.current + 1;
+    const nextDoc = docs[nextIndex];
+    if (!nextDoc) return false;
+    storyLog.warn('[stories] video stream candidate switch ' + skey + ' index=' + nextIndex);
+    streamCandidateRef.current = nextIndex;
+    if (prevDoc?.id != null && prevDoc.id !== nextDoc.id) {
+      try { window.dispatchEvent(new CustomEvent('tg-media-stream-close', { detail: { messageId: skey, documentId: prevDoc.id } })); } catch {}
+    }
+    lastStreamRef.current = { key: skey, doc: nextDoc };
+    setVideoReady(false);
+    setVideoWaiting(false);
+    lastVideoTimeRef.current = 0;
+    requestDocument(nextDoc, skey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
+    return true;
+  };
+
+  const onVideoPlaybackFailed = (reason: 'error' | 'no-frame' | 'stall') => {
+    storyLog.warn('[stories] video playback failed ' + skey + ' reason=' + reason);
+    if (!item) {
+      setVideoBroken(true);
+      return;
+    }
+    if (reason === 'error' && !streamRetryRef.current.has(skey)) {
+      streamRetryRef.current.add(skey);
+      const docs = storyVideoCandidateDocs(item.media);
+      const currentDoc = docs[streamCandidateRef.current] || docs[0];
+      if (currentDoc) {
+        try { window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: skey, documentId: currentDoc.id } })); } catch {}
+        requestDocument(currentDoc, skey, 2, { ctx: 'story', tag: 'Story' });
+        return;
       }
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [kind, videoUrl, paused, skey]);
+    }
+    if (tryNextStreamCandidate()) return;
+    if (fallbackStreamToDownload()) return;
+    setVideoBroken(true);
+  };
+
+  const onVideoProgress = () => {
+    const v = videoRef.current;
+    if (!v || !Number.isFinite(v.currentTime)) return;
+    if (v.currentTime <= lastVideoTimeRef.current + 0.05) return;
+    lastVideoTimeRef.current = v.currentTime;
+    if (videoWaiting) setVideoWaiting(false);
+  };
 
   useDomEvent(document, 'visibilitychange', () => {
     setDocPaused(document.hidden);
@@ -705,11 +726,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
 
   const videoRefCb = useRef((el: HTMLVideoElement | null) => {
     videoRef.current = el;
-    if (el) {
-      el.muted = false;
-      el.playsInline = true;
-      if (el.src && !pausedRef.current) tryPlayVideo(el);
-    }
+    if (el) el.playsInline = true;
   }).current;
 
   const spawnBursts = () => {
@@ -760,14 +777,21 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     }
   };
 
-  const onVideoLoadedMetadata = (e: any) => {
-    const video = e.currentTarget as HTMLVideoElement;
-    const metaLine = '[stories] video meta ' + skey + ' ' + video.videoWidth + 'x' + video.videoHeight + ' dur=' + video.duration + ' mime=' + String(item?.media?.document?.mime_type || '') + ' poster=' + (posterUrl ? '1' : '0') + ' thumbs=' + String(item?.media?.document?.thumbs?.length || 0) + '/' + String(item?.media?.document?.video_thumbs?.length || 0);
+  const onVideoLoadedMetadata = (video: HTMLVideoElement) => {
+    const doc = item?.media?.document;
+    const metaLine = '[stories] video meta ' + skey + ' ' + video.videoWidth + 'x' + video.videoHeight + ' dur=' + video.duration + ' mime=' + String(doc?.mime_type || '') + ' poster=' + (posterUrl ? '1' : '0') + ' thumbs=' + String(doc?.thumbs?.length || 0) + '/' + String(doc?.video_thumbs?.length || 0)
+      + ' codec=' + (guessVideoCodec(doc) || '?')
+      + ' cand=' + storyVideoCandidateDocs(item?.media).length
+      + ' err=' + (video.error ? video.error.code : 'none')
+      + ' src=' + String(video.currentSrc || video.src || '').slice(0, 40);
     storyLog.info(metaLine);
     if (video.duration && Number.isFinite(video.duration)) {
       setSlideDuration(Math.min(60000, Math.max(3000, video.duration * 1000)));
     }
-    if (video.videoWidth === 0) setVideoBroken(true);
+    if (video.videoWidth === 0) {
+      storyLog.warn('[stories] video has no picture ' + skey + ' WxH=0x0');
+      if (!hevcMode) onVideoPlaybackFailed('no-frame');
+    }
   };
 
   if (!viewer || !entry || !item) return null;
@@ -801,13 +825,28 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
             ) : photoPreviewUrl ? (
               <>
                 <img class="StoryViewer__media StoryViewer__preview" src={photoPreviewUrl} alt="" aria-hidden="true" />
-                <Shimmer />
+                <div class="StoryViewer__buffering" aria-hidden="true"><Spinner /></div>
               </>
             ) : (
-              <div class="StoryViewer__placeholder"><Shimmer /></div>
+              <div class="StoryViewer__placeholder"><Spinner /></div>
             )
           ) : kind === 'video' ? (
-            videoBroken ? (
+            hevcMode ? (
+              videoUrl ? (
+                <HevcStoryMedia
+                  url={videoUrl}
+                  posterUrl={posterUrl || undefined}
+                  paused={userPaused}
+                  videoRefCb={videoRefCb}
+                  onReady={() => setHevcReady(true)}
+                  onUnavailable={() => { setHevcMode(false); setVideoBroken(true); }}
+                  onEnded={() => { elapsedRef.current = Math.max(elapsedRef.current, slideDuration); }}
+                  onDuration={(ms) => setSlideDuration(Math.min(60000, Math.max(3000, ms)))}
+                />
+              ) : (
+                <div class="StoryViewer__placeholder"><Spinner /></div>
+              )
+            ) : videoBroken ? (
               posterUrl ? (
                 <img class="StoryViewer__media" src={posterUrl} alt={item.caption || ''} />
               ) : (
@@ -816,34 +855,38 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                   <span>{t(S.STORY_UNSUPPORTED)}</span>
                 </div>
               )
-            ) : (videoUrl || streamUrl) ? (
-              <video
-                ref={videoRefCb}
-                class="StoryViewer__media"
-                data-story-key={skey}
-                src={streamUrl || videoUrl}
-                poster={posterUrl || undefined}
-                playsinline
+            ) : videoUrl ? (
+              <VideoPlayer
+                src={videoUrl}
+                posterUrl={posterUrl || undefined}
+                paused={userPaused}
+                loop={false}
                 preload="auto"
-                autoplay={!paused}
-                onCanPlay={() => {
+                showControls
+                showSeek={false}
+                showVolume
+                durationHint={slideDuration > 0 ? slideDuration / 1000 : undefined}
+                onTogglePlay={() => setManualPaused((p) => !p)}
+                className="StoryViewer__media"
+                dataStoryKey={skey}
+                videoRef={videoRefCb}
+                allowMutedFallback
+                onMutedFallback={() => storyLog.warn('[stories] video muted fallback ' + skey)}
+                onReady={() => {
                   setVideoReady(true);
                   setVideoWaiting(false);
                 }}
-                onLoadedData={() => setVideoReady(true)}
-                onPlaying={() => setVideoWaiting(false)}
-                onWaiting={() => setVideoWaiting(true)}
+                onTimeUpdate={onVideoProgress}
+                onLoadedMetadata={onVideoLoadedMetadata}
                 onEnded={() => {
                   elapsedRef.current = slideDuration;
+                  setVideoWaiting(false);
                 }}
-                onLoadedMetadata={onVideoLoadedMetadata}
-                onError={() => {
-                  setVideoBroken(true);
-                  storyLog.warn('[stories] video error ' + skey);
-                }}
+                onWaitingChange={(waiting: boolean) => setVideoWaiting(waiting)}
+                onPlaybackFailed={onVideoPlaybackFailed}
               />
             ) : (
-              <div class="StoryViewer__placeholder"><Shimmer /></div>
+              <div class="StoryViewer__placeholder"><Spinner /></div>
             )
           ) : (
             <div class="StoryViewer__placeholder">
@@ -851,8 +894,8 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
               <span>{t(S.STORY_UNSUPPORTED)}</span>
             </div>
           )}
-          {!contentReady && kind === 'video' && (videoUrl || streamUrl) && !videoBroken ? (
-            <div class="StoryViewer__buffering" aria-hidden="true"><Shimmer /></div>
+          {!contentReady && kind === 'video' && videoUrl && !videoBroken ? (
+            <div class="StoryViewer__buffering" aria-hidden="true"><Spinner /></div>
           ) : null}
           <div class="StoryViewer__shade" aria-hidden="true" />
           <button type="button" class="StoryViewer__tap StoryViewer__tap_prev" tabindex={-1} aria-label={t(S.VIEWER_PREV)} onClick={onTap(goPrev)}>
