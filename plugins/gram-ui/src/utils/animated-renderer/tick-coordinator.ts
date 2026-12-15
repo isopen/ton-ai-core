@@ -2,8 +2,9 @@ export type TickFn = () => boolean;
 
 interface TickEntry {
   fn: TickFn;
-  host: Element | null;
-  visible: boolean;
+  hosts: Element[];
+  hostVisibility: Map<Element, boolean>;
+  wasVisible: boolean;
 }
 
 const tickEntries = new Set<TickEntry>();
@@ -50,9 +51,11 @@ function getHostObserver(): IntersectionObserver | null {
         const set = hostEntries.get(io.target);
         if (!set) continue;
         const visible = io.isIntersecting || io.intersectionRatio > 0;
-        for (const e of set) {
-          if (visible && !e.visible) woke = true;
-          e.visible = visible;
+        for (const entry of set) {
+          entry.hostVisibility.set(io.target, visible);
+          const nowVisible = isEntryRunnable(entry);
+          if (nowVisible && !entry.wasVisible) woke = true;
+          entry.wasVisible = nowVisible;
         }
       }
       if (woke) scheduleGlobalTick();
@@ -63,22 +66,55 @@ function getHostObserver(): IntersectionObserver | null {
   return hostObserver;
 }
 
-function detachHost(entry: TickEntry): void {
-  if (!entry.host) return;
-  const set = hostEntries.get(entry.host);
+function isEntryRunnable(entry: TickEntry): boolean {
+  if (entry.hosts.length === 0) return true;
+  for (const host of entry.hosts) {
+    if (host.isConnected && entry.hostVisibility.get(host) !== false) return true;
+  }
+  return false;
+}
+
+function observeHost(host: Element, entry: TickEntry): void {
+  let set = hostEntries.get(host);
+  if (!set) {
+    set = new Set();
+    hostEntries.set(host, set);
+    const obs = getHostObserver();
+    if (obs && host.isConnected) {
+      try { obs.observe(host); } catch {}
+    }
+  }
+  set.add(entry);
+}
+
+function unobserveHost(host: Element, entry: TickEntry): void {
+  const set = hostEntries.get(host);
   if (!set) return;
   set.delete(entry);
   if (set.size === 0) {
-    hostEntries.delete(entry.host);
-    try {
-      getHostObserver()?.unobserve(entry.host);
-    } catch { }
+    hostEntries.delete(host);
+    try { getHostObserver()?.unobserve(host); } catch {}
   }
+}
+
+function setEntryHosts(entry: TickEntry, hosts: Element[]): void {
+  for (const old of entry.hosts) unobserveHost(old, entry);
+  entry.hosts = [];
+  entry.hostVisibility.clear();
+  for (const host of hosts) {
+    if (!host || entry.hosts.includes(host)) continue;
+    entry.hosts.push(host);
+    entry.hostVisibility.set(host, true);
+    if (host.isConnected) observeHost(host, entry);
+  }
+  entry.wasVisible = isEntryRunnable(entry);
 }
 
 function deleteEntry(entry: TickEntry): void {
   tickEntries.delete(entry);
-  detachHost(entry);
+  for (const host of entry.hosts) unobserveHost(host, entry);
+  entry.hosts = [];
+  entry.hostVisibility.clear();
 }
 
 function globalTick(): void {
@@ -86,7 +122,7 @@ function globalTick(): void {
   if (tickEntries.size === 0) return;
   let ran = 0;
   for (const entry of [...tickEntries]) {
-    if (entry.host && (!entry.visible || !entry.host.isConnected)) continue;
+    if (!isEntryRunnable(entry)) continue;
     ran++;
     let keep = false;
     try {
@@ -104,21 +140,11 @@ function scheduleGlobalTick(): void {
   tickRaf = scheduleTickRaf(globalTick);
 }
 
-export function registerTickClient(fn: TickFn, host?: Element | null): () => void {
-  const entry: TickEntry = { fn, host: host || null, visible: true };
+export function registerTickClient(fn: TickFn, host?: Element | Element[] | null): () => void {
+  const entry: TickEntry = { fn, hosts: [], hostVisibility: new Map(), wasVisible: true };
   tickEntries.add(entry);
-  if (entry.host && entry.host.isConnected) {
-    const obs = getHostObserver();
-    if (obs) {
-      let set = hostEntries.get(entry.host);
-      if (!set) {
-        set = new Set();
-        hostEntries.set(entry.host, set);
-        obs.observe(entry.host);
-      }
-      set.add(entry);
-    }
-  }
+  const hosts = !host ? [] : (Array.isArray(host) ? host : [host]);
+  setEntryHosts(entry, hosts);
   scheduleGlobalTick();
   let done = false;
   const unregister = () => {
@@ -135,23 +161,13 @@ export function registerTickClient(fn: TickFn, host?: Element | null): () => voi
 }
 
 export function setTickClientHost(unregister: () => void, host: Element | null): void {
+  setTickClientHosts(unregister, host ? [host] : []);
+}
+
+export function setTickClientHosts(unregister: () => void, hosts: Element[]): void {
   const entry = entriesByUnregister.get(unregister);
-  if (!entry || entry.host === host) return;
-  detachHost(entry);
-  entry.host = host || null;
-  entry.visible = true;
-  if (entry.host && entry.host.isConnected) {
-    const obs = getHostObserver();
-    if (obs) {
-      let set = hostEntries.get(entry.host);
-      if (!set) {
-        set = new Set();
-        hostEntries.set(entry.host, set);
-        obs.observe(entry.host);
-      }
-      set.add(entry);
-    }
-  }
+  if (!entry) return;
+  setEntryHosts(entry, Array.isArray(hosts) ? hosts : []);
   scheduleGlobalTick();
 }
 
@@ -173,7 +189,7 @@ export function tickVisibilityStats(): { total: number; hidden: number } {
   let hidden = 0;
   for (const e of tickEntries) {
     total++;
-    if (e.host && (!e.visible || !e.host.isConnected)) hidden++;
+    if (!isEntryRunnable(e)) hidden++;
   }
   return { total, hidden };
 }
@@ -183,7 +199,7 @@ export function tickClientState(unregister: () => void): { registered: boolean; 
   if (!entry) return null;
   return {
     registered: true,
-    visible: entry.visible,
-    hostConnected: !!entry.host && entry.host.isConnected,
+    visible: isEntryRunnable(entry),
+    hostConnected: entry.hosts.some((host) => host.isConnected),
   };
 }

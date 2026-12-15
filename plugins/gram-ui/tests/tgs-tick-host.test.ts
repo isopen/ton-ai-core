@@ -11,10 +11,11 @@ jest.mock('../src/utils/animated-renderer/media-workers', () => ({
 jest.mock('../src/utils/animated-renderer/tick-coordinator', () => ({
   registerTickClient: jest.fn(() => jest.fn()),
   setTickClientHost: jest.fn(),
+  setTickClientHosts: jest.fn(),
 }));
 
 import { TgsRenderer } from '../src/utils/animated-renderer/tgs-renderer';
-import { setTickClientHost } from '../src/utils/animated-renderer/tick-coordinator';
+import { setTickClientHosts } from '../src/utils/animated-renderer/tick-coordinator';
 
 describe('TgsRenderer tick host lifetime', () => {
   let heartbeatSpy: jest.SpyInstance;
@@ -44,7 +45,7 @@ describe('TgsRenderer tick host lifetime', () => {
   }
 
   beforeEach(() => {
-    (setTickClientHost as jest.Mock).mockClear();
+    (setTickClientHosts as jest.Mock).mockClear();
   });
 
   test('pickHostCanvas skips a detached canvas', () => {
@@ -68,7 +69,7 @@ describe('TgsRenderer tick host lifetime', () => {
     host.remove();
     r.removeView('host');
 
-    expect(setTickClientHost).toHaveBeenCalledWith(r.tickUnregister, null);
+    expect(setTickClientHosts).toHaveBeenCalledWith(r.tickUnregister, [other]);
     other.remove();
   });
 
@@ -79,7 +80,25 @@ describe('TgsRenderer tick host lifetime', () => {
 
     r.startLoop();
 
-    expect(setTickClientHost).toHaveBeenCalledWith(r.tickUnregister, live);
+    expect(setTickClientHosts).toHaveBeenCalledWith(r.tickUnregister, [live]);
     live.remove();
+  });
+
+  test('shared renderer tracks every connected view canvas as a tick host', () => {
+    const r = makeRenderer();
+    const first = attach();
+    const second = attach();
+    const detached = document.createElement('canvas');
+    r.views.set('a', { canvas: first });
+    r.views.set('b', { canvas: second, isSharedCanvas: true });
+    r.views.set('c', { canvas: detached });
+
+    r.startLoop();
+
+    expect(setTickClientHosts).toHaveBeenCalledWith(r.tickUnregister, [first, second]);
+    first.remove();
+    r.removeView('a');
+    expect(setTickClientHosts).toHaveBeenLastCalledWith(r.tickUnregister, [second]);
+    second.remove();
   });
 });

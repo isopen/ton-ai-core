@@ -1,6 +1,6 @@
 import type { AnimatedRendererParams, AnimatedRendererView, IAnimatedRenderer } from './types.js';
 import { getMediaWorkers, MAX_WORKERS, respawnWorker } from './media-workers.js';
-import { registerTickClient, setTickClientHost, tickClientState } from './tick-coordinator.js';
+import { registerTickClient, setTickClientHosts, tickClientState } from './tick-coordinator.js';
 import { shouldFullCacheFrames, createPaintRateState, notePaintLatency, skipPaintTick } from './frame-cache-policy.js';
 import type { MediaWorker } from './media-workers.js';
 import { isPageFocused } from './page-focus.js';
@@ -267,7 +267,7 @@ export class TgsRenderer implements IAnimatedRenderer {
 
   private startLoop() {
     if (this.isLooping) {
-      if (this.tickUnregister) setTickClientHost(this.tickUnregister, this.pickHostCanvas());
+      if (this.tickUnregister) setTickClientHosts(this.tickUnregister, this.pickHostCanvases());
       return;
     }
     this.isLooping = true;
@@ -275,7 +275,7 @@ export class TgsRenderer implements IAnimatedRenderer {
       this.tickUnregister = registerTickClient(() => {
         this.step();
         return this.isLooping;
-      }, this.pickHostCanvas());
+      }, this.pickHostCanvases());
     }
   }
 
@@ -455,7 +455,7 @@ export class TgsRenderer implements IAnimatedRenderer {
       return;
     }
     if (this.isLooping && this.tickUnregister) {
-      setTickClientHost(this.tickUnregister, this.pickHostCanvas());
+      setTickClientHosts(this.tickUnregister, this.pickHostCanvases());
     }
   }
 
@@ -689,9 +689,16 @@ export class TgsRenderer implements IAnimatedRenderer {
       this.initRenderer();
     }
     if (this.isLooping && this.tickUnregister) {
-      const host = this.pickHostCanvas();
-      if (host) setTickClientHost(this.tickUnregister, host);
+      setTickClientHosts(this.tickUnregister, this.pickHostCanvases());
     }
+  }
+
+  private pickHostCanvases(): Element[] {
+    const hosts: Element[] = [];
+    for (const v of this.views.values()) {
+      if (v.canvas?.isConnected) hosts.push(v.canvas);
+    }
+    return hosts;
   }
 
   private pickHostCanvas(): Element | null {

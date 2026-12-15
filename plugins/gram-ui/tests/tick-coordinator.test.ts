@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  */
 import { strict as assert } from 'assert';
-import { registerTickClient, resetTickHostObserver, setTickClientHost, setTickScheduler, tickClientCount } from '../src/utils/animated-renderer/tick-coordinator';
+import { registerTickClient, resetTickHostObserver, setTickClientHost, setTickClientHosts, setTickScheduler, tickClientCount } from '../src/utils/animated-renderer/tick-coordinator';
 import { shouldFullCacheFrames, createPaintRateState, notePaintLatency, skipPaintTick } from '../src/utils/animated-renderer/frame-cache-policy';
 
 describe('tick-coordinator', () => {
@@ -133,6 +133,39 @@ describe('tick-coordinator viewport pause', () => {
     assert.equal(runs, 1);
     un();
     assert.equal(tickClientCount(), 0);
+  });
+
+  test('shared client keeps ticking while any of its hosts is visible', () => {
+    const hidden = document.createElement('canvas');
+    const visible = document.createElement('canvas');
+    document.body.appendChild(hidden);
+    document.body.appendChild(visible);
+    let runs = 0;
+    const un = registerTickClient(() => { runs++; return true; }, [hidden, visible]);
+    const next = () => { const cb = queued.shift(); cb?.(); };
+    const hiddenObs = observerFor(hidden);
+    const visibleObs = observerFor(visible);
+    assert.ok(hiddenObs && visibleObs, 'all hosts must be observed');
+    hiddenObs?.cb([{ target: hidden, isIntersecting: false, intersectionRatio: 0 }]);
+    next();
+    assert.equal(runs, 1, 'visible host keeps the shared renderer ticking');
+    visibleObs?.cb([{ target: visible, isIntersecting: false, intersectionRatio: 0 }]);
+    next();
+    assert.equal(runs, 1, 'all hosts hidden pauses the renderer');
+    hiddenObs?.cb([{ target: hidden, isIntersecting: true, intersectionRatio: 1 }]);
+    assert.equal(queued.length, 1, 'waking one host resumes the renderer');
+    next();
+    assert.equal(runs, 2);
+    const third = document.createElement('canvas');
+    document.body.appendChild(third);
+    setTickClientHosts(un, [third]);
+    assert.equal(queued.length, 1, 'replacing hosts wakes the loop');
+    next();
+    assert.equal(runs, 3);
+    un();
+    hidden.remove();
+    visible.remove();
+    third.remove();
   });
 
   test('detached host is skipped until host is re-set', () => {
