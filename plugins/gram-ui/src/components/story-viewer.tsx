@@ -3,6 +3,9 @@ import { useState, useEffect, useRef, useDomEvent } from '@ton-ai/atom/hooks';
 import { t, S } from '@ton-ai/gram-lang';
 import { getLogger } from '@ton-ai/gram-debug';
 import { Avatar } from '../primitives/avatar.js';
+import { MediaSourceBadge } from './media-source-badge.js';
+import { MediaDownloadButton } from './media-download-button.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, resolveMediaSource } from './emoji-source.js';
 import { Spinner } from '../primitives/spinner.js';
 import type { AppState, StoryViewerState } from '../types.js';
 import type { Dispatch } from '../state.js';
@@ -28,7 +31,7 @@ import {
   guessVideoCodec,
 } from './stories-utils.js';
 
-const PHOTO_SLIDE_MS = 6000;
+const PHOTO_SLIDE_MS = 5000;
 const VIDEO_FALLBACK_MS = 10000;
 const HOLD_DELAY_MS = 180;
 const SWIPE_X_PX = 60;
@@ -37,6 +40,8 @@ const DRAG_SLOP_PX = 12;
 const STORY_MEDIA_PRIORITY = 32;
 const STORY_PREFETCH_PRIORITIES = [12, 10, 8];
 const HEART_EMOJI = '❤️';
+const QUICK_REACTIONS = ['❤️', '👍', '🔥', '😂'];
+let storyMutedPreference = false;
 const prefetchedStreams = new Set<string>();
 
 const storyLog = getLogger('gram-ui:stories');
@@ -45,6 +50,15 @@ function storyVideoCandidateDocs(media: any): any[] {
   const probe = document.createElement('video');
   const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
   return orderStoryVideoDocuments(media, canPlay);
+}
+
+function hevcOnlyUnplayable(media: any): boolean {
+  const docs = storyVideoCandidateDocs(media);
+  if (!docs.length) return false;
+  const probe = document.createElement('video');
+  const canPlay = (codec: string) => probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
+  const codecs = docs.map((d: any) => guessVideoCodec(d));
+  return codecs.every((c: string) => c === 'hvc1' || c === 'hev1') && !codecs.some((c: string) => !!c && canPlay(c));
 }
 
 function pickStoryVideoDocument(media: any): any {
@@ -90,6 +104,24 @@ function IconPause() {
   );
 }
 
+function IconVolume() {
+  return (
+    <svg class="icon" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none" /><path d="M16.2 8.6c1.4.9 2.3 2.5 2.3 4.2s-.9 3.3-2.3 4.2" /><path d="M18.6 6.3c2.2 1.4 3.6 3.9 3.6 6.6s-1.4 5.2-3.6 6.6" /></svg>
+  );
+}
+
+function IconMute() {
+  return (
+    <svg class="icon" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none" /><path d="M15.2 9.2l6 6M21.2 9.2l-6 6" /></svg>
+  );
+}
+
+function IconRefresh() {
+  return (
+    <svg class="icon" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+  );
+}
+
 function IconImage() {
   return (
     <svg class="icon" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="M21 16l-5-5L5 21" /></svg>
@@ -132,6 +164,13 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const [videoWaiting, setVideoWaiting] = useState(false);
   const [hevcMode, setHevcMode] = useState(false);
   const [hevcReady, setHevcReady] = useState(false);
+  const [mediaRetry, setMediaRetry] = useState(0);
+  const [replyFocusRequest, setReplyFocusRequest] = useState(0);
+  const [muted, setMutedState] = useState(storyMutedPreference);
+  const setMuted = (value: boolean) => {
+    storyMutedPreference = value;
+    setMutedState(value);
+  };
 
   const elapsedRef = useRef(0);
   const fillRef = useRef<HTMLSpanElement | null>(null);
@@ -162,9 +201,13 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const slideSeqRef = useRef(0);
   const lastVideoTimeRef = useRef(0);
   const burstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clocklessRef = useRef(false);
+  const slideSeq = slideSeqRef.current;
 
+  const hevcPlayableViaWasm = kind === 'video' && hevcOnlyUnplayable(item?.media) && isHevcWasmActive() && !!callbacks.ensureHevcDecoder;
+  const effectiveHevc = hevcMode || (hevcPlayableViaWasm && !!videoUrl);
   const photoFailed = kind === 'photo' && item?.media?.photo?.failed === true;
-  const contentReady = !item ? false : kind === 'photo' ? (!!photoUrl || photoFailed) : kind === 'video' ? (hevcMode ? hevcReady : (videoBroken || videoReady)) : true;
+  const contentReady = !item ? false : kind === 'photo' ? (!!photoUrl || photoFailed) : kind === 'video' ? (effectiveHevc ? hevcReady : (videoBroken || videoReady)) : true;
   const userPaused = holdPaused || spacePaused || inputPaused || docPaused || manualPaused;
   const paused = userPaused || !contentReady;
   const slidePaused = paused || videoWaiting;
@@ -215,6 +258,11 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   }, [state.stories, viewer]);
 
   useEffect(() => {
+    if (!replyFocusRequest) return;
+    replyInputRef.current?.focus();
+  }, [replyFocusRequest]);
+
+  useEffect(() => {
     if (!replyStatus) return;
     const timer = setTimeout(() => setReplyStatus(''), 2500);
     return () => clearTimeout(timer);
@@ -263,6 +311,8 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       setHevcMode(false);
       setHevcReady(false);
       lastVideoTimeRef.current = 0;
+      clocklessRef.current = false;
+      autoAdvancedRef.current = '';
       streamCandidateRef.current = 0;
       const prevStream = lastStreamRef.current;
       if (prevStream && prevStream.key !== skey && prevStream.doc?.id != null) {
@@ -311,6 +361,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     const mediaKind = storyMediaKind(item);
     if (mediaKind === 'video') {
       const seconds = storyVideoDuration(item.media?.document);
+      storyLog.info('[stories] slide duration doc=' + seconds + 's');
       setSlideDuration(seconds ? Math.min(60000, Math.max(3000, seconds * 1000)) : VIDEO_FALLBACK_MS);
       const doc = item.media.document;
       ensureStoryThumb(doc, storyKey(peerKey, item.id));
@@ -326,20 +377,31 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       const hevcDirect = hevcOnly && !anyPlayable && !!callbacks.ensureHevcDecoder;
       const directHevc = hevcDirect && !!callbacks.downloadStoryMedia;
       storyLog.info('[stories] video path ' + slideKey + ' hevcOnly=' + hevcOnly + ' anyPlayable=' + anyPlayable + ' direct=' + hevcDirect);
+      const recoverStream = async (seq: number): Promise<string> => {
+        let stream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
+        if (stream) return stream;
+        if (!callbacks.ensureStoryStream) return '';
+        try { await callbacks.ensureStoryStream(); } catch {}
+        if (slideSeqRef.current !== seq) return '';
+        stream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
+        return stream;
+      };
+      let initialStream = '';
       if (!hevcDirect) {
         lastStreamRef.current = { key: slideKey, doc: currentDoc };
-        const stream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
-        if (stream) warmStoryStreamUrl(stream, prefetchedStreams);
+        initialStream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
+        if (initialStream) warmStoryStreamUrl(initialStream, prefetchedStreams);
       }
       if (!markedRef.current.has(dlKey)) {
         markedRef.current.add(dlKey);
         dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: slideKey, pending: true });
         if (hevcDirect) {
           const seq = slideSeqRef.current;
-          callbacks.ensureHevcDecoder!().then((ok) => {
+          callbacks.ensureHevcDecoder!().then(async (ok) => {
             if (slideSeqRef.current !== seq) return;
             storyLog.info('[stories] hevc decoder ok=' + ok);
-            const stream = ok ? (callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '') : '';
+            const stream = ok ? await recoverStream(seq) : '';
+            if (slideSeqRef.current !== seq) return;
             if (stream) {
               warmStoryStreamUrl(stream, prefetchedStreams);
               dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: slideKey, url: stream });
@@ -350,12 +412,34 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
               requestDocument(currentDoc, slideKey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
             }
           });
-        } else {
+        } else if (initialStream || !callbacks.ensureStoryStream) {
           requestDocument(currentDoc, slideKey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
+        } else {
+          const seq = slideSeqRef.current;
+          callbacks.ensureStoryStream().catch(() => {}).then(() => {
+            if (slideSeqRef.current !== seq) {
+              markedRef.current.delete(dlKey);
+              dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: slideKey, pending: false });
+              return;
+            }
+            const stream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
+            if (stream) warmStoryStreamUrl(stream, prefetchedStreams);
+            requestDocument(currentDoc, slideKey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
+          });
         }
-      } else if (hevcDirect && videoUrl && !hevcMode && isHevcWasmActive()) {
-        storyLog.info('[stories] hevc revisit ' + slideKey);
-        setHevcMode(true);
+      } else {
+        if (videoUrl && videoUrl.startsWith('/media/stream/')) {
+          const stream = callbacks.storyVideoStreamUrl?.(item.media, slideKey, streamCandidateRef.current) || '';
+          if (stream) {
+            prefetchedStreams.delete(stream);
+            warmStoryStreamUrl(stream, prefetchedStreams);
+          }
+          storyLog.info('[stories] revisit rewarm ' + slideKey + ' stream=' + (stream ? '1' : '0'));
+        }
+        if (hevcDirect && videoUrl && !hevcMode && isHevcWasmActive()) {
+          storyLog.info('[stories] hevc revisit ' + slideKey);
+          setHevcMode(true);
+        }
       }
     } else {
       setSlideDuration(PHOTO_SLIDE_MS);
@@ -392,7 +476,15 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
         dispatch({ type: 'MARK_STORIES_READ', peerKey, maxId: item.id });
       }
     }
-  }, [peerKey, index, item?.id, item?.media, item?.media?.photo?.failed === true]);
+  }, [peerKey, index, item?.id, item?.media, item?.media?.photo?.failed === true, mediaRetry]);
+
+  useEffect(() => {
+    if (!slidePaused) return;
+    const timer = setTimeout(() => {
+      storyLog.warn('[stories] progress paused >1.5s elapsed=' + Math.round(elapsedRef.current) + ' slide=' + Math.round(slideDuration) + ' ready=' + contentReady + ' hevc=' + effectiveHevc + '/' + hevcReady + ' user=' + userPaused + ' waiting=' + videoWaiting);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [slidePaused, contentReady, hevcMode, hevcReady, userPaused, videoWaiting, slideDuration]);
 
   useEffect(() => {
     if (!viewer || !item || slidePaused) return;
@@ -404,8 +496,11 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       const video = videoRef.current;
       const videoPlaying = !!video && !video.paused && video.readyState >= 2 && Number.isFinite(video.currentTime) && video.currentTime > 0;
       if (videoPlaying && video) {
-        elapsedRef.current = Math.max(elapsedRef.current, video.currentTime * 1000);
-      } else if (!video) {
+        const next = Math.max(elapsedRef.current, video.currentTime * 1000);
+        const jump = next - elapsedRef.current;
+        if (jump > 2000) storyLog.warn('[stories] progress jump ct=' + Math.round(video.currentTime * 1000) + ' prev=' + Math.round(elapsedRef.current) + ' slide=' + Math.round(slideDuration));
+        elapsedRef.current = next;
+      } else if (!video || clocklessRef.current) {
         elapsedRef.current += dt;
       }
       const ratio = slideDuration > 0 ? Math.min(1, elapsedRef.current / slideDuration) : 0;
@@ -427,7 +522,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   }, [slidePaused, peerKey, index, !!item, item?.id, slideDuration, videoBroken]);
 
   useEffect(() => {
-    if (kind !== 'video' || !videoUrl || hevcMode) return;
+    if (kind !== 'video' || !videoUrl || effectiveHevc) return;
     const v = videoRef.current;
     if (!v) return;
     if (v.readyState >= 3) {
@@ -443,20 +538,20 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       v.removeEventListener('loadeddata', onReady);
       v.removeEventListener('playing', onReady);
     };
-  }, [kind, videoUrl, skey, hevcMode]);
+  }, [kind, videoUrl, skey, effectiveHevc]);
 
   useEffect(() => {
-    if (kind !== 'video' || !videoUrl || videoReady || videoBroken || hevcMode) return;
+    if (kind !== 'video' || !videoUrl || videoReady || videoBroken || effectiveHevc) return;
     const timer = setTimeout(() => {
       storyLog.warn('[stories] video reveal timeout ' + skey);
       dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: skey, pending: false });
       setVideoReady(true);
     }, 4000);
     return () => clearTimeout(timer);
-  }, [kind, videoUrl, videoReady, videoBroken, skey, hevcMode]);
+  }, [kind, videoUrl, videoReady, videoBroken, skey, effectiveHevc]);
 
   useEffect(() => {
-    if (kind !== 'video' || !videoUrl || videoReady || videoBroken || hevcMode) return;
+    if (kind !== 'video' || !videoUrl || videoReady || videoBroken || effectiveHevc) return;
     let id: ReturnType<typeof setTimeout> | null = setTimeout(function check() {
       const v = videoRef.current;
       if (!v) {
@@ -524,7 +619,16 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   };
 
   const onVideoPlaybackFailed = (reason: 'error' | 'no-frame' | 'stall') => {
+    if (slideSeq !== slideSeqRef.current) {
+      storyLog.info('[stories] stale playback failure ignored ' + skey + ' reason=' + reason);
+      return;
+    }
     storyLog.warn('[stories] video playback failed ' + skey + ' reason=' + reason);
+    if (!hevcMode && isHevcWasmActive() && hevcOnlyUnplayable(item?.media)) {
+      storyLog.info('[stories] switching to hevc player after failure ' + skey);
+      setHevcMode(true);
+      return;
+    }
     if (!item) {
       setVideoBroken(true);
       return;
@@ -608,7 +712,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const endHold = () => {
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = null;
-    setHoldPaused(false);
+    setHoldPaused((value) => (value ? false : value));
   };
 
   const swipeStart = (e: any) => {
@@ -699,6 +803,9 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     } else if (dy >= SWIPE_Y_PX && Math.abs(dy) > Math.abs(dx)) {
       suppressClickRef.current = true;
       close();
+    } else if (dy <= -SWIPE_Y_PX && Math.abs(dy) > Math.abs(dx)) {
+      suppressClickRef.current = true;
+      if (!entry?.mine) setReplyFocusRequest((value) => value + 1);
     } else if (start.tapZone && !suppressClickRef.current && Math.abs(dx) <= DRAG_SLOP_PX && Math.abs(dy) <= DRAG_SLOP_PX) {
       suppressClickRef.current = true;
       try { e.preventDefault?.(); } catch {}
@@ -744,18 +851,18 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     burstTimerRef.current = setTimeout(() => setBursts([]), 1300);
   };
 
-  const onLike = () => {
+  const onReact = (emoji: string) => {
     if (!entry || !item) return;
-    const liked = item.sentReaction === HEART_EMOJI;
-    const next = liked ? null : HEART_EMOJI;
+    const previous = item.sentReaction ?? null;
+    const next = previous === emoji ? null : emoji;
     dispatch({ type: 'SET_STORY_REACTION', peerKey, storyId: item.id, emoticon: next });
-    const result = callbacks.sendStoryReaction?.(entry.peer, item.id, HEART_EMOJI);
+    const result = callbacks.sendStoryReaction?.(entry.peer, item.id, emoji);
     if (result && typeof result.catch === 'function') {
       result.catch(() => {
-        dispatch({ type: 'SET_STORY_REACTION', peerKey, storyId: item.id, emoticon: liked ? HEART_EMOJI : null });
+        dispatch({ type: 'SET_STORY_REACTION', peerKey, storyId: item.id, emoticon: previous });
       });
     }
-    if (next) spawnBursts();
+    if (next === HEART_EMOJI) spawnBursts();
   };
 
   const onReplySubmit = async (e: any) => {
@@ -777,6 +884,20 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     }
   };
 
+  const retryMedia = () => {
+    setVideoBroken(false);
+    setVideoReady(false);
+    setVideoWaiting(false);
+    setHevcMode(false);
+    setHevcReady(false);
+    streamFallbackRef.current.delete(skey);
+    streamRetryRef.current.delete(skey);
+    streamCandidateRef.current = 0;
+    markedRef.current.delete('dl:' + skey);
+    storyLog.info('[stories] media retry ' + skey);
+    setMediaRetry((value) => value + 1);
+  };
+
   const onVideoLoadedMetadata = (video: HTMLVideoElement) => {
     const doc = item?.media?.document;
     const metaLine = '[stories] video meta ' + skey + ' ' + video.videoWidth + 'x' + video.videoHeight + ' dur=' + video.duration + ' mime=' + String(doc?.mime_type || '') + ' poster=' + (posterUrl ? '1' : '0') + ' thumbs=' + String(doc?.thumbs?.length || 0) + '/' + String(doc?.video_thumbs?.length || 0)
@@ -790,11 +911,23 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     }
     if (video.videoWidth === 0) {
       storyLog.warn('[stories] video has no picture ' + skey + ' WxH=0x0');
-      if (!hevcMode) onVideoPlaybackFailed('no-frame');
+      if (!effectiveHevc) onVideoPlaybackFailed('no-frame');
     }
   };
 
   if (!viewer || !entry || !item) return null;
+
+  const storyMediaUrl = kind === 'video' ? videoUrl : kind === 'photo' ? (photoUrl || photoPreviewUrl) : '';
+  const storySource = resolveMediaSource(
+    storyMediaUrl,
+    (kind === 'video' ? state.documentSources?.[skey] : state.photoSources?.[skey]) || UNKNOWN_SOURCE,
+  );
+  const storyFormat = kind === 'video'
+    ? mediaFormatFromDocument(item.media?.document, storyMediaUrl)
+    : kind === 'photo'
+      ? mediaFormatFromPhoto(item.media?.photo, storyMediaUrl)
+      : { format: '', detail: '' };
+  const storyLoading = kind === 'video' ? (!videoUrl || !contentReady) : kind === 'photo' ? !photoUrl : false;
 
   const peer = entry.peer;
   const displayName = entry.mine
@@ -802,7 +935,6 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     : getPeerName(peer, state.selfUserId);
   const avatarColor = peer.avatarUrl ? 'transparent' : (peer.type === 'user' ? '#1a4d8c' : '#2d5a27');
   const avatarBlur = peer.blurUrl || (peer.photo ? buildPeerBlurThumb(peer.photo) : undefined);
-  const liked = item.sentReaction === HEART_EMOJI;
   const slideElapsed = slideResetRef.current === peerKey + ':' + index + ':' + item.id ? elapsedRef.current : 0;
   const ratio = slideDuration > 0 ? Math.min(1, slideElapsed / slideDuration) : 0;
 
@@ -831,17 +963,40 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
               <div class="StoryViewer__placeholder"><Spinner /></div>
             )
           ) : kind === 'video' ? (
-            hevcMode ? (
+            effectiveHevc ? (
               videoUrl ? (
                 <HevcStoryMedia
                   url={videoUrl}
                   posterUrl={posterUrl || undefined}
                   paused={userPaused}
+                  muted={muted}
                   videoRefCb={videoRefCb}
                   onReady={() => setHevcReady(true)}
                   onUnavailable={() => { setHevcMode(false); setVideoBroken(true); }}
-                  onEnded={() => { elapsedRef.current = Math.max(elapsedRef.current, slideDuration); }}
-                  onDuration={(ms) => setSlideDuration(Math.min(60000, Math.max(3000, ms)))}
+                  onEnded={(info: { ctMs: number; durMs: number }) => {
+                    storyLog.info('[stories] ended handler at=' + info.ctMs + ' dur=' + info.durMs + ' slide=' + Math.round(slideDuration));
+                    if (info.ctMs < 0 || info.durMs < 0) {
+                      clocklessRef.current = true;
+                      storyLog.warn('[stories] ended without media info ignored, wall clock continues');
+                      return;
+                    }
+                    if (info.durMs > 0 && info.durMs < slideDuration * 0.8) {
+                      clocklessRef.current = true;
+                      storyLog.warn('[stories] early ended ignored, wall clock continues');
+                      return;
+                    }
+                    elapsedRef.current = Math.max(elapsedRef.current, slideDuration);
+                  }}
+                  onDuration={(ms) => {
+                    const docMs = (storyVideoDuration(item?.media?.document) || 0) * 1000;
+                    const next = Math.min(60000, Math.max(3000, ms));
+                    storyLog.info('[stories] element duration=' + Math.round(ms) + ' doc=' + Math.round(docMs) + ' applied=' + next);
+                    if (docMs > 0 && next < docMs * 0.5) {
+                      storyLog.warn('[stories] ignoring implausible element duration');
+                      return;
+                    }
+                    setSlideDuration(next);
+                  }}
                 />
               ) : (
                 <div class="StoryViewer__placeholder"><Spinner /></div>
@@ -856,10 +1011,11 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                 </div>
               )
             ) : videoUrl ? (
-              <VideoPlayer
+              <VideoPlayer variant="story"
                 src={videoUrl}
                 posterUrl={posterUrl || undefined}
                 paused={userPaused}
+                muted={muted}
                 loop={false}
                 preload="auto"
                 showControls
@@ -872,6 +1028,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                 videoRef={videoRefCb}
                 allowMutedFallback
                 onMutedFallback={() => storyLog.warn('[stories] video muted fallback ' + skey)}
+                onMutedChange={(value: boolean) => setMuted(value)}
                 onReady={() => {
                   setVideoReady(true);
                   setVideoWaiting(false);
@@ -896,6 +1053,11 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
           )}
           {!contentReady && kind === 'video' && videoUrl && !videoBroken ? (
             <div class="StoryViewer__buffering" aria-hidden="true"><Spinner /></div>
+          ) : null}
+          {videoBroken || photoFailed ? (
+            <button type="button" class="StoryViewer__retry" aria-label={t(S.PHOTO_RETRY)} onClick={retryMedia}>
+              <IconRefresh />
+            </button>
           ) : null}
           <div class="StoryViewer__shade" aria-hidden="true" />
           <button type="button" class="StoryViewer__tap StoryViewer__tap_prev" tabindex={-1} aria-label={t(S.VIEWER_PREV)} onClick={onTap(goPrev)}>
@@ -932,6 +1094,21 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                 ) : null}
               </span>
             </span>
+            <span class="StoryViewer__mediaActions">
+              {kind !== 'unsupported' ? <MediaSourceBadge source={storySource} absolute={false} className="StoryViewer__sourceBadge" format={storyFormat.format} formatDetail={storyFormat.detail} loading={storyLoading} /> : null}
+              {kind === 'video' ? <MediaDownloadButton url={videoUrl} document={item.media?.document} format={storyFormat.format} fallbackName="story" className="StoryViewer__download" /> : null}
+            </span>
+            {kind === 'video' ? (
+              <button
+                type="button"
+                class="StoryViewer__iconButton"
+                aria-label={t(muted ? S.STORY_UNMUTE : S.STORY_MUTE)}
+                aria-pressed={muted}
+                onClick={() => setMuted(!muted)}
+              >
+                {muted ? <IconMute /> : <IconVolume />}
+              </button>
+            ) : null}
             <button type="button" class="StoryViewer__iconButton" aria-label={t(S.PICKER_CLOSE)} onClick={close}>
               <IconClose />
             </button>
@@ -997,15 +1174,20 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                   <IconSend />
                 </button>
               </form>
-              <button
-                type="button"
-                class={'StoryViewer__iconButton' + (liked ? ' is-liked' : '')}
-                aria-label={t(S.STORY_LIKE)}
-                aria-pressed={liked}
-                onClick={onLike}
-              >
-                <IconHeart filled={liked} />
-              </button>
+              <div class="StoryViewer__reactions">
+                {QUICK_REACTIONS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    class={'StoryViewer__iconButton' + (item.sentReaction === emoji ? ' is-liked' : '')}
+                    aria-label={emoji}
+                    aria-pressed={item.sentReaction === emoji}
+                    onClick={() => onReact(emoji)}
+                  >
+                    <span class="StoryViewer__emoji">{emoji}</span>
+                  </button>
+                ))}
+              </div>
             </>
           )}
         </div>

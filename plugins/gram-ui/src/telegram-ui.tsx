@@ -68,8 +68,10 @@ export interface TelegramUICallbacks {
   incrementStoryViews?: (peer: PeerInfo, storyIds: number[]) => void;
   downloadStoryMedia?: (media: any, key: string) => Promise<{ unsupported?: boolean; codec?: string; hevc?: boolean } | void>;
   ensureHevcDecoder?: () => Promise<boolean>;
+  sendStory?: (file: File) => Promise<void>;
   sendMediaFiles?: (files: File[], caption: string) => Promise<void>;
   storyVideoStreamUrl?: (media: any, key: string, candidateIndex?: number) => string | null;
+  ensureStoryStream?: () => Promise<void>;
   refreshStoryMedia?: (peer: PeerInfo, storyId: number) => Promise<void>;
   refreshPeerStories?: (peer: PeerInfo) => Promise<void>;
 }
@@ -301,7 +303,7 @@ export class TelegramUI {
               </Flex>
             : <Flex key="app-body" direction="row" grow className="tgui-body">
                 <ErrorBoundary resetKeys={[state.page]} fallback={<div class="tgui-empty-chat">{t(S.CHAT_EMPTY)}</div>}>
-                  <Sidebar state={state} dispatch={self._dispatch} storyVideoStreamUrl={self.callbacks.storyVideoStreamUrl} />
+                  <Sidebar state={state} dispatch={self._dispatch} storyVideoStreamUrl={self.callbacks.storyVideoStreamUrl} sendStory={self.callbacks.sendStory} />
                 </ErrorBoundary>
                 <Flex direction="column" grow className="tgui-chat-column">
                   <ErrorBoundary resetKeys={[state.selectedPeer?.type, state.selectedPeer?.id, state.selectedTopic?.topicId]} fallback={<div class="tgui-empty-chat">{t(S.CHAT_EMPTY)}</div>}>

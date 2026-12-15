@@ -16,7 +16,7 @@ import { requestDocument, getEmojiAlt } from '@ton-ai/gram-ui';
 import { applyUpdateMessagePoll } from './gram-utils';
 import { collectViewportEmoticons, extractEmoticons } from './gram-history';
 import { recoverUpdateGap } from './gram-updates';
-import { storyStreamUrl } from './gram-story-stream';
+import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
 
 const fallbackLog = getLogger('gram-ui:fallback');
 
@@ -862,7 +862,11 @@ export function setupEventListeners(s: GramState): void {
     selectedPeerRef: s.selectedPeerRef,
     cleanupFns: s.cleanupFns,
     debug: isEnabled('gram-browser'),
-    streamUrl: (document: any, key: string) => storyStreamUrl(document, key),
+    streamUrl: (document: any, key: string) => {
+      const url = storyStreamUrl(document, key);
+      if (!url) void ensureStoryStreaming(s).catch(() => {});
+      return url;
+    },
   });
   mediaRouter.attach();
 

@@ -306,7 +306,12 @@ export function reducer(state: AppState, action: UIAction): AppState {
           return { ...entry, stories: items };
         });
         if (!changed) return state;
-        return { ...state, renderTick: state.renderTick + 1, stories };
+        return {
+          ...state,
+          renderTick: state.renderTick + 1,
+          stories,
+          photoSources: action.cacheSource ? { ...state.photoSources, [action.messageId]: action.cacheSource } : state.photoSources,
+        };
       }
       let targetFound = false;
       let changed = false;

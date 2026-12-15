@@ -64,7 +64,7 @@ export function initHevcWasm(binary?: Uint8Array): Promise<boolean> {
             const source = binary as unknown as BufferSource;
             const { instance } = await WebAssembly.instantiate(source, {});
             wasm = instance.exports as unknown as HevcWasmExports;
-            wasmBinary = binary.slice();
+            wasmBinary = new Uint8Array(binary);
             return true;
         } catch (e) {
             log.info('hevc wasm init failed: ' + (e instanceof Error ? e.message : String(e)).slice(0, 120));

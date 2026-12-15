@@ -41,6 +41,7 @@ export interface StoryItemView {
     min?: boolean;
     viewsCount?: number;
     sentReaction?: string;
+    live?: boolean;
 }
 
 export interface PeerStories {
@@ -48,6 +49,7 @@ export interface PeerStories {
     maxReadId: number;
     mine: boolean;
     hidden?: boolean;
+    live?: boolean;
     stories: StoryItemView[];
 }
 

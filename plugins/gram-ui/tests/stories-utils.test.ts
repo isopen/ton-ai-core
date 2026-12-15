@@ -497,3 +497,29 @@ describe('stories reducer', () => {
     expect(loggedOut.storyViewer).toBeNull();
   });
 });
+
+describe('live stories', () => {
+  test('a live skipped item is kept and marks the peer as live', () => {
+    const raw = {
+      _: 'stories.allStories',
+      peer_stories: [
+        {
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 333 },
+          max_read_id: 0,
+          stories: [
+            { _: 'storyItemSkipped', id: 11, date: 1100, expire_date: 9999, live: true },
+            { _: 'storyItemSkipped', id: 12, date: 1200, expire_date: 9999 },
+          ],
+        },
+      ],
+      users: [{ id: 333, first_name: 'Live', access_hash: 5 }],
+      chats: [],
+    };
+    const entries = storiesFromAllStories(raw, '');
+    expect(entries).toHaveLength(1);
+    expect(entries[0].live).toBe(true);
+    expect(entries[0].stories.map((item) => item.id)).toEqual([11]);
+    expect(entries[0].stories[0].live).toBe(true);
+  });
+});

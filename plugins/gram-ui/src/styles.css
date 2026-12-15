@@ -1328,6 +1328,33 @@ body {
 
 .StoriesRail__item {
   flex: 0 0 auto;
+  position: relative;
+}
+
+.StoriesRail__add {
+  position: absolute;
+  right: 0;
+  bottom: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  background: var(--accent);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.StoriesRail__add .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.StoriesRail__file {
+  display: none;
 }
 
 .StoriesRail__button {
@@ -1359,6 +1386,23 @@ body {
   padding: 3px;
   background: var(--border);
   display: block;
+  position: relative;
+}
+
+.StoriesRail__live {
+  position: absolute;
+  left: 50%;
+  bottom: -7px;
+  transform: translateX(-50%);
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: #e53935;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 14px;
+  pointer-events: none;
 }
 
 .StoriesRail__ring_unseen {
@@ -1542,6 +1586,39 @@ body {
   pointer-events: none;
 }
 
+.StoryViewer__retry {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.StoryViewer__retry:hover {
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.StoryViewer__reactions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.StoryViewer__emoji {
+  font-size: 20px;
+  line-height: 1;
+}
+
 .StoryViewer__shade {
   position: absolute;
   inset: 0;
@@ -1611,6 +1688,38 @@ body {
   align-items: center;
   gap: 12px;
   min-height: 44px;
+}
+
+@media (max-width: 420px) {
+  .StoryViewer__header {
+    gap: 8px;
+  }
+}
+
+.StoryViewer__sourceBadge {
+  flex: none;
+}
+
+.StoryViewer__mediaActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.StoryViewer__download {
+  width: 32px;
+  height: 32px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.StoryViewer__download:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.StoryViewer .StoryViewer__download .icon {
+  width: 16px;
+  height: 16px;
 }
 
 .StoryViewer__meta {

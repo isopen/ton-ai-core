@@ -167,6 +167,24 @@ describe('HevcWorkerCore', () => {
         expect(frame.rgba).toBeUndefined();
     });
 
+    test('streaming append batches decode after the file completes', () => {
+        const posted: any[] = [];
+        const core = new HevcWorkerCore((msg) => posted.push(msg));
+        const mp4 = muxMp4(accessUnits(monoInter), 33, 18);
+        core.openStream('rgba');
+        core.setPlaying(true);
+        for (let off = 0; off < mp4.length; off += 17) core.append(mp4.subarray(off, Math.min(mp4.length, off + 17)));
+        core.end();
+        for (let t = 0; t <= 400 && !posted.some((m) => m.type === 'frame'); t += 40) core.setClock(t);
+        const ready = posted.find((m) => m.type === 'ready');
+        expect(ready).toBeTruthy();
+        expect(ready.width).toBe(33);
+        const frame = posted.find((m) => m.type === 'frame');
+        expect(frame).toBeTruthy();
+        expect(frame.rgba).toBeInstanceOf(Uint8Array);
+        core.close();
+    });
+
     test('reports failed for bytes that are not an HEVC mp4', () => {
         const posted: any[] = [];
         const core = new HevcWorkerCore((msg) => posted.push(msg));

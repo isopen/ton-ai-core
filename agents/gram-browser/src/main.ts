@@ -92,13 +92,8 @@ function initApp() {
         const cacheStore = (window as any).caches;
         cacheStore?.keys?.().then((keys: string[]) => Promise.all(keys.filter((k: string) => k.startsWith('gram-') && k !== 'gram-media-parts-v1').map((k: string) => cacheStore.delete(k)))).catch?.(() => {});
       } catch {}
-      navigator.serviceWorker.getRegistrations().then(async (regs) => {
-        await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
-        await navigator.serviceWorker.register('/sw.js').catch(() => {});
-      }).catch(() => {});
-    } else {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
   }
 
   const container = document.createElement('div');

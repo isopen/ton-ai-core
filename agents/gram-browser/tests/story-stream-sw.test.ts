@@ -2,6 +2,8 @@
  * @jest-environment jsdom
  */
 import { MessageChannel as NodeMessageChannel } from 'node:worker_threads';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 function fakeWorker(name: string): any {
   return {
@@ -203,6 +205,42 @@ describe('story streaming service worker lifecycle', () => {
     );
   });
 
+  test('dev bootstrap keeps the controlling service worker instead of unregistering it', () => {
+    const src = fs.readFileSync(path.join(process.cwd(), 'agents/gram-browser/src/main.ts'), 'utf8');
+    expect(src).not.toContain('.unregister(');
+    expect(src).toMatch(/serviceWorker\.register\('\/sw\.js', \{ updateViaCache: 'none' \}\)/);
+  });
+
+  test('setup waits for a controller change and attaches the activated worker once', async () => {
+    const worker = fakeWorker('activated');
+    const listeners: Record<string, Array<(...args: any[]) => void>> = {};
+    const serviceWorkerMock: any = {
+      controller: null,
+      register: jest.fn(async () => ({ active: worker, installing: null, waiting: null })),
+      addEventListener: jest.fn((type: string, fn: any) => {
+        (listeners[type] ||= []).push(fn);
+      }),
+      removeEventListener: jest.fn((type: string, fn: any) => {
+        listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
+      }),
+    };
+    Object.defineProperty(navigator, 'serviceWorker', { value: serviceWorkerMock, configurable: true });
+    const attach = jest.fn(() => true);
+    const state: any = { tgService: { current: { workerClient: {}, attachMediaPort: attach } } };
+    const mod = require('../src/app/gram-story-stream');
+    const pending = mod.setupStoryStreaming(state);
+    await new Promise((r) => setTimeout(r, 0));
+    serviceWorkerMock.controller = worker;
+    for (const fn of [...(listeners.controllerchange || [])]) fn();
+    await pending;
+    expect(serviceWorkerMock.register).toHaveBeenCalledWith('/sw.js', { updateViaCache: 'none' });
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(worker.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'media-port' }),
+      expect.anything(),
+    );
+  });
+
   test('SW media-need-port message forces channel re-attach and token repost', async () => {
     const worker = fakeWorker('worker');
     const listeners: Record<string, any> = {};
@@ -225,6 +263,64 @@ describe('story streaming service worker lifecycle', () => {
     expect(worker.postMessage).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'media-token', token: 'story:user_3:9:42' }),
     );
+  });
+
+  test('claims an already-active worker when the page is uncontrolled', async () => {
+    const worker = fakeWorker('active');
+    const listeners: Record<string, Array<(...args: any[]) => void>> = {};
+    const serviceWorkerMock: any = {
+      controller: null,
+      register: jest.fn(async () => ({ active: worker, installing: null, waiting: null })),
+      addEventListener: jest.fn((type: string, fn: any) => { (listeners[type] ||= []).push(fn); }),
+      removeEventListener: jest.fn((type: string, fn: any) => {
+        listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
+      }),
+    };
+    Object.defineProperty(navigator, 'serviceWorker', { value: serviceWorkerMock, configurable: true });
+    const attach = jest.fn(() => true);
+    const state: any = { tgService: { current: { workerClient: {}, attachMediaPort: attach } } };
+    const mod = require('../src/app/gram-story-stream');
+    const pending = mod.setupStoryStreaming(state);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'claim-clients' }));
+    serviceWorkerMock.controller = worker;
+    for (const fn of [...(listeners.controllerchange || [])]) fn();
+    await pending;
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(worker.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'media-port' }),
+      expect.anything(),
+    );
+  });
+
+  test('ensureStoryStreaming recovers an uncontrolled page by claiming the active worker', async () => {
+    const worker = fakeWorker('active');
+    const listeners: Record<string, Array<(...args: any[]) => void>> = {};
+    const serviceWorkerMock: any = {
+      controller: null,
+      register: jest.fn(async () => ({ active: worker, installing: null, waiting: null })),
+      addEventListener: jest.fn((type: string, fn: any) => { (listeners[type] ||= []).push(fn); }),
+      removeEventListener: jest.fn((type: string, fn: any) => {
+        listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
+      }),
+    };
+    Object.defineProperty(navigator, 'serviceWorker', { value: serviceWorkerMock, configurable: true });
+    const attach = jest.fn(() => true);
+    const state: any = { tgService: { current: { workerClient: {}, attachMediaPort: attach } } };
+    const mod = require('../src/app/gram-story-stream');
+    const pending = mod.ensureStoryStreaming(state, 800);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'claim-clients' }));
+    serviceWorkerMock.controller = worker;
+    for (const fn of [...(listeners.controllerchange || [])]) fn();
+    await expect(pending).resolves.toBe(true);
+    expect(attach).toHaveBeenCalledTimes(1);
+  });
+
+  test('service worker claims unchecked clients on request', () => {
+    const src = fs.readFileSync(path.join(process.cwd(), 'agents/gram-browser/public/sw.js'), 'utf8');
+    expect(src).toContain("data.type === 'claim-clients'");
+    expect(src).toContain('self.clients.claim()');
   });
 
   test('stream listeners attach even when SW activation fails at setup', async () => {

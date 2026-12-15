@@ -100,7 +100,7 @@ describe('StoriesRail loading ring', () => {
     container.remove();
   });
 
-  test('vertical wheel over the rail scrolls it horizontally on desktop', async () => {
+  test('vertical wheel over the rail does not hijack page scroll', async () => {
     const { container } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
     const list = container.querySelector('.StoriesRail__list') as HTMLElement;
@@ -116,7 +116,8 @@ describe('StoriesRail loading ring', () => {
     wheel.deltaMode = 0;
     list.dispatchEvent(wheel);
     await new Promise((r) => setTimeout(r, 30));
-    expect(scroller.scrollLeft).toBe(120);
+    expect(scroller.scrollLeft).toBe(0);
+    expect(wheel.defaultPrevented).toBe(false);
     container.remove();
   });
 
@@ -214,6 +215,60 @@ describe('StoriesRail loading ring', () => {
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_PHOTO', messageId: 'story:user_111:3', sizeType: 'x', url: 'blob:story-photo' });
     await new Promise((r) => setTimeout(r, 50));
     expect(container.querySelector('.StoriesRail__ring_loading')).toBeNull();
+    container.remove();
+  });
+});
+
+describe('StoriesRail live', () => {
+  test('a live story shows the LIVE badge on the ring', async () => {
+    const raw = {
+      _: 'stories.allStories',
+      peer_stories: [
+        {
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 333 },
+          max_read_id: 0,
+          stories: [{ _: 'storyItemSkipped', id: 11, date: 1100, expire_date: 9999, live: true }],
+        },
+      ],
+      users: [{ id: 333, first_name: 'Live', access_hash: 5 }],
+      chats: [],
+    };
+    const { container } = mountRail(raw);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(container.querySelector('.StoriesRail__live')?.textContent).toBe('LIVE');
+    container.remove();
+  });
+});
+
+describe('StoriesRail create', () => {
+  test('the plus on my story sends the chosen file', async () => {
+    const raw = {
+      _: 'stories.allStories',
+      peer_stories: [
+        {
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 111 },
+          max_read_id: 0,
+          stories: [
+            { _: 'storyItem', id: 3, date: 300, out: true, media: { _: 'messageMediaPhoto', photo: { id: 'p1', sizes: [{ _: 'photoSize', type: 'x', w: 800, h: 1200, size: 1000 }] } } },
+          ],
+        },
+      ],
+      users: [{ id: 111, first_name: 'Anna', access_hash: 4242 }],
+      chats: [],
+    };
+    const sent: File[] = [];
+    const { container } = mountRail(raw, { sendStory: async (file: File) => { sent.push(file); } });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(container.querySelector('.StoriesRail__add')).not.toBeNull();
+    const input = container.querySelector('.StoriesRail__file') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    const file = new File([new Uint8Array([1, 2, 3])], 'story.jpg', { type: 'image/jpeg' });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent).toEqual([file]);
     container.remove();
   });
 });

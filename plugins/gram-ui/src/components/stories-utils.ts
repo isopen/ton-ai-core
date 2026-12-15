@@ -53,7 +53,19 @@ function peerInfoOf(peer: any, users: Map<string, any>, chats: Map<string, any>)
 }
 
 export function storyItemFromRaw(raw: any): StoryItemView | null {
-  if (!raw || raw._ === 'storyItemDeleted' || raw._ === 'storyItemSkipped' || typeof raw.id !== 'number') return null;
+  if (!raw || raw._ === 'storyItemDeleted' || typeof raw.id !== 'number') return null;
+  if (raw._ === 'storyItemSkipped') {
+    if (!raw.live) return null;
+    return {
+      id: raw.id,
+      date: typeof raw.date === 'number' ? raw.date : 0,
+      expireDate: typeof raw.expire_date === 'number' ? raw.expire_date : undefined,
+      out: false,
+      pinned: false,
+      closeFriends: false,
+      live: true,
+    };
+  }
   const sent = raw.sent_reaction;
   return {
     id: raw.id,
@@ -88,10 +100,12 @@ export function storiesFromAllStories(raw: any, selfUserId: string): PeerStories
     }
     if (items.length === 0) continue;
     const mine = items.some((item) => item.out) || (!!selfUserId && peer.type === 'user' && peer.id === selfUserId);
+    const live = items.some((item) => item.live);
     entries.push({
       peer,
       maxReadId: Number(ps.max_read_id) || 0,
       mine,
+      ...(live ? { live: true } : {}),
       ...((!!ps.hidden || !!(raw as any).hidden) ? { hidden: true } : {}),
       stories: items,
     });

@@ -16,6 +16,7 @@ export class HevcWorkerCore {
     private lastPostedPts = -1;
     private timer: ReturnType<typeof setInterval> | null = null;
     private pending = new Uint8Array(0);
+    private pendingLength = 0;
     private streaming = false;
     private output: HevcOutput = 'rgba';
     private lastSeekAt = -Infinity;
@@ -29,6 +30,7 @@ export class HevcWorkerCore {
         this.streaming = true;
         this.output = output;
         this.pending = new Uint8Array(0);
+        this.pendingLength = 0;
     }
 
     open(bytes: Uint8Array, output: HevcOutput = 'rgba'): boolean {
@@ -38,15 +40,21 @@ export class HevcWorkerCore {
     }
 
     append(chunk: Uint8Array): void {
-        if (!this.streaming) return;
+        if (!this.streaming || !chunk.length) return;
         if (!this.playback) {
-            const merged = new Uint8Array(this.pending.length + chunk.length);
-            merged.set(this.pending);
-            merged.set(chunk, this.pending.length);
-            this.pending = merged;
-            const playback = HevcPlayback.createStream(this.pending);
+            const needed = this.pendingLength + chunk.length;
+            if (needed > this.pending.length) {
+                const capacity = Math.max(needed, this.pending.length * 2, 256 * 1024);
+                const grown = new Uint8Array(capacity);
+                grown.set(this.pending.subarray(0, this.pendingLength));
+                this.pending = grown;
+            }
+            this.pending.set(chunk, this.pendingLength);
+            this.pendingLength = needed;
+            const playback = HevcPlayback.createStream(this.pending.subarray(0, this.pendingLength));
             if (!playback) return;
             this.pending = new Uint8Array(0);
+            this.pendingLength = 0;
             this.playback = playback;
             playback.setOutput(this.output);
             this.post({ type: 'ready', width: playback.width, height: playback.height, durationMs: playback.durationMs });
@@ -90,6 +98,7 @@ export class HevcWorkerCore {
         this.playback = null;
         this.lastPostedPts = -1;
         this.pending = new Uint8Array(0);
+        this.pendingLength = 0;
         this.streaming = false;
     }
 
@@ -118,8 +127,9 @@ export class HevcWorkerCore {
             if (i > 0 && performance.now() >= deadline) return;
             const pushed = playback.decodeMore();
             let any = false;
+            const dueLimit = this.lastPostedPts < 0 ? this.clock + 1000 : this.clock + PRESENT_MARGIN_MS;
             for (;;) {
-                const due = playback.takeDue(this.clock + PRESENT_MARGIN_MS);
+                const due = playback.takeDue(dueLimit);
                 if (!due) break;
                 this.postFrame(due);
                 any = true;

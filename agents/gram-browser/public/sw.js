@@ -33,6 +33,10 @@ const isDevOrigin = () => {
 self.addEventListener('message', (event) => {
   const data = event.data;
   if (!data) return;
+  if (data.type === 'claim-clients') {
+    event.waitUntil(self.clients.claim());
+    return;
+  }
   if (data.type === 'media-port' && data.port) {
     if (mediaWorkerPort) {
       for (const [id, pending] of mediaPending) {

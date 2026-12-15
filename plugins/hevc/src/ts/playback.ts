@@ -12,6 +12,7 @@ export class HevcPlayback {
     readonly durationMs: number;
 
     private bytes: Uint8Array;
+    private byteLength: number;
     private samples: Mp4Sample[];
     private parameterSets: Uint8Array[];
     private dec: HevcVideoDecoder | null = null;
@@ -25,6 +26,7 @@ export class HevcPlayback {
 
     private constructor(bytes: Uint8Array, track: Mp4VideoTrack) {
         this.bytes = bytes;
+        this.byteLength = bytes.length;
         this.samples = track.samples;
         this.parameterSets = track.parameterSets;
         this.codec = track.codec;
@@ -59,12 +61,17 @@ export class HevcPlayback {
     }
 
     appendBytes(chunk: Uint8Array): number {
-        if (this.disposed || !this.dec || !this.streaming) return 0;
-        const merged = new Uint8Array(this.bytes.length + chunk.length);
-        merged.set(this.bytes);
-        merged.set(chunk, this.bytes.length);
-        this.bytes = merged;
-        const track = demuxMp4Video(this.bytes, true);
+        if (this.disposed || !this.dec || !this.streaming || !chunk.length) return 0;
+        const needed = this.byteLength + chunk.length;
+        if (needed > this.bytes.length) {
+            const capacity = Math.max(needed, this.bytes.length * 2, 256 * 1024);
+            const grown = new Uint8Array(capacity);
+            grown.set(this.bytes.subarray(0, this.byteLength));
+            this.bytes = grown;
+        }
+        this.bytes.set(chunk, this.byteLength);
+        this.byteLength = needed;
+        const track = demuxMp4Video(this.bytes.subarray(0, this.byteLength), true);
         if (!track) return 0;
         const before = this.samples.length;
         this.samples = track.samples;

@@ -6,12 +6,12 @@ import type { GramState } from './gram-state';
 import {
   addLog, setMessageCache, getMaxLoadedMsgId,
   applyReadReceipt, attachScrollRead, addOrphanedDialog,
-  resolveFwdHeader, saveStoriesCache,
+  resolveFwdHeader, saveStoriesCache, fetchStories,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, saveScrollPosition,
 } from './gram-utils';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
 import { mergeHistoryMessages, insertHistoryMessage, minPositiveHistoryId } from './gram-history';
-import { storyStreamUrl } from './gram-story-stream';
+import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 
 const histLog = getLogger('gram-browser:history');
@@ -55,6 +55,25 @@ function randomLong(): bigint {
   crypto.getRandomValues(words);
   return ((BigInt(words[1]) << 32n) | BigInt(words[0])) & 0x7fffffffffffffffn;
 }
+
+function videoMetaOf(file: File): Promise<{ width: number; height: number; duration: number }> {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement('video');
+    const url = URL.createObjectURL(file);
+    el.preload = 'metadata';
+    el.onloadedmetadata = () => {
+      const meta = { width: el.videoWidth, height: el.videoHeight, duration: el.duration };
+      URL.revokeObjectURL(url);
+      resolve(meta);
+    };
+    el.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('video metadata failed'));
+    };
+    el.src = url;
+  });
+}
+
 
 function newMessagesOf(data: any): any[] {
   const updates = data?.data;
@@ -712,6 +731,37 @@ export function createCallbacks(
       if (!svc) throw new Error('not connected');
       await svc.callRpc('stories.sendReaction', { peer: inputPeerOf(peer), story_id: storyId, reaction: { _: 'reactionEmoji', emoticon } });
     },
+    sendStory: async (file: File) => {
+      const svc = s.tgService.current;
+      if (!svc) throw new Error('not connected');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (!bytes.length) throw new Error('empty file');
+      const uploaded = await uploadBytes(svc, bytes);
+      if (!uploaded) throw new Error('upload failed');
+      const inputFile = { _: 'inputFile', id: uploaded.fileId, parts: uploaded.parts, name: file.name || 'story', md5_checksum: '' };
+      const mime = file.type || 'application/octet-stream';
+      let rawMedia: any;
+      if (mime.startsWith('video/')) {
+        const meta = await videoMetaOf(file);
+        rawMedia = {
+          _: 'inputMediaUploadedDocument',
+          file: inputFile,
+          mime_type: mime,
+          attributes: [{ _: 'documentAttributeVideo', duration: Math.max(1, Math.round(meta.duration)), w: Math.round(meta.width), h: Math.round(meta.height), supports_streaming: true }],
+        };
+      } else {
+        rawMedia = { _: 'inputMediaUploadedPhoto', file: inputFile };
+      }
+      const media = await svc.uploadMediaInput({ _: 'inputPeerSelf' }, rawMedia);
+      await svc.callRpc('stories.sendStory', {
+        peer: { _: 'inputPeerSelf' },
+        media,
+        privacy_rules: [{ _: 'inputPrivacyValueAllowAll' }],
+        random_id: randomLong(),
+        period: 86400,
+      });
+      await fetchStories(s, { force: true });
+    },
     sendMediaFiles: async (files: File[], caption: string) => {
       const p = s.selectedPeerRef.current;
       const tgui = s.tgui.current;
@@ -843,8 +893,12 @@ export function createCallbacks(
       if (!url) {
         const hasSw = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
         storyLog.warn('[stories] stream url unavailable key=' + key + ' doc=' + String(doc?.id ?? '') + ' swApi=' + hasSw + ' controller=' + (hasSw ? String(!!navigator.serviceWorker.controller) : 'n/a'));
+        void ensureStoryStreaming(s).catch(() => {});
       }
       return url;
+    },
+    ensureStoryStream: async () => {
+      await ensureStoryStreaming(s, 2500);
     },
     refreshStoryMedia: async (peer: PeerInfo, storyId: number) => {
       const svc = s.tgService.current;

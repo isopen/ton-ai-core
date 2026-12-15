@@ -1,5 +1,5 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
-import { useEffect, useRef } from '@ton-ai/atom/hooks';
+import { useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { getLogger } from '@ton-ai/gram-debug';
 import { getHevcWasmBinary } from '@ton-ai/hevc';
 import { YuvCanvasRenderer } from './yuv-canvas.js';
@@ -10,10 +10,11 @@ type HevcStoryMediaProps = {
   url: string;
   posterUrl?: string;
   paused: boolean;
+  muted: boolean;
   videoRefCb: (el: HTMLVideoElement | null) => void;
   onReady: () => void;
   onUnavailable: () => void;
-  onEnded: () => void;
+  onEnded: (info: { ctMs: number; durMs: number }) => void;
   onDuration: (ms: number) => void;
 };
 
@@ -32,7 +33,7 @@ function transferable(buffer: ArrayBufferLike): ArrayBuffer {
   throw new TypeError('shared buffer is not transferable');
 }
 
-export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, onUnavailable, onEnded, onDuration }: HevcStoryMediaProps) {
+export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onReady, onUnavailable, onEnded, onDuration }: HevcStoryMediaProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
@@ -40,6 +41,8 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
   cbRef.current = { videoRefCb, onReady, onUnavailable, onEnded, onDuration };
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const [readyUrl, setReadyUrl] = useState('');
+  const mediaReady = readyUrl === url;
 
   const mergedVideoRef = useRef((el: HTMLVideoElement | null) => {
     videoRef.current = el;
@@ -81,6 +84,8 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
     let renderer: YuvCanvasRenderer | null = null;
     let reportedAt = performance.now();
     let lastDrawnPts = 0;
+    const FIRST_BATCH_BYTES = 256 * 1024;
+    const STREAM_BATCH_BYTES = 1024 * 1024;
 
     fetch(url)
       .then(async (response) => {
@@ -136,6 +141,9 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
               }
               let best: WorkerFrame | null = null;
               for (const frame of frames) if (frame.pts <= ms) best = frame;
+              if (!best && !drawn) {
+                for (const frame of frames) if (!best || frame.pts < best.pts) best = frame;
+              }
               if (best && best.pts !== lastPts) {
                 draw(best, renderer);
                 lastPts = best.pts;
@@ -145,6 +153,7 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
                 frames = frames.filter((frame) => frame.pts > bestPts);
                 if (!drawn) {
                   drawn = true;
+                  setReadyUrl(url);
                   cbRef.current.onReady();
                 }
               }
@@ -170,6 +179,21 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
           cbRef.current.onUnavailable();
           return;
         }
+        let batchParts: Uint8Array[] = [];
+        let batchSize = 0;
+        const flushBatch = () => {
+          if (batchSize === 0) return;
+          const merged = new Uint8Array(batchSize);
+          let off = 0;
+          for (const part of batchParts) {
+            merged.set(part, off);
+            off += part.length;
+          }
+          batchParts = [];
+          batchSize = 0;
+          sentChunks += 1;
+          worker.postMessage({ type: 'chunk', bytes: merged.buffer }, [merged.buffer]);
+        };
         for (;;) {
           const { done, value } = await reader.read();
           if (cancelled) {
@@ -177,14 +201,15 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
             return;
           }
           if (done) {
+            flushBatch();
             worker.postMessage({ type: 'end' });
             return;
           }
           if (value && value.length) {
-            const copy = new Uint8Array(value.length);
-            copy.set(value);
-            sentChunks += 1;
-            worker.postMessage({ type: 'chunk', bytes: copy.buffer }, [copy.buffer]);
+            batchParts.push(value);
+            batchSize += value.length;
+            const target = sentChunks === 0 ? FIRST_BATCH_BYTES : STREAM_BATCH_BYTES;
+            if (batchSize >= target) flushBatch();
           }
         }
       })
@@ -210,7 +235,8 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
   useEffect(() => {
     const video = videoRef.current;
     if (video) {
-      if (paused) {
+      video.muted = muted;
+      if (paused || !mediaReady) {
         video.pause();
       } else {
         const attempt = video.play();
@@ -225,7 +251,7 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
       }
     }
     workerRef.current?.postMessage({ type: 'playing', value: !paused });
-  }, [paused, url]);
+  }, [paused, url, muted, mediaReady]);
 
   const onMeta = () => {
     const video = videoRef.current;
@@ -244,8 +270,10 @@ export function HevcStoryMedia({ url, posterUrl, paused, videoRefCb, onReady, on
         onLoadedMetadata={onMeta}
         onEnded={() => {
           const el = videoRef.current;
-          log.info('[stories] hevc ended at=' + (el ? Math.round(el.currentTime * 1000) : -1) + ' dur=' + (el && Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : -1));
-          cbRef.current.onEnded();
+          const ctMs = el ? Math.round(el.currentTime * 1000) : -1;
+          const durMs = el && Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : -1;
+          log.info('[stories] hevc ended at=' + ctMs + ' dur=' + durMs);
+          cbRef.current.onEnded({ ctMs, durMs });
         }}
         onError={() => log.warn('[stories] hevc audio element error ' + url.slice(0, 40))}
       />

@@ -10,6 +10,7 @@ import { StoryViewer } from '../dist/components/story-viewer.js';
 import { Shimmer } from '../dist/primitives/shimmer.js';
 import { storiesFromAllStories } from '../dist/components/stories-utils.js';
 import { initHevcWasm } from '@ton-ai/hevc';
+import { setScope } from '@ton-ai/gram-debug';
 
 const RAW = {
   _: 'stories.allStories',
@@ -325,6 +326,29 @@ describe('StoryViewer media requests', () => {
     expect(container.querySelector('.StoryViewer_is-buffering')).toBeNull();
     expect(container.querySelector('video.StoryViewer__media')).toBeNull();
     expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
+    container.remove();
+  });
+
+  test('a streamed story shows the red stream badge', async () => {
+    setScope('gram-ui:media-source-badge', { enabled: true });
+    const { container, dispatchRef } = mountViewer(1, {});
+    await new Promise((r) => setTimeout(r, 50));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+    await new Promise((r) => setTimeout(r, 50));
+    const badge = container.querySelector('.StoryViewer__sourceBadge') as HTMLElement;
+    expect(badge).not.toBeNull();
+    expect(badge.textContent).toBe('stream · mp4');
+    expect(badge.getAttribute('style') || '').toContain('background:#ef4444');
+    expect(badge.getAttribute('title')).toContain('video/mp4');
+    expect(badge.getAttribute('title')).toContain('loading');
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement | null;
+    if (video) {
+      Object.defineProperty(video, 'readyState', { value: 4, configurable: true });
+      video.dispatchEvent(new Event('canplay'));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(badge.getAttribute('title')).toContain('loaded');
+      expect(badge.getAttribute('title')).not.toContain('loading');
+    }
     container.remove();
   });
 
@@ -1142,6 +1166,97 @@ describe('StoryViewer HEVC fallback', () => {
     container.remove();
   });
 
+  test('an HEVC-only story recovers the stream controller before whole-file download', async () => {
+    mockFetch(() => new Promise(() => {}));
+    const wholeFile: string[] = [];
+    let streamReady = false;
+    let ensureCalls = 0;
+    const raw = JSON.parse(JSON.stringify(RAW));
+    raw.peer_stories[0].stories[1].media.document.attributes = [{ _: 'documentAttributeVideo', duration: 9, video_codec: 'hevc' }];
+    const { container, stateRef } = mountViewerRaw(raw, 1, {
+      ensureHevcDecoder: async () => true,
+      ensureStoryStream: async () => {
+        ensureCalls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        streamReady = true;
+      },
+      storyVideoStreamUrl: () => (streamReady ? '/media/stream/recovered' : null),
+      downloadStoryMedia: async (_media: any, key: string) => {
+        wholeFile.push(key);
+        return { unsupported: true, codec: 'hvc1', hevc: true };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(ensureCalls).toBeGreaterThanOrEqual(1);
+    expect(wholeFile).toHaveLength(0);
+    expect(stateRef.current.documentUrls['story:user_111:7']).toBe('/media/stream/recovered');
+    expect(container.querySelector('.StoryViewer__hevcCanvas')).not.toBeNull();
+    container.remove();
+  });
+
+  test('a video story waits for stream recovery before requesting the document', async () => {
+    const seen: any[] = [];
+    const onDoc = (e: Event) => seen.push((e as CustomEvent).detail);
+    window.addEventListener('tg-download-document', onDoc);
+    let streamReady = false;
+    let ensureCalls = 0;
+    const { container } = mountViewer(1, {
+      ensureStoryStream: async () => {
+        ensureCalls += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        streamReady = true;
+      },
+      storyVideoStreamUrl: () => (streamReady ? '/media/stream/recovered' : null),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seen.filter((d) => d && d.messageId === 'story:user_111:7')).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(ensureCalls).toBeGreaterThanOrEqual(1);
+    expect(seen.find((d) => d && d.messageId === 'story:user_111:7')).toBeTruthy();
+    window.removeEventListener('tg-download-document', onDoc);
+    container.remove();
+  });
+
+  test('an ended event without media info does not advance the story', async () => {
+    mockFetch(() => new Promise(() => {}));
+    const { container, dispatchRef, stateRef } = mountViewer(1, {
+      downloadStoryMedia: async () => ({ unsupported: true, codec: 'hvc1', hevc: true }),
+    });
+    await sleep();
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:hevc' });
+    await sleep();
+    const stageVideo = container.querySelector('.StoryViewer__stage video') as HTMLVideoElement;
+    stageVideo.dispatchEvent(new Event('loadedmetadata'));
+    await sleep();
+    const hidden = container.querySelector('.StoryViewer__hevcAudio') as HTMLVideoElement;
+    expect(hidden).not.toBeNull();
+    hidden.dispatchEvent(new Event('ended'));
+    await sleep(80);
+    expect(stateRef.current.storyViewer?.peerKey).toBe('user_111');
+    expect(stateRef.current.storyViewer?.index).toBe(1);
+    container.remove();
+  });
+
+  test('returning to an HEVC story keeps the wasm player instead of the video element', async () => {
+    mockFetch(() => new Promise(() => {}));
+    const raw = JSON.parse(JSON.stringify(RAW));
+    raw.peer_stories[0].stories[1].media.document.attributes = [{ _: 'documentAttributeVideo', duration: 9, video_codec: 'hevc' }];
+    const { container, dispatchRef } = mountViewerRaw(raw, 1, {
+      ensureHevcDecoder: async () => true,
+      downloadStoryMedia: async () => ({ unsupported: true, codec: 'hvc1', hevc: true }),
+    });
+    await sleep();
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/story%3Auser_111%3A7' });
+    await sleep();
+    dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 0 } });
+    await sleep();
+    dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 1 } });
+    await sleep();
+    expect(container.querySelector('.StoryViewer__hevcCanvas')).not.toBeNull();
+    expect(container.querySelector('.VideoPlayer__media')).toBeNull();
+    container.remove();
+  });
+
   test('a failing decoder falls back to the placeholder instead of a black screen', async () => {
     mockFetch(() => Promise.reject(new Error('offline test')));
     const { container, dispatchRef } = mountViewer(1, {
@@ -1156,6 +1271,121 @@ describe('StoryViewer HEVC fallback', () => {
     await sleep();
     expect(container.querySelector('.StoryViewer__hevcCanvas')).toBeNull();
     expect(container.querySelector('.StoryViewer__placeholder')).not.toBeNull();
+    container.remove();
+  });
+});
+
+describe('StoryViewer revisit', () => {
+  const sleep = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+
+  test('revisiting a finished story advances again instead of sticking', async () => {
+    const raw = {
+      _: 'stories.allStories',
+      peer_stories: [
+        {
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 111 },
+          max_read_id: 0,
+          stories: [
+            { _: 'storyItem', id: 3, date: 300, media: { _: 'messageMediaPhoto', photo: { id: 'p1', sizes: [{ _: 'photoSize', type: 'x', w: 800, h: 1200, size: 1000 }] } } },
+            { _: 'storyItem', id: 7, date: 700, media: { _: 'messageMediaDocument', document: { id: 'd1', mime_type: 'video/mp4', size: 5000, thumbs: [{ type: 'w', w: 320, h: 180 }], attributes: [{ _: 'documentAttributeVideo', duration: 9 }] } } },
+          ],
+        },
+        {
+          _: 'peerStories',
+          peer: { _: 'peerUser', user_id: 222 },
+          max_read_id: 0,
+          stories: [{ _: 'storyItem', id: 9, date: 900, media: { _: 'messageMediaPhoto', photo: { id: 'p9', sizes: [{ _: 'photoSize', type: 'x', w: 800, h: 1200, size: 1000 }] } } }],
+        },
+      ],
+      users: [
+        { id: 111, first_name: 'Anna', access_hash: 1 },
+        { id: 222, first_name: 'Boris', access_hash: 2 },
+      ],
+      chats: [],
+    };
+    const { container, dispatchRef, stateRef } = mountViewerRaw(raw, 1);
+    await sleep();
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await sleep();
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('canplay'));
+    await sleep();
+    video.dispatchEvent(new Event('ended'));
+    await sleep();
+    expect(stateRef.current.storyViewer?.peerKey).toBe('user_222');
+
+    dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 1 } });
+    await sleep();
+    const again = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(again).not.toBeNull();
+    again.dispatchEvent(new Event('canplay'));
+    await sleep();
+    again.dispatchEvent(new Event('ended'));
+    await sleep();
+    expect(stateRef.current.storyViewer?.peerKey).toBe('user_222');
+    container.remove();
+  });
+});
+
+describe('StoryViewer stream revisit', () => {
+  const sleep = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+
+  test('returning to a story re-registers its media stream', async () => {
+    const streams: string[] = [];
+    const { container, dispatchRef } = mountViewer(1, {
+      storyVideoStreamUrl: (_media: any, key: string) => {
+        streams.push(key);
+        return '/media/stream/' + encodeURIComponent(key);
+      },
+    });
+    await sleep();
+    const first = streams.filter((k) => k === 'story:user_111:7').length;
+    expect(first).toBeGreaterThan(0);
+    dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 0 } });
+    await sleep();
+    dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 1 } });
+    await sleep();
+    expect(streams.filter((k) => k === 'story:user_111:7').length).toBeGreaterThan(first);
+    container.remove();
+  });
+});
+
+describe('StoryViewer video download', () => {
+  const sleep = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+
+  test('video story downloads the playing stream next to its source badge', async () => {
+    const clicks: Array<{ href: string | null; download: string | null }> = [];
+    const spy = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicks.push({ href: this.getAttribute('href'), download: this.getAttribute('download') });
+    });
+    try {
+      const { container, dispatchRef } = mountViewer(1, {});
+      await sleep();
+      dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: '/media/stream/token' });
+      await sleep();
+      const actions = container.querySelector('.StoryViewer__mediaActions') as HTMLElement;
+      const badge = actions.querySelector('.StoryViewer__sourceBadge');
+      const button = actions.querySelector('.StoryViewer__download') as HTMLButtonElement;
+      expect(badge).not.toBeNull();
+      expect(button).not.toBeNull();
+      expect(button.previousElementSibling).toBe(badge);
+      expect(button.disabled).toBe(false);
+      expect(button.getAttribute('data-format')).toBe('mp4');
+      expect(button.getAttribute('data-filename')).toBe('story.mp4');
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(clicks).toEqual([{ href: '/media/stream/token', download: 'story.mp4' }]);
+      container.remove();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('photo story has no video download button', async () => {
+    const { container } = mountViewer(0, {});
+    await sleep();
+    expect(container.querySelector('.StoryViewer__mediaActions .tgui-media-download')).toBeNull();
     container.remove();
   });
 });
