@@ -111,3 +111,51 @@ describe('startAtBottom keeps the bottom on late content growth', () => {
     });
   });
 });
+
+describe('appending to a top-anchored list keeps the top', () => {
+  let sh = 120;
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    sh = 120;
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 200 });
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => sh });
+  });
+
+  afterEach(() => {
+    delete (HTMLElement.prototype as any).clientHeight;
+    delete (HTMLElement.prototype as any).scrollHeight;
+    delete (HTMLElement.prototype as any).getBoundingClientRect;
+  });
+
+  test('late data growth does not pin the list to the bottom', (done) => {
+    let setData: ((v: { id: number; label: string }[]) => void) | null = null;
+    const App: ComponentType = () => {
+      const [data, setState] = useState(generateItems(2));
+      setData = setState;
+      return h('div', { style: { height: '200px' } },
+        h(VirtualList as any, {
+          data,
+          estimatedItemHeight: 50,
+          estimateItem: () => 50,
+          containerHeight: 200,
+          renderItem: ({ item }: { item: { id: number; label: string } }) => renderRow(item),
+        }));
+    };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    render(App, container);
+    queueMicrotask(() => {
+      const listEl = listElOf(container);
+      expect(listEl.scrollTop).toBe(0);
+      sh = 900;
+      setData!(generateItems(18));
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          expect(listEl.scrollTop).toBe(0);
+          done();
+        });
+      });
+    });
+  });
+});

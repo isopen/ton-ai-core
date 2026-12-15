@@ -1308,6 +1308,7 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
           estimatedItemHeight={48}
           estimateItem={estimateRowHeight}
           startAtBottom={!hasUnread}
+          pinAppendToBottom
           keyExtractor={rowKeyOf}
           scrollToKey={jumpToUnread ? rows[firstUnreadRowIdx]?.key : undefined}
           initialScrollKey={restoreApplicable ? restoreKey : undefined}

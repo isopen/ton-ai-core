@@ -1739,6 +1739,48 @@ describe('VirtualList edge branches', () => {
     });
   });
 
+  test('onEndReached fires again after data grows while staying near the bottom', (done) => {
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 200 });
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => 550 });
+    let endReached = 0;
+    let setData: ((updater: (prev: { id: number; label: string }[]) => { id: number; label: string }[]) => void) | null = null;
+
+    const App: ComponentType = () => {
+      const [data, setState] = useState(generateItems(10));
+      setData = setState as any;
+      return h('div', { style: { height: '200px' } },
+        h(VirtualList as any, {
+          data,
+          itemHeight: 50,
+          containerHeight: 200,
+          overscan: 0,
+          onEndReached: () => { endReached++; },
+          onEndReachedThreshold: 0.5,
+          renderItem: ({ item }: { item: { id: number; label: string } }) =>
+            h('div', { key: item.id, 'data-testid': 'item' }, item.label),
+        })
+      );
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    render(App, container);
+
+    queueMicrotask(() => {
+      const listEl = listElOf(container);
+      listEl.scrollTop = 350;
+      listEl.dispatchEvent(new Event('scroll'));
+      afterScroll(() => {
+        expect(endReached).toBe(1);
+        setData?.((prev) => [...prev, { id: prev.length, label: 'Item ' + prev.length }]);
+        afterScroll(() => {
+          expect(endReached).toBe(2);
+          done();
+        });
+      });
+    });
+  });
+
   test('startAtBottom effect returns early after the user scrolls', (done) => {
     let setData: ((v: { id: number; label: string }[]) => void) | null = null;
     const items = generateItems(20);

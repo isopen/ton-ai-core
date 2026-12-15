@@ -19,6 +19,7 @@ export interface VirtualListProps<T> {
   onReadyContent?: (el: HTMLDivElement) => void;
   onVisibleRangeChange?: (start: number, end: number) => void;
   startAtBottom?: boolean;
+  pinAppendToBottom?: boolean;
   scrollToKey?: string | number;
   initialScrollKey?: string | number;
   topLoader?: VNode;
@@ -45,6 +46,7 @@ export function VirtualList<T>(raw: VirtualListProps<T>): VNode {
     onReadyContent,
     onVisibleRangeChange,
     startAtBottom,
+    pinAppendToBottom,
     scrollToKey,
     initialScrollKey,
     topLoader,
@@ -55,6 +57,7 @@ export function VirtualList<T>(raw: VirtualListProps<T>): VNode {
   } = raw;
 
   const dynamicMode = itemHeight == null;
+  const pinAppend = pinAppendToBottom ?? !!startAtBottom;
   const estH = itemHeight ?? estHUser ?? 60;
   const safeOverscan = Math.max(0, Math.min(Number.isFinite(overscan) ? overscan : 3, 50));
   const safeInitial = Math.max(1, Math.min(Number.isFinite(initialNumToRender) ? initialNumToRender : 10, 100));
@@ -99,6 +102,7 @@ export function VirtualList<T>(raw: VirtualListProps<T>): VNode {
     return len + '|' + first + '|' + q + '|' + mid + '|' + last;
   }
   const endReachedRef = useRef(false);
+  const endReachedDataLenRef = useRef(0);
   const nearTopFiredRef = useRef(false);
   const readyFired = useRef(false);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
@@ -326,7 +330,7 @@ export function VirtualList<T>(raw: VirtualListProps<T>): VNode {
           const el = containerRef.current;
           if (!el) return;
 
-          if (wasAtBottom && el.scrollTop === oldST) {
+          if (pinAppend && wasAtBottom && el.scrollTop === oldST) {
             const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
             if (el.scrollTop !== maxTop) {
               armSuppress(maxTop);
@@ -358,7 +362,7 @@ export function VirtualList<T>(raw: VirtualListProps<T>): VNode {
               return;
             }
           }
-          if (oldSH > 0 && el.scrollTop === oldST) {
+          if (pinAppend && oldSH > 0 && el.scrollTop === oldST) {
             const diff = el.scrollHeight - oldSH;
             if (diff !== 0) {
               armSuppress(oldST + diff);
@@ -549,15 +553,17 @@ export function VirtualList<T>(raw: VirtualListProps<T>): VNode {
       scrollRafRef.current = 0;
       const v = pendingScrollRef.current;
       pendingScrollRef.current = -1;
+      if (el.isConnected && dynamicMode) updateAnchor(el);
       if (v >= 0) setScrollTop(v);
-      if (el.isConnected) {
-        if (dynamicMode) updateAnchor(el);
-        updateThumb();
-      }
+      if (el.isConnected) updateThumb();
     });
   }, [dynamicMode, estH, onNearTop]);
 
   useEffect(() => {
+    if (data.length !== endReachedDataLenRef.current) {
+      endReachedDataLenRef.current = data.length;
+      endReachedRef.current = false;
+    }
     if (!onEndReached || data.length === 0) return;
     const scrollBottom = scrollTop + containerHeight;
     const threshold = onEndReachedThreshold * containerHeight;
