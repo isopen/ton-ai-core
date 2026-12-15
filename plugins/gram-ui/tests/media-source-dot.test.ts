@@ -31,6 +31,7 @@ describe('media source dot', () => {
 
     ['cdn-server', 'tgui-media-source-badge--srv', 'cdn-server'],
     ['migrate-server', 'tgui-media-source-badge--srv', 'migrate-server'],
+    ['stream', 'tgui-media-source-badge--stream', 'stream'],
     ['unknown', 'tgui-media-source-badge--db', 'unknown'],
     ['glyph', 'tgui-media-source-badge--glyph', 'text glyph'],
   ])('source %s renders modifier %s with label %s', async (source, mod, label) => {
@@ -47,9 +48,22 @@ describe('media source dot', () => {
     }
   });
 
+  test('stream badge renders the red stream label', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const Probe: any = () => h(MediaSourceBadge as any, { source: 'stream', variant: 'badge', absolute: false });
+    render(Probe, container);
+    await new Promise((r) => setTimeout(r, 20));
+    const badge = container.querySelector('.tgui-media-source-badge') as HTMLElement;
+    expect(badge).not.toBeNull();
+    expect(badge.textContent).toBe('stream');
+    expect(badge.getAttribute('style') || '').toContain('background:#ef4444');
+    document.body.removeChild(container);
+  });
+
   test('dot styling lives in css', () => {
     const css = fs.readFileSync(path.join(process.cwd(), 'plugins/gram-ui/dist/styles.css'), 'utf8');
-    for (const mod of ['db', 'srv', 'glyph']) {
+    for (const mod of ['db', 'srv', 'stream', 'glyph']) {
       expect(css).toContain(`.tgui-media-source-badge--${mod}`);
     }
     expect(css).toContain('background: var(--dot)');

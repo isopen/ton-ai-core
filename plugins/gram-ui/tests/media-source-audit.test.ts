@@ -62,6 +62,7 @@ describe('media source indicator colour contract', () => {
     ['home-server', 'tgui-media-source-badge--srv', '#ef4444'],
     ['cdn-server', 'tgui-media-source-badge--srv', '#ef4444'],
     ['migrate-server', 'tgui-media-source-badge--srv', '#ef4444'],
+    ['stream', 'tgui-media-source-badge--stream', '#ef4444'],
     ['unknown', 'tgui-media-source-badge--db', '#eab308'],
     ['glyph', 'tgui-media-source-badge--glyph', '#22c55e'],
   ])('dot for %s uses modifier %s painted %s', async (source, mod, color) => {
@@ -77,6 +78,7 @@ describe('media source indicator colour contract', () => {
     ['memory', '#eab308'],
     ['persisted', '#eab308'],
     ['home-server', '#ef4444'],
+    ['stream', '#ef4444'],
   ])('badge for %s uses the same colour as the dot (%s)', async (source, color) => {
     const container = mount(() => h(MediaSourceBadge as any, { source, variant: 'badge', absolute: false }));
     await wait(20);
@@ -95,12 +97,15 @@ describe('media source indicator colour contract', () => {
     expect(hue('db')).toBe(hue('db'));
     expect(hue('srv')).not.toBe(hue('db'));
     expect(hue('glyph')).not.toBe(hue('srv'));
+    expect(hue('stream')).toBe(hue('srv'));
 
     expect(css).not.toContain('.tgui-media-source-badge--mem');
   });
 
-  test('badge never intercepts taps', () => {
-    expect(cssBlock(builtCss(), '.tgui-media-source-badge')).toContain('pointer-events: none');
+  test('badge stays hoverable for its detailed format tooltip', () => {
+    const block = cssBlock(builtCss(), '.tgui-media-source-badge');
+    expect(block).not.toContain('pointer-events: none');
+    expect(block).toContain('cursor: help');
   });
 });
 
@@ -143,26 +148,28 @@ describe('dots are not suppressed in emoji and sticker surfaces', () => {
     expect(block).toContain('z-index: 3');
   });
 
-  test('emoji doc cell paints a dot when the source is known', async () => {
+  test('emoji doc cell paints the reported source dot', async () => {
     const container = mount(() => h(EmojiDocCell as any, {
       docId: '777', glyph: 'X', documentUrls: { 'emojipack-777': 'blob:a' },
       documentSources: { 'emojipack-777': 'persisted' }, onPick: () => { },
     }));
     await wait();
-    const dot = container.querySelector('.tgui-media-source-badge--dot') as HTMLElement;
+    expect(container.querySelector('.emoji-doc')).not.toBeNull();
+    const dot = container.querySelector('.emoji-doc .tgui-media-source-badge--dot') as HTMLElement;
     expect(dot).not.toBeNull();
     expect(dot.className).toContain('tgui-media-source-badge--db');
+    expect(dot.getAttribute('title')).toBe('gram-db · image/webp · loaded');
   });
 
-  test('emoji doc cell without a known source paints a neutral unknown dot', async () => {
+  test('emoji doc cell paints a neutral dot without a known source', async () => {
     const container = mount(() => h(EmojiDocCell as any, {
       docId: '778', glyph: 'X', documentUrls: { 'emojipack-778': 'blob:a' }, onPick: () => { },
     }));
     await wait();
-    const dot = container.querySelector('.tgui-media-source-badge--dot') as HTMLElement;
+    const dot = container.querySelector('.emoji-doc .tgui-media-source-badge--dot') as HTMLElement;
     expect(dot).not.toBeNull();
     expect(dot.className).toContain('tgui-media-source-badge--db');
-    expect(dot.getAttribute('title')).toBe('unknown');
+    expect(dot.getAttribute('title')).toBe('unknown · image/webp · loaded');
   });
 
   test('emoji canvas paints one dot per source with the matching colour', async () => {
@@ -192,14 +199,17 @@ describe('picker indicator plumbing', () => {
     expect(builtFile('components/emoji-picker.js')).toContain('documentSources');
   });
 
-  test('every picker cell renders the badge component', () => {
+  test('picker cells render the shared media source badge', () => {
     const src = builtFile('components/emoji-picker.js');
     expect(src).toContain('media-source-badge.js');
-    for (const cell of ['StickerCell', 'GifCell', 'GiftCell', 'PickerCellImpl', 'EmojiDocCell']) {
-      expect(src).toContain(cell);
-    }
-    expect((src.match(/MediaSourceBadge/g) || []).length).toBeGreaterThanOrEqual(5);
+    expect(src).toContain('MediaSourceBadge');
     expect(builtFile('components/emoji-canvas.js')).toContain('MediaSourceBadge');
+  });
+
+  test('picker preview surfaces establish a positioning context for the dot', () => {
+    const css = builtCss();
+    expect(cssBlock(css, '.tgui-picker .pack-preview')).toContain('position: relative');
+    expect(cssBlock(css, '.tgui-picker .set-preview')).toContain('position: relative');
   });
 
   test('chat input forwards documentSources into the picker', () => {

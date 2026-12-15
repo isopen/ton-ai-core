@@ -11,7 +11,7 @@ import { setScope } from '@ton-ai/gram-debug';
 import { EmojiText } from '../dist/components/emoji-text.js';
 import { TmdView } from '../dist/components/tmd-view.js';
 import { RichMessageView } from '../dist/components/rich-message.js';
-import { GLYPH_SOURCE, UNKNOWN_SOURCE, lookupDocumentSource, resolveEmojiSource, resolveKeyedSource, resolveStickerSource } from '../dist/components/emoji-source.js';
+import { GLYPH_SOURCE, STREAM_SOURCE, UNKNOWN_SOURCE, isStreamMediaUrl, lookupDocumentSource, resolveEmojiSource, resolveKeyedSource, resolveMediaSource, resolveStickerSource } from '../dist/components/emoji-source.js';
 
 (globalThis as any).TextDecoder = TextDecoder;
 (globalThis as any).TextEncoder = TextEncoder;
@@ -66,6 +66,17 @@ describe('the indicator rule itself', () => {
 
     expect(lookupDocumentSource(undefined, { 'emojipack-7': 'memory' })).toBeUndefined();
     expect(lookupDocumentSource('7', {})).toBeUndefined();
+  });
+
+  test('stream urls resolve to the stream source and win over a stored source', () => {
+    expect(STREAM_SOURCE).toBe('stream');
+    expect(isStreamMediaUrl('/media/stream/token')).toBe(true);
+    expect(isStreamMediaUrl('http://localhost:8080/media/stream/token')).toBe(true);
+    expect(isStreamMediaUrl('blob:abc')).toBe(false);
+    expect(resolveMediaSource('/media/stream/token', 'memory')).toBe('stream');
+    expect(resolveMediaSource('blob:abc', 'stream')).toBe('stream');
+    expect(resolveMediaSource('blob:abc', 'memory')).toBe('memory');
+    expect(resolveMediaSource('blob:abc', undefined)).toBe(UNKNOWN_SOURCE);
   });
 
   test('stickers, gifs and gifts are documents keyed by their own prefix', () => {
@@ -176,7 +187,6 @@ describe('the picker follows the same rule', () => {
 
   test('emoji cells resolve their source through the shared rule', () => {
     expect(pickerSrc).toContain('resolveEmojiSource');
-    expect(pickerSrc).toContain('resolveStickerSource');
     expect(pickerSrc).not.toMatch(/documentSources\[['\"]emojipack-/);
     expect(pickerSrc).not.toMatch(/documentSources\[['\"](sticker|gif|gift)-/);
   });

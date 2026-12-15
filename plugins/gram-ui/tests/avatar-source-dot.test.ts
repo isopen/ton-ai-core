@@ -73,6 +73,14 @@ describe('avatar source dot', () => {
     expect(clip.contains(dot)).toBe(false);
   });
 
+  test('a streamed avatar paints the red stream dot', () => {
+    const container = renderInto(h(Avatar as any, { url: '/media/stream/avatar', initial: 'AB', color: '#1a4d8c', size: 'small', source: 'memory' }));
+    const dot = container.querySelector('.tgui-media-source-badge--dot') as HTMLElement;
+    expect(dot).not.toBeNull();
+    expect(dot.className).toContain('tgui-media-source-badge--stream');
+    expect(dot.getAttribute('title')).toBe('stream · image/jpeg · loaded');
+  });
+
   test('an avatar with a picture but no reported source paints a neutral dot', () => {
     const container = renderInto(h(Avatar as any, { url: 'blob:av', initial: 'AB', color: '#1a4d8c', size: 'small' }));
     const dot = container.querySelector('.tgui-media-source-badge--dot') as HTMLElement;

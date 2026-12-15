@@ -252,9 +252,14 @@ export function CustomEmojiNode({ documentId, alt, documentUrls, messageId }: { 
   const source = richSourceFor(messageId, documentId);
   useEffect(() => {
     if (!url && documentId) {
-      try {
-        window.dispatchEvent(new CustomEvent('tg-fetch-custom-emoji', { detail: { ids: [String(documentId)] } }));
-      } catch {}
+      const fire = () => {
+        try {
+          window.dispatchEvent(new CustomEvent('tg-fetch-custom-emoji', { detail: { ids: [String(documentId)] } }));
+        } catch {}
+      };
+      fire();
+      const t = window.setInterval(fire, 2500);
+      return () => window.clearInterval(t);
     }
   }, [documentId, url]);
   if (normalizeEmoji(alt || '').startsWith('⬛')) return <span class="rich-ce-dot" data-doc-id={documentId} />;

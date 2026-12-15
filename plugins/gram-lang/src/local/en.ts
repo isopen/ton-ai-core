@@ -23,6 +23,7 @@ export const BUILTIN_STRINGS: Record<string, Record<string, string>> = {
     linkFailed: 'Failed to load link preview.',
     viewerPrev: 'Previous',
     viewerNext: 'Next',
+    mediaDownload: 'Download',
     storiesLabel: 'Stories',
     storyMy: 'My story',
     storyReplyPh: 'Reply to story…',

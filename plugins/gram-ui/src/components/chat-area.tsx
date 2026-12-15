@@ -32,7 +32,7 @@ import { MediaPlayer } from './media-player.js';
 import { VideoMessage } from './video-message.js';
 import { PhotoLoader } from './photo-loader.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, resolveEmojiFormat, resolveMediaSource } from './emoji-source.js';
 import { WebPageBubble } from './link-preview.js';
 import { GiftCard, giftOfMessage, giftComment, isGiftCollection, describeGift, giftStickerResolution } from './gift-card.js';
 import { giftArtworkDocument, giftStickerIsEmptyRef, giftStickerIsVideo } from './gift-shared.js';
@@ -251,7 +251,7 @@ export function StickerBubble({ m, timeStr, out, status, documentUrls, documentP
   const mimeLc = (doc?.mime_type || '').toLowerCase();
   const isTgs = mimeLc === 'application/x-tgsticker';
   const isVideoSticker = mimeLc.startsWith('video/');
-  const url = documentUrls[m.id] || '';
+  const url = documentUrls[m.id] || (doc?.id != null ? (documentUrls as Record<string, string>)['sticker-' + String(doc.id)] || '' : '');
   const progress = documentProgress?.[m.id] ?? -1;
   const isLoading = !url && progress >= 0 && progress < 100;
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -291,7 +291,6 @@ export function StickerBubble({ m, timeStr, out, status, documentUrls, documentP
   useEffect(() => {
     if (!visible) return;
     if (url) return;
-    if (downloadAttempts >= STICKER_DOWNLOAD_MAX_ATTEMPTS) return;
     requestDocument(doc, m.id, 1, { tag: 'StickerBubble' });
     const t = setTimeout(() => {
       setDownloadAttempts((a) => a + 1);
@@ -303,6 +302,10 @@ export function StickerBubble({ m, timeStr, out, status, documentUrls, documentP
     setAnimFailed(false);
     setAnimRetries(0);
   }, [url]);
+
+  useEffect(() => {
+    setDownloadAttempts(0);
+  }, [m.id]);
 
   useEffect(() => {
     if (!animFailed || animRetries >= STICKER_ANIM_RETRY_MAX) return;
@@ -321,6 +324,10 @@ export function StickerBubble({ m, timeStr, out, status, documentUrls, documentP
 
   const staticThumb = buildDocumentThumb(doc);
   const downloadFailed = downloadAttempts >= STICKER_DOWNLOAD_MAX_ATTEMPTS;
+  const docFormat = mediaFormatFromDocument(doc, url);
+  const mediaFormat = docFormat.format
+    ? docFormat
+    : resolveEmojiFormat(doc?.id, url, isTgs ? 'tgs' : isVideoSticker ? 'video' : 'img');
 
   const effectVt = doc?.video_thumbs?.find((v: any) => v.type === 'f');
   const effectUrl = effectVt?.url || '';
@@ -399,7 +406,7 @@ export function StickerBubble({ m, timeStr, out, status, documentUrls, documentP
           }
         </div>
         {}
-        <MediaSourceBadge source={documentSource || UNKNOWN_SOURCE} variant="dot" />
+        <MediaSourceBadge source={resolveMediaSource(url, documentSource || UNKNOWN_SOURCE)} variant="dot" format={mediaFormat.format} formatDetail={mediaFormat.detail} loading={false} />
       </div>
       <div class="tgui-sticker-meta">
         <span class="MessageBubble__time">{timeStr}</span>
@@ -432,6 +439,8 @@ function PhotoBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, 
   }
 
   const imgWidth = imgSpec ? Math.min(imgSpec.width || 320, 320) : 0;
+  const photoUrl = imgSpec?.original?.url || imgSpec?.medium?.url || imgSpec?.thumbnail?.url || '';
+  const photoFormat = mediaFormatFromPhoto(m.media?.photo, photoUrl);
 
   const photoSizes = m.media?.photo?.sizes;
   const { hasAnyUrl } = photoAvailability(m.media?.photo);
@@ -499,7 +508,7 @@ function PhotoBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, 
             </>
           )
         ) : null}
-        <MediaSourceBadge source={cacheSource || UNKNOWN_SOURCE} />
+        <MediaSourceBadge source={resolveMediaSource(photoUrl, cacheSource || UNKNOWN_SOURCE)} format={photoFormat.format} formatDetail={photoFormat.detail} loading={isPreloading} />
         {!m.message ? (
           <div class="MessageBubble__meta MessageBubble__meta_overlay">
             <span class="MessageBubble__time">{timeStr}</span>
@@ -687,6 +696,7 @@ function GiftBubble({ m, documentUrl, documentProgress, documentSource }: {
   }, [playing, url]);
 
   const giftRenderId = 'gift-' + String(stickerDoc?.id || m.id);
+  const giftFormat = mediaFormatFromDocument(stickerDoc, url);
 
   const isVideoSticker = !isTgs && !isPremiumGift && giftStickerIsVideo(stickerDoc);
   const giftThumb = buildDocumentThumb(stickerDoc);
@@ -710,7 +720,7 @@ function GiftBubble({ m, documentUrl, documentProgress, documentSource }: {
     <div class="tgui-service-msg" ref={handleRef}>
       {visual}
       {}
-      {stickerDoc ? <MediaSourceBadge source={documentSource || UNKNOWN_SOURCE} variant="dot" /> : null}
+      {stickerDoc ? <MediaSourceBadge source={resolveMediaSource(url, documentSource || UNKNOWN_SOURCE)} variant="dot" format={giftFormat.format} formatDetail={giftFormat.detail} loading={false} /> : null}
       {wantsVisual && isTgs && url ? <span class="tgui-gift-label">🎁 {label}</span> : null}
     </div>
   );
@@ -983,6 +993,8 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
   const showDownBtn = useShowGotoBottom(peerKeyForList, Array.isArray(state.messages) && state.messages.length > 0, syncNewBelow);
   const [visRange, setVisRange] = useState<[number, number]>([0, 0]);
   const [viewer, setViewer] = useState<{ items: MediaViewerItem[]; index: number } | null>(null);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
   const sabPrev = useRef<boolean | null>(null);
   const wallReqRef = useRef<Record<string, string>>({});
   const wallSigRef = useRef('');
@@ -1008,7 +1020,11 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
           dispatch({ type: 'TOGGLE_REACTION', messageId: msgId, emoji });
           window.dispatchEvent(new CustomEvent('tg-emoji-reaction', { detail: { messageId: msgId, emoji, adding } }));
         },
-        onOpenPhoto: (image) => setViewer({ items: [{ kind: 'photo', m: null, image }], index: 0 }),
+        onOpenPhoto: (image) => {
+          const live = latestStateRef.current;
+          const msg = (live.messages || []).find((mm: any) => mm.id === msgId) || null;
+          setViewer({ items: [{ kind: 'photo', m: msg, image }], index: 0 });
+        },
         onOpenViewer: (item) => setViewer({ items: [item], index: 0 }),
         onOpenPeer: (peer) => dispatch({ type: 'SET_SELECTED_PEER', peer }),
       };
@@ -1340,6 +1356,8 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
                   return {
                     m: mm,
                     image: null,
+                    cacheSource: state.documentSources?.[mm.id] || state.photoSources?.[mm.id],
+                    sourceUrl: state.documentUrls?.[mm.id] || '',
                     video: {
                       duration: vattr?.duration || 0,
                       w: vattr?.w || 0,
@@ -1348,7 +1366,9 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
                     },
                   };
                 }
-                return { m: mm, image: buildImageSpec(mm), cacheSource: state.photoSources?.[mm.id] };
+                const img = buildImageSpec(mm);
+                const sourceUrl = img?.original?.url || img?.medium?.url || img?.thumbnail?.url || '';
+                return { m: mm, image: img, cacheSource: state.photoSources?.[mm.id] || state.documentSources?.[mm.id], sourceUrl };
               });
               const viewerItems: MediaViewerItem[] = row.msgs.map(mm => {
                 if (getMediaType(mm.media) === 'video') {
@@ -1403,6 +1423,8 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
           items={viewer.items}
           index={viewer.index}
           documentUrls={state.documentUrls || {}}
+          photoSources={state.photoSources || {}}
+          documentSources={state.documentSources || {}}
           getMessage={(id) => state.messages.find(mm => mm.id === id) || null}
           onClose={() => setViewer(null)}
           onNavigate={(idx) => setViewer(v => v ? { ...v, index: idx } : v)}

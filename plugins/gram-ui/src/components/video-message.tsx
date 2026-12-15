@@ -3,7 +3,8 @@ import { useState, useEffect, useRef, useCallback, useDomEvent } from '@ton-ai/a
 import { buildDocumentThumb, animationsOff } from '../utils.js';
 import { MediaCaption } from './media-caption.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { MediaDownloadButton } from './media-download-button.js';
+import { UNKNOWN_SOURCE, isStreamMediaUrl, mediaFormatFromDocument, resolveMediaSource } from './emoji-source.js';
 import { requestDocument, requestDocumentThumb } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
 import { Spinner } from '../primitives/spinner.js';
@@ -21,13 +22,6 @@ function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
 
-function IconDownload() {
-  return (
-    <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M12 3.5v10.2M12 13.7l-3.6-3.6M12 13.7l3.6-3.6"/><path d="M5 17.5h14"/>
-    </svg>
-  );
-}
 function IconMore() {
   return (
     <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
@@ -39,6 +33,13 @@ function IconCheckDouble() {
   return (
     <svg class="icon" width="15" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M1.5 12.8l4 4 8-9"/><path d="M7.5 12.8l4 4 9-10"/>
+    </svg>
+  );
+}
+function IconRefresh() {
+  return (
+    <svg class="icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" />
     </svg>
   );
 }
@@ -83,6 +84,7 @@ export function VideoMessage(props: VideoMessageProps) {
   const pendingSeekRef = useRef<number | null>(null);
   const autoPlayFlagRef = useRef(false);
   const failedUrlRef = useRef('');
+  const streamRetriedUrlRef = useRef('');
   const lastStepAtRef = useRef(0);
 
   const [inView, setInView] = useState(true);
@@ -141,10 +143,12 @@ export function VideoMessage(props: VideoMessageProps) {
   const [muted, setMuted] = useState(false);
   const [videoMuted, setVideoMuted] = useState(false);
   const [volume, setVolume] = useState(1);
+  const [playerNonce, setPlayerNonce] = useState(0);
   const prevVolumeRef = useRef(0);
 
   const doc = m.media?.document;
   const url = documentUrls[m.id] || '';
+  const mediaFormat = mediaFormatFromDocument(doc, url);
   const storeSource = useDocSource(m.id);
   const storeProgress = useDocProgress(m.id);
   const storeSources = useDocSourcesMap();
@@ -164,6 +168,7 @@ export function VideoMessage(props: VideoMessageProps) {
   if (url && url.startsWith('/media/stream/')) streamDocRef.current = doc;
   useEffect(() => {
     failedUrlRef.current = '';
+    streamRetriedUrlRef.current = '';
     setMediaDuration(0);
     pendingSeekRef.current = null;
     setLoaded(false);
@@ -293,6 +298,17 @@ export function VideoMessage(props: VideoMessageProps) {
 
   const onErr = () => {
     if (failedUrlRef.current === url) return;
+    if (isStreamMediaUrl(url) && streamRetriedUrlRef.current !== url) {
+      streamRetriedUrlRef.current = url;
+      failedUrlRef.current = '';
+      setLoaded(false);
+      autoPlayFlagRef.current = false;
+      playingRef.current = true;
+      setUiState('playing');
+      try { window.dispatchEvent(new CustomEvent('tg-media-stream-warm', { detail: { document: doc, messageId: m.id } })); } catch {}
+      setPlayerNonce((n) => n + 1);
+      return;
+    }
     failedUrlRef.current = url;
     try { window.dispatchEvent(new CustomEvent('tg-media-stream-failed', { detail: { messageId: m.id, documentId: doc?.id } })); } catch {}
     setLoaded(false);
@@ -389,7 +405,7 @@ export function VideoMessage(props: VideoMessageProps) {
           onMouseLeave={() => setIsHover(false)}
         >
           {isRealVideo && url ? (
-            <VideoPlayer
+            <VideoPlayer key={'video-' + playerNonce} variant="chat"
               src={url}
               posterUrl={thumb?.url || undefined}
               paused={uiState !== 'playing'}
@@ -441,25 +457,24 @@ export function VideoMessage(props: VideoMessageProps) {
               </svg>
             </button>
           ) : null}
+          {uiState === 'error' ? (
+            <button
+              type="button"
+              class="VideoPlayer__centerBtn"
+              style="opacity:1;pointer-events:auto;"
+              data-action="retry"
+              aria-label="Retry"
+              onClick={(e: any) => { e.stopPropagation(); toggle(); }}
+            >
+              <IconRefresh />
+            </button>
+          ) : null}
 
           {}
           <div class="video-message__top">
             <div class="video-message__top-right">
-              <MediaSourceBadge source={cacheSource || UNKNOWN_SOURCE} absolute={false} />
-              <button type="button" class="badge badge--icon video-message__action" data-action="download" onClick={(e: any) => {
-                e.stopPropagation();
-                const doc = m.media?.document;
-                const fnAttr = Array.isArray(doc?.attributes) ? doc.attributes.find((a: any) => a._ === 'documentAttributeFilename') : null;
-                const fileName = fnAttr?.file_name || doc?.file_name || 'video.mp4';
-                const link = document.createElement('a');
-                link.href = url;
-                link.download = fileName;
-                document.body.appendChild(link);
-                link.click();
-                document.body.removeChild(link);
-              }}>
-                <IconDownload />
-              </button>
+              <MediaSourceBadge source={resolveMediaSource(url, cacheSource || UNKNOWN_SOURCE)} absolute={false} format={mediaFormat.format} formatDetail={mediaFormat.detail} loading={false} />
+              <MediaDownloadButton url={url} document={doc} format={mediaFormat.format} fallbackName="video" className="video-message__action" />
             </div>
           </div>
 

@@ -2,7 +2,8 @@ import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef, useState, useDomEvent } from '@ton-ai/atom/hooks';
 import { buildDocumentThumb } from '../utils.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { MediaDownloadButton } from './media-download-button.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, resolveMediaSource } from './emoji-source.js';
 import { requestDocument } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
 import { Spinner } from '../primitives/spinner.js';
@@ -23,6 +24,7 @@ export function GifPlayer(props: GifPlayerProps) {
   const cacheSource = documentSources?.[m.id];
   const doc = m.media?.document;
   const url = documentUrls[m.id] || '';
+  const mediaFormat = mediaFormatFromDocument(doc, url);
   const progress = documentProgress?.[m.id] ?? -1;
   const isLoading = !url && progress >= 0 && progress < 100;
   const thumb = buildDocumentThumb(doc);
@@ -152,7 +154,10 @@ export function GifPlayer(props: GifPlayerProps) {
               onClick={onOpenViewer ? handleImageClick : undefined}
             />
           )}
-          <MediaSourceBadge source={cacheSource || UNKNOWN_SOURCE} />
+          <div class="tgui-media-controls">
+            <MediaSourceBadge source={resolveMediaSource(url, cacheSource || UNKNOWN_SOURCE)} absolute={false} format={mediaFormat.format} formatDetail={mediaFormat.detail} loading={false} />
+            {isVideoGif ? <MediaDownloadButton url={url} document={doc} format={mediaFormat.format} fallbackName="animation" /> : null}
+          </div>
         </>
       ) : (
         <div class="tgui-media-preview tgui-media-preview_loading" style={containerStyle} onClick={isLoading ? undefined : triggerDownload}>

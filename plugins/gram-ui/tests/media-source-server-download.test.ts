@@ -147,7 +147,8 @@ describe('cache cleared: server downloads paint a red circle in the chat', () =>
     expect(host.state().documentSources['11']).toBe(source);
     expect(container.querySelectorAll(mod)).toHaveLength(1);
     expect(container.querySelectorAll('.tgui-media-source-badge--dot')).toHaveLength(1);
-    expect(container.querySelector('.tgui-media-source-badge--dot')!.getAttribute('title')).toBe(source);
+    const title = container.querySelector('.tgui-media-source-badge--dot')!.getAttribute('title') || '';
+    expect(title.startsWith(source + ' · image/webp')).toBe(true);
   });
 
   test('a source-less dispatch logs the diagnostic and paints a neutral dot', async () => {

@@ -60,7 +60,7 @@ describe('captions follow the same indicator rule as message text', () => {
     const dots = root.querySelectorAll('.tgui-media-source-badge--dot');
     expect(dots).toHaveLength(1);
     expect((dots[0] as HTMLElement).className).toContain('--srv');
-    expect((dots[0] as HTMLElement).getAttribute('title')).toBe('cdn-server');
+    expect((dots[0] as HTMLElement).getAttribute('title')).toBe('cdn-server · image/webp · loaded');
   });
 
   test('a caption with no sources still marks its glyphs', async () => {

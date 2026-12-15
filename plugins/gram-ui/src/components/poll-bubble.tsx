@@ -10,7 +10,7 @@ import { Checkbox } from '../primitives/checkbox.js';
 import { Image } from '../primitives/image.js';
 import { PhotoLoader } from './photo-loader.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { UNKNOWN_SOURCE, mediaFormatFromPhoto, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
 import { VideoMessage } from './video-message.js';
 import { MediaPlayer } from './media-player.js';
 import { buildImageSpec, isInlinePhotoSize } from './photo-spec.js';
@@ -211,6 +211,8 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
   const isPreloading = !!attachedPhoto && !hasAnyUrl;
   const photoFailed = attachedPhoto?.failed === true;
   const attachImgWidth = attachSpec ? Math.min(attachSpec.width || 320, 320) : 0;
+  const attachPhotoUrl = attachSpec?.original?.url || attachSpec?.medium?.url || attachSpec?.thumbnail?.url || '';
+  const attachPhotoFormat = attachedPhoto ? mediaFormatFromPhoto(attachedPhoto, attachPhotoUrl) : mediaFormatFromUrl(attachPhotoUrl);
   const answerMediaSig = answers.map((a: any) => {
     const am = a?.media;
     if (!am) return '-';
@@ -370,7 +372,7 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
                 <button class="tgui-photo-error-retry" type="button" onClick={retryPhoto}>{t(S.PHOTO_RETRY)}</button>
               </div>
             ) : null}
-            <MediaSourceBadge key="src" source={photoSource || UNKNOWN_SOURCE} />
+            <MediaSourceBadge key="src" source={resolveMediaSource(attachPhotoUrl, photoSource || UNKNOWN_SOURCE)} format={attachPhotoFormat.format || undefined} formatDetail={attachPhotoFormat.detail || undefined} loading={isPreloading} />
           </div>
         </div>
       ) : attachVideo && videoM ? (

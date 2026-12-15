@@ -5,7 +5,8 @@ import { buildDocumentThumb, isAnimatedMedia } from '../utils.js';
 import { GifPlayer } from './gif-player.js';
 import { MediaCaption } from './media-caption.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { MediaDownloadButton } from './media-download-button.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, resolveMediaSource } from './emoji-source.js';
 import { requestDocument } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
 import { Spinner } from '../primitives/spinner.js';
@@ -95,13 +96,14 @@ export function MediaPlayer(props: MediaPlayerProps) {
   const containerStyle = displayW && displayH ? `width:${displayW}px;height:${displayH}px` : displayW ? `width:${displayW}px` : '';
 
   const cacheSource = documentSources?.[m.id];
+  const mediaFormat = mediaFormatFromDocument(doc, url);
 
   return (
     <div class={cls} style={containerStyle}>
       <div class="tgui-media-container" style={containerStyle}>
         {url ? (
           <>
-          <VideoPlayer
+          <VideoPlayer variant="chat"
             src={url}
             allowMutedFallback
             preload="auto"
@@ -114,7 +116,10 @@ export function MediaPlayer(props: MediaPlayerProps) {
               requestDocument(doc, m.id, 2, { tag: 'MediaPlayer' });
             }}
           />
-          <MediaSourceBadge source={cacheSource || UNKNOWN_SOURCE} />
+          <div class="tgui-media-controls">
+            <MediaSourceBadge source={resolveMediaSource(url, cacheSource || UNKNOWN_SOURCE)} absolute={false} format={mediaFormat.format} formatDetail={mediaFormat.detail} loading={false} />
+            <MediaDownloadButton url={url} document={doc} format={mediaFormat.format} fallbackName="video" />
+          </div>
           </>
         ) : (
           <div class="tgui-media-preview" style={containerStyle} onClick={isLoading ? undefined : triggerDownload}>

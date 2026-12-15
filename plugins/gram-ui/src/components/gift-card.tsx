@@ -9,7 +9,7 @@ import { getLogger } from '@ton-ai/gram-debug';
 import { AnimatedSticker } from './animated-sticker.js';
 import { useNearViewport } from './use-near-viewport.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
 import { requestDocument, requestPhoto } from './media-source.js';
 import { buildDocumentThumb } from '../utils.js';
 
@@ -320,9 +320,9 @@ export function GiftCard({ m, gift, comment, documentUrl, documentSource, photoS
       >
         {visual}
         {doc
-          ? <MediaSourceBadge source={documentSource || UNKNOWN_SOURCE} variant="dot" />
+          ? <MediaSourceBadge source={resolveMediaSource(artUrl, documentSource || UNKNOWN_SOURCE)} variant="dot" format={mediaFormatFromDocument(doc, artUrl).format} formatDetail={mediaFormatFromDocument(doc, artUrl).detail} loading={false} />
           : artUrl
-            ? <MediaSourceBadge source={photoSource || UNKNOWN_SOURCE} variant="dot" />
+            ? <MediaSourceBadge source={resolveMediaSource(artUrl, photoSource || UNKNOWN_SOURCE)} variant="dot" format={mediaFormatFromUrl(artUrl).format || 'jpeg'} formatDetail={mediaFormatFromUrl(artUrl).detail || 'image/jpeg'} loading={false} />
             : null}
       </GiftBackdrop>
 

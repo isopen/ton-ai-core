@@ -5,6 +5,9 @@ import type { ImageSpec } from '../types.js';
 import { buildImageSpec, VIEWER_PHOTO_PRIO, getPhotoQuality } from './photo-spec.js';
 import { requestPhoto, requestDocument } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
+import { MediaSourceBadge } from './media-source-badge.js';
+import { MediaDownloadButton } from './media-download-button.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
 import { Spinner } from '../primitives/spinner.js';
 
 export interface MediaViewerPhotoItem {
@@ -53,21 +56,28 @@ export function MediaViewer({
   items,
   index,
   documentUrls,
+  photoSources,
+  documentSources,
   getMessage,
   onClose,
   onNavigate,
 }: {
   items: MediaViewerItem[];
   index: number;
-  documentUrls?: Record<number, string>;
+  documentUrls?: Record<number | string, string>;
+  photoSources?: Record<number | string, string>;
+  documentSources?: Record<number | string, string>;
   getMessage?: (messageId: number) => any | null;
   onClose: () => void;
   onNavigate?: (index: number) => void;
 }) {
   const item = items[index] || null;
   const isPhoto = item?.kind === 'photo';
+  const isVideo = item?.kind === 'video';
   const isWallpaper = item?.kind === 'wallpaper';
   const image = isPhoto && item ? item.image : null;
+  const videoMessage = isVideo && item ? (item as MediaViewerVideoItem).m : null;
+  const videoUrl = videoMessage ? (documentUrls?.[videoMessage.id] || '') : '';
 
   if (!(window as any).__MV_BUILD__) (window as any).__MV_BUILD__ = 'mv3-hqgate';
 
@@ -81,6 +91,7 @@ export function MediaViewer({
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [videoReady, setVideoReady] = useState(false);
 
   const quality = getPhotoQuality();
   const hqReady = !!activeImage && activeImage.maxSizeDownloaded !== false;
@@ -132,6 +143,10 @@ export function MediaViewer({
     setScale(1);
     setOffset({ x: 0, y: 0 });
   }, [isPhoto ? (activeImage?.id || image?.id) : item && item.kind === 'video' ? (item as any).m?.id : undefined]);
+
+  useEffect(() => {
+    setVideoReady(false);
+  }, [videoMessage?.id, videoUrl]);
 
   function handleWheel(e: WheelEvent) {
     if (scale <= 1) return;
@@ -186,6 +201,36 @@ export function MediaViewer({
 
   if (!item) return null;
 
+  let badgeSource = '';
+  let badgeFormat = '';
+  let badgeDetail = '';
+  let badgeLoading: boolean | undefined;
+  if (isPhoto && activeImage) {
+    const photoMessage = liveM || item.m;
+    const photoId = photoMessage?.id;
+    const photoUrl = bestSrc || activeImage.original?.url || activeImage.medium?.url || activeImage.thumbnail?.url || '';
+    const trackedSource = photoId != null ? (photoSources?.[photoId] || documentSources?.[photoId]) : undefined;
+    const messageMedia = photoMessage?.media;
+    const doc = messageMedia?.document || messageMedia?.attached_media?.document;
+    const photo = messageMedia?.photo || messageMedia?.attached_media?.photo || item.m?.media?.photo || liveM?.media?.photo;
+    const formatted = doc
+      ? mediaFormatFromDocument(doc, photoUrl)
+      : photo
+        ? mediaFormatFromPhoto(photo, photoUrl)
+        : mediaFormatFromUrl(photoUrl);
+    badgeSource = resolveMediaSource(photoUrl, trackedSource, UNKNOWN_SOURCE);
+    badgeFormat = formatted.format;
+    badgeDetail = formatted.detail;
+    badgeLoading = !(showFrame && photoUrl);
+  } else if (isVideo && videoMessage) {
+    const trackedSource = videoMessage.id != null ? documentSources?.[videoMessage.id] : undefined;
+    const formatted = mediaFormatFromDocument(videoMessage.media?.document, videoUrl);
+    badgeSource = resolveMediaSource(videoUrl, trackedSource, UNKNOWN_SOURCE);
+    badgeFormat = formatted.format;
+    badgeDetail = formatted.detail;
+    badgeLoading = !videoUrl || !videoReady;
+  }
+
   const canPrev = index > 0;
   const canNext = index < items.length - 1;
   const cursor = isDragging ? 'grabbing' : scale > 1 ? 'grab' : '';
@@ -198,6 +243,27 @@ export function MediaViewer({
   return (
     <div class="MediaViewer" role="dialog" aria-modal="true" onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd}>
       <div class="MediaViewer__backdrop" onClick={handleBackdropClick} />
+      <div class="MediaViewer__controls">
+        {badgeSource ? (
+          <MediaSourceBadge
+            source={badgeSource}
+            absolute={false}
+            className="MediaViewer__sourceBadge"
+            format={badgeFormat || undefined}
+            formatDetail={badgeDetail || undefined}
+            loading={badgeLoading}
+          />
+        ) : null}
+        {isVideo && videoMessage ? (
+          <MediaDownloadButton
+            url={videoUrl}
+            document={videoMessage.media?.document}
+            format={badgeFormat || undefined}
+            fallbackName="video"
+            className="MediaViewer__download"
+          />
+        ) : null}
+      </div>
       {items.length > 1 ? (
         <span class="MediaViewer__counter">{index + 1} / {items.length}</span>
       ) : null}
@@ -245,13 +311,13 @@ export function MediaViewer({
           {(item as MediaViewerWallpaperItem).content}
         </div>
       ) : (
-        <VideoViewerContent item={item as MediaViewerVideoItem} documentUrls={documentUrls} />
+        <VideoViewerContent item={item as MediaViewerVideoItem} documentUrls={documentUrls} onReady={() => setVideoReady(true)} />
       )}
     </div>
   );
 }
 
-function VideoViewerContent({ item, documentUrls }: { item: MediaViewerVideoItem; documentUrls?: Record<number, string> }) {
+function VideoViewerContent({ item, documentUrls, onReady }: { item: MediaViewerVideoItem; documentUrls?: Record<number | string, string>; onReady?: () => void }) {
   const m = item.m;
   const url = documentUrls?.[m.id] || '';
   const requestedRef = useRef(false);
@@ -280,7 +346,7 @@ function VideoViewerContent({ item, documentUrls }: { item: MediaViewerVideoItem
         <img class="MediaViewer__thumb" src={item.thumbUrl} />
       ) : null}
       {url && !broken ? (
-        <VideoPlayer
+        <VideoPlayer variant="fullscreen"
           src={url}
           posterUrl={item.thumbUrl || undefined}
           allowMutedFallback
@@ -289,6 +355,7 @@ function VideoViewerContent({ item, documentUrls }: { item: MediaViewerVideoItem
           showControls
           showVolume
           className="MediaViewer__video"
+          onReady={onReady}
           onPlaybackFailed={fail}
         />
       ) : (

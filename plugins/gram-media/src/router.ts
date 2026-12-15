@@ -699,7 +699,7 @@ export class GramMediaRouter {
         const kind = kindOverride !== undefined ? kindOverride : this.emojiKindFor(mime);
         const json = this.tgsJsonByUrl.get(url);
         this.emitWindow('tg-emoji-url', {
-            docId: String(docId), url, kind, json,
+            docId: String(docId), url, kind, json, mime: String(mime || ''),
         });
     }
 

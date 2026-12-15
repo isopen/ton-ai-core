@@ -100,9 +100,9 @@ describe('the palette is red and yellow, with green as the one exception', () =>
   const css = () => fs.readFileSync(path.join(process.cwd(), 'plugins/gram-ui/dist/styles.css'), 'utf8');
   const hue = (sel: string) => (new RegExp('\\.' + sel + '\\s*\\{[^}]*--dot:\\s*([^;\\\\]+)').exec(css()) || [])[1];
 
-  test('exactly three buckets are defined', () => {
+  test('the source buckets are defined, with stream sharing the red network palette', () => {
     const defined = [...css().matchAll(/\.tgui-media-source-badge--([a-z]+)\s*\{[^}]*--dot:/g)].map((m) => m[1]);
-    expect([...new Set(defined)].sort()).toEqual(['db', 'glyph', 'srv']);
+    expect([...new Set(defined)].sort()).toEqual(['db', 'glyph', 'srv', 'stream']);
 
     for (const gone of ['unknown', 'cdn', 'migrate', 'mem']) {
       expect(css()).not.toContain('.tgui-media-source-badge--' + gone);
@@ -113,6 +113,7 @@ describe('the palette is red and yellow, with green as the one exception', () =>
     expect(hue('tgui-media-source-badge--glyph')).toBe('#22c55e');
     expect(hue('tgui-media-source-badge--db')).toBe('#eab308');
     expect(hue('tgui-media-source-badge--srv')).toBe('#ef4444');
+    expect(hue('tgui-media-source-badge--stream')).toBe('#ef4444');
   });
 
   test('an unreported origin is yellow, never grey', () => {
@@ -127,7 +128,7 @@ describe('the palette is red and yellow, with green as the one exception', () =>
     return wait().then(() => {
       const dot = container.querySelector('.tgui-media-source-badge--dot') as HTMLElement;
       expect(dot.className).toContain('--db');
-      expect(dot.getAttribute('title')).toBe('unknown');
+      expect(dot.getAttribute('title')).toBe('unknown · image/webp · loaded');
       document.body.innerHTML = '';
     });
   });
@@ -144,7 +145,7 @@ describe('the palette is red and yellow, with green as the one exception', () =>
     return wait().then(() => {
       const dot = container.querySelector('.tgui-media-source-badge--dot') as HTMLElement;
       expect(dot.className).toContain('--srv');
-      expect(dot.getAttribute('title')).toBe('migrate-server');
+      expect(dot.getAttribute('title')).toBe('migrate-server · image/webp · loaded');
       document.body.innerHTML = '';
     });
   });

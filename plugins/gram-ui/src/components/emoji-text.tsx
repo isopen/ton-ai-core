@@ -2,11 +2,11 @@ import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef, useState, useDomEvent } from '@ton-ai/atom/hooks';
 import { useDocSourcesMap } from '../doc-state.js';
 import { createContext, useContext } from '@ton-ai/atom/context';
-import { EmojiCanvas, StaticEmojiText, fetchEmojiData, getCachedEmojiData, subscribeEmojiData, useMessageFontSize } from './emoji-canvas.js';
+import { EmojiCanvas, StaticEmojiText, fetchEmojiData, getCachedEmojiData, getEmojiDocKind, subscribeEmojiData, useMessageFontSize } from './emoji-canvas.js';
 import type { EmojiSegment } from './emoji-canvas.js';
 import { TgsPlayer } from './tgs-player.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE, resolveEmojiSource } from './emoji-source.js';
+import { UNKNOWN_SOURCE, resolveEmojiFormat, resolveEmojiSource, resolveMediaSource } from './emoji-source.js';
 import { ensureEmojiStickers, getEmojiAlt, getEmojiDocId, isEmojiStickersLoaded, matchEmojiRuns, normalizeEmoji, requestEmojiDownload, resolveEntityDocId, subscribeEmojiMap } from './emoji-store.js';
 import { messageFontPx, MESSAGE_FONT_DEFAULT } from '../utils.js';
 import { getLogger } from '@ton-ai/gram-debug';
@@ -193,8 +193,9 @@ export function AnimatedEmoji({ docId, url, alt, size = 56, autoplay = true, loo
   }
   const inner = <EmojiInline docId={docId} url={url} alt={alt} size={size} autoplay={autoplay} loop={loop} playKey={playKey} showLastFrame={showLastFrame} fontScaled={fontScaled} />;
 
-  const effSource = source ?? (docId ? resolveEmojiSource(docId, documentSources) : UNKNOWN_SOURCE);
-  return <span style="position:relative;display:inline-block">{inner}<MediaSourceBadge source={effSource} variant="dot" absolute={true} /></span>;
+  const effSource = resolveMediaSource(url, source ?? (docId ? resolveEmojiSource(docId, documentSources) : UNKNOWN_SOURCE));
+  const effFormat = resolveEmojiFormat(docId, url, docId ? getEmojiDocKind(docId) : null);
+  return <span style="position:relative;display:inline-block">{inner}<MediaSourceBadge source={effSource} variant="dot" absolute={true} format={effFormat.format || undefined} formatDetail={effFormat.detail || undefined} loading={effFormat.format ? (url ? false : true) : undefined} /></span>;
 }
 
 function appendMappedRuns(segments: EmojiSegment[], value: string): void {

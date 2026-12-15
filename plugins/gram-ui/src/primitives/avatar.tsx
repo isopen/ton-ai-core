@@ -1,7 +1,7 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
 import { Image } from './image.js';
 import { MediaSourceBadge } from '../components/media-source-badge.js';
-import { UNKNOWN_SOURCE } from '../components/emoji-source.js';
+import { UNKNOWN_SOURCE, mediaFormatFromUrl, resolveMediaSource } from '../components/emoji-source.js';
 import type { ImageSpec } from '../types.js';
 
 interface AvatarProps {
@@ -30,6 +30,9 @@ export function Avatar({ url, blurUrl, initial, color, size = 'medium', classNam
     original: { url, width: dim, height: dim },
   } : undefined;
   const initialCls = 'Avatar__initial' + (initial.length > 1 ? ' Avatar__initial_double' : '');
+  const urlFormat = mediaFormatFromUrl(url);
+  const blurFormat = mediaFormatFromUrl(blurUrl);
+  const mediaFormat = urlFormat.format ? urlFormat : (blurFormat.format ? blurFormat : { format: 'jpeg', detail: 'image/jpeg' });
   return (
     <div class={cls} style={`background:${color};position:relative`}>
       <div class="Avatar__clip">
@@ -38,7 +41,7 @@ export function Avatar({ url, blurUrl, initial, color, size = 'medium', classNam
         {imageSpec && <Image image={imageSpec} width={dim} lazy={false} />}
       </div>
       {}
-      {(url || blurUrl) ? <MediaSourceBadge source={source || UNKNOWN_SOURCE} variant="dot" /> : null}
+      {(url || blurUrl) ? <MediaSourceBadge source={resolveMediaSource(url || blurUrl, source || UNKNOWN_SOURCE)} variant="dot" format={mediaFormat.format || undefined} formatDetail={mediaFormat.detail || undefined} loading={mediaFormat.format ? false : undefined} /> : null}
     </div>
   );
 }

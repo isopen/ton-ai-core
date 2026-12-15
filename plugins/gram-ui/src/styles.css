@@ -3526,19 +3526,6 @@ body {
 }
 .badge .icon { width: 13px; height: 13px; }
 .badge--icon .icon { width: 14px; height: 14px; }
-.video-message__top-right .video-message__action {
-  opacity: 0;
-  transform: translateY(-4px);
-  pointer-events: none;
-  transition: opacity 0.16s ease, transform 0.16s ease;
-}
-.video-message__frame.is-hover .video-message__top-right .video-message__action,
-.video-message__frame.is-active .video-message__top-right .video-message__action {
-  opacity: 1;
-  transform: none;
-  pointer-events: auto;
-}
-
 .icon-play, .icon-pause, .icon-warning, .icon-volume, .icon-mute { display: none; }
 [data-state="ready"] .icon-play,
 [data-state="loading"] .icon-play,
@@ -4147,7 +4134,66 @@ body {
   font-size: 10px;
   line-height: 14px;
   white-space: nowrap;
+  pointer-events: auto;
+  cursor: help;
+}
+
+.tgui-media-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(13, 16, 22, 0.55);
+  color: #ffffff;
+  cursor: pointer;
+  pointer-events: auto;
+  flex: 0 0 auto;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition: background-color 150ms ease, opacity 150ms ease;
+}
+
+.tgui-media-download:hover:not(:disabled) {
+  background: rgba(13, 16, 22, 0.78);
+}
+
+.tgui-media-download:active:not(:disabled) {
+  background: rgba(13, 16, 22, 0.9);
+}
+
+.tgui-media-download:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.tgui-media-download:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tgui-media-download .icon {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.tgui-media-controls {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   pointer-events: none;
+}
+
+.tgui-media-controls > * {
+  pointer-events: auto;
 }
 
 .tgui-media-source-badge--dot {
@@ -4168,6 +4214,10 @@ body {
 }
 
 .tgui-media-source-badge--srv {
+  --dot: #ef4444;
+}
+
+.tgui-media-source-badge--stream {
   --dot: #ef4444;
 }
 
@@ -4334,6 +4384,40 @@ body {
   pointer-events: none;
 }
 
+.MediaViewer__controls {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.MediaViewer__controls > * {
+  pointer-events: auto;
+}
+
+.MediaViewer__sourceBadge {
+  flex: none;
+}
+
+.MediaViewer__download {
+  width: 34px;
+  height: 34px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.MediaViewer__download:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.MediaViewer__download .icon {
+  width: 16px;
+  height: 16px;
+}
+
 .MediaViewer__nav {
   position: absolute;
   top: 50%;
@@ -4419,6 +4503,10 @@ body {
 @media (max-width: 640px) {
   .MediaViewer__nav_prev { left: 8px; }
   .MediaViewer__nav_next { right: 8px; }
+  .MediaViewer__controls {
+    top: 12px;
+    right: 12px;
+  }
 }
 
 .tgui-debug {

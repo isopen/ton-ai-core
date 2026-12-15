@@ -70,30 +70,45 @@ describe('video error recovery', () => {
         expect(frame.querySelector('.VideoPlayer__loader')).toBeNull();
         container.remove();
     });
-    test('an element error blacklists the stream and re-requests the document once', async () => {
+    test('a transient stream error retries the stream once before blacklisting', async () => {
         const requests: any[] = [];
         const failures: any[] = [];
+        const warms: any[] = [];
         const onDoc = (e: Event) => requests.push((e as CustomEvent).detail);
         const onFailed = (e: Event) => failures.push((e as CustomEvent).detail);
+        const onWarm = (e: Event) => warms.push((e as CustomEvent).detail);
         window.addEventListener('tg-download-document', onDoc);
         window.addEventListener('tg-media-stream-failed', onFailed);
+        window.addEventListener('tg-media-stream-warm', onWarm);
         const container = mount();
         await new Promise((r) => setTimeout(r, 30));
-        const video = container.querySelector('video');
-        expect(video).not.toBeNull();
+        const firstVideo = container.querySelector('video');
+        expect(firstVideo).not.toBeNull();
+        const warmBefore = warms.length;
 
-        video!.dispatchEvent(new Event('error'));
+        firstVideo!.dispatchEvent(new Event('error'));
         await new Promise((r) => setTimeout(r, 30));
+        expect(failures).toHaveLength(0);
+        expect(requests.filter((d) => d.messageId === 77)).toHaveLength(0);
+        expect(warms.length).toBeGreaterThan(warmBefore);
+        const secondVideo = container.querySelector('video');
+        expect(secondVideo).not.toBeNull();
+        expect(secondVideo).not.toBe(firstVideo);
+
+        secondVideo!.dispatchEvent(new Event('error'));
+        await new Promise((r) => setTimeout(r, 30));
+        expect(container.querySelector('[data-action="retry"]')).not.toBeNull();
         expect(failures).toHaveLength(1);
         expect(failures[0]).toEqual({ messageId: 77, documentId: 'v1' });
         expect(requests.filter((d) => d.messageId === 77)).toHaveLength(1);
 
-        video!.dispatchEvent(new Event('error'));
+        secondVideo!.dispatchEvent(new Event('error'));
         await new Promise((r) => setTimeout(r, 30));
         expect(requests.filter((d) => d.messageId === 77)).toHaveLength(1);
 
         window.removeEventListener('tg-download-document', onDoc);
         window.removeEventListener('tg-media-stream-failed', onFailed);
+        window.removeEventListener('tg-media-stream-warm', onWarm);
         container.remove();
     });
     test('a retry completing while playback intent is on leaves loading and resumes the player', async () => {

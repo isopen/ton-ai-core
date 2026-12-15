@@ -2,7 +2,7 @@ import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useCallback, useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { AnimatedSticker } from './animated-sticker.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { GLYPH_SOURCE, lookupDocumentSource, resolveEmojiSource } from './emoji-source.js';
+import { GLYPH_SOURCE, lookupDocumentSource, resolveEmojiFormat, resolveEmojiSource, resolveMediaSource } from './emoji-source.js';
 import { matchEmojiRuns, requestEmojiDownload } from './emoji-store.js';
 import { messageFontPx, readMessageFontSize, MESSAGE_FONT_DEFAULT } from '../utils.js';
 import { inflateTgs } from '@ton-ai/tgs';
@@ -287,6 +287,50 @@ export function scaledEmojiSize(base: number): number {
   return Math.round(base * readMessageFontSize() / MESSAGE_FONT_DEFAULT);
 }
 
+export interface EmojiMediaState {
+  url: string;
+  kind: 'video' | 'tgs' | 'img' | null;
+}
+
+export function useEmojiMedia(docId?: string): EmojiMediaState {
+  const id = docId != null ? String(docId) : '';
+  const [state, setState] = useState<EmojiMediaState>(() => ({
+    url: id ? getEmojiDocUrl(id) || '' : '',
+    kind: id ? getEmojiDocKind(id) : null,
+  }));
+  useEffect(() => {
+    if (!id) {
+      setState((prev) => (!prev.url && !prev.kind ? prev : { url: '', kind: null }));
+      return;
+    }
+    const initialUrl = getEmojiDocUrl(id) || '';
+    const initialKind = getEmojiDocKind(id);
+    setState((prev) => (prev.url === initialUrl && prev.kind === initialKind ? prev : { url: initialUrl, kind: initialKind }));
+    const onUrl = (e: Event) => {
+      const d = (e as CustomEvent).detail || {};
+      if (String(d.docId ?? '') !== id || !d.url) return;
+      const k = (d.kind === 'video' || d.kind === 'img' || d.kind === 'tgs') ? d.kind : getEmojiDocKind(id);
+      setState((prev) => (prev.url === String(d.url) && prev.kind === k ? prev : { url: String(d.url), kind: k }));
+    };
+    const onRevoked = (e: Event) => {
+      const d = (e as CustomEvent).detail || {};
+      if (!d.url) return;
+      setState((prev) => (prev.url === String(d.url) ? { url: '', kind: null } : prev));
+    };
+    window.addEventListener('tg-emoji-url', onUrl);
+    window.addEventListener('tg-emoji-url-revoked', onRevoked);
+    return () => {
+      window.removeEventListener('tg-emoji-url', onUrl);
+      window.removeEventListener('tg-emoji-url-revoked', onRevoked);
+    };
+  }, [id]);
+  return state;
+}
+
+export function useEmojiUrl(docId?: string): string {
+  return useEmojiMedia(docId).url;
+}
+
 export function GlyphEmoji({ value, size, fontScaled = false, className = '' }: { value: string; size: number; fontScaled?: boolean; className?: string }) {
   const box = fontScaled ? messageFontPx(size) : size + 'px';
   return (
@@ -400,8 +444,18 @@ window.addEventListener('tg-emoji-kind', (e) => {
   }
 });
 
+export function getEmojiDocKind(docId?: string): 'video' | 'tgs' | 'img' | null {
+  const id = docId != null ? String(docId) : '';
+  if (!id) return null;
+  return resolvedKinds.get(id) || null;
+}
+
 const revokedUrls = new Set<string>();
 const REVOKED_URLS_MAX = 2048;
+
+export function isEmojiUrlRevoked(url: string): boolean {
+  return !!url && revokedUrls.has(url);
+}
 
 window.addEventListener('tg-emoji-url-revoked', (e) => {
   const { url } = (e as CustomEvent).detail || {};
@@ -982,7 +1036,8 @@ export function EmojiCanvas({ segments, documentUrls, documentSources, size = 30
           requestEmojiDownload(docId, s.value, 2, undefined, !!s.custom);
         };
         const tgsActive = kind === 'tgs' && url && !failed && tgsPaintable(docId);
-        const slotSource = resolveEmojiSource(docId, documentSources);
+        const slotSource = resolveMediaSource(url, resolveEmojiSource(docId, documentSources));
+        const slotFormat = resolveEmojiFormat(docId, url, kind);
         return (
           <span key={s.type + ':' + (s.docId || s.value) + ':' + i} class="tgui-emoji-slot" data-doc={docId} style={slotStyle}>
 
@@ -1055,7 +1110,7 @@ export function EmojiCanvas({ segments, documentUrls, documentSources, size = 30
                 <span style="display:block;width:100%;height:100%;overflow:hidden" />
               )}</span>
             {}
-            <MediaSourceBadge source={slotSource} variant="dot" />
+            <MediaSourceBadge source={slotSource} variant="dot" format={slotFormat.format || undefined} formatDetail={slotFormat.detail || undefined} loading={slotFormat.format ? (url ? false : true) : undefined} />
           </span>
         );
       })}

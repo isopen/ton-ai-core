@@ -116,7 +116,7 @@ describe('every gift action renders as a service message', () => {
     const dot = root.querySelector('.tgui-media-source-badge--dot') as HTMLElement | null;
     expect(dot).not.toBeNull();
     expect(dot!.className).toContain('tgui-media-source-badge--db');
-    expect(dot!.getAttribute('title')).toBe('in-memory');
+    expect(dot!.getAttribute('title')).toContain('in-memory · image/webp');
   });
 
   test('an animated gift sticker is rendered through the sticker player, not as an <img>', async () => {

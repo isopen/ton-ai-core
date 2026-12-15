@@ -5,7 +5,7 @@ import { PhotoLoader } from './photo-loader.js';
 import { Checkmark } from './checkmark.js';
 import { MediaCaption } from './media-caption.js';
 import { MediaSourceBadge } from './media-source-badge.js';
-import { UNKNOWN_SOURCE } from './emoji-source.js';
+import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
 import type { ImageSpec } from '../types.js';
 import { calculateAlbumLayout } from './photo-album-layout.js';
 import { requestPhoto, requestDocumentThumb, photoAvailability } from './media-source.js';
@@ -20,6 +20,7 @@ export interface MediaCollageItem {
   m: any;
   image: ImageSpec | null;
   cacheSource?: string;
+  sourceUrl?: string;
   video?: {
     duration: number;
     w: number;
@@ -209,7 +210,21 @@ export function MediaCollage({
             {isMoreCell ? (
               <div class="MediaCollage__more-overlay">+{moreCount}</div>
             ) : null}
-            <MediaSourceBadge source={item.cacheSource || UNKNOWN_SOURCE} className="MediaCollage__src" absolute={false} />
+            {(() => {
+              const mediaUrl = v
+                ? (item.sourceUrl || '')
+                : (item.sourceUrl || item.image?.original?.url || item.image?.medium?.url || item.image?.thumbnail?.url || '');
+              const doc = v ? item.m?.media?.document : null;
+              const photo = !v ? item.m?.media?.photo : null;
+              const mediaFormat = doc
+                ? mediaFormatFromDocument(doc, mediaUrl)
+                : photo
+                  ? mediaFormatFromPhoto(photo, mediaUrl)
+                  : mediaFormatFromUrl(mediaUrl);
+              return (
+                <MediaSourceBadge source={resolveMediaSource(mediaUrl, item.cacheSource || UNKNOWN_SOURCE)} className="MediaCollage__src" absolute={false} format={mediaFormat.format || undefined} formatDetail={mediaFormat.detail || undefined} loading={mediaUrl ? false : true} />
+              );
+            })()}
           </div>
         );
       })}
