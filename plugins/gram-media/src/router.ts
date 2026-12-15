@@ -9,6 +9,7 @@ const log = getLogger('gram-media');
 const sourceDiag = getLogger('gram-media:source-diag');
 
 const EMPTY_CHAT_MSG_ID = 'empty-chat';
+const STREAM_SOURCE = 'stream';
 const PHOTO_URL_CACHE_MAX = 200;
 const PROBE_MSG_LIMIT = 60;
 const PROBE_LRU_MAX = 600;
@@ -44,10 +45,10 @@ function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Prom
 }
 
 export type QueueKey = 'video_queue' | 'gif_queue' | 'photo_queue' | 'emoji_dialog_queue' | 'emoji_chat_queue' | 'emoji_fx_prefetch_queue' | 'dice_queue' | 'tgs_queue';
-const QUEUE_CONCURRENCY: Record<QueueKey, number> = { video_queue: 1, gif_queue: 1, photo_queue: 4, emoji_dialog_queue: 16, emoji_chat_queue: 16, emoji_fx_prefetch_queue: 2, dice_queue: 4, tgs_queue: 8 };
+const QUEUE_CONCURRENCY: Record<QueueKey, number> = { video_queue: 1, gif_queue: 4, photo_queue: 4, emoji_dialog_queue: 16, emoji_chat_queue: 16, emoji_fx_prefetch_queue: 2, dice_queue: 4, tgs_queue: 8 };
 const DOC_DOWNLOAD_BATCH = 4;
 const DOC_PENDING_TTL_MS = 30_000;
-const STREAM_BLACKLIST_TTL_MS = 10 * 60_000;
+const STREAM_BLACKLIST_TTL_MS = 60_000;
 
 export const DOWNLOAD_PRIORITY_MIN = 1;
 export const DOWNLOAD_PRIORITY_MAX = 32;
@@ -1400,7 +1401,7 @@ export class GramMediaRouter {
                 if (!this.isSyntheticDocId(messageId)) this.host.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT_PROGRESS', messageId, progress: 100 });
                 this.notifyEmojiUrlKind(external, this.emojiKindFor(mime));
                 this.notifyEmojiUrl(String(document.id), external, mime);
-                this.dispatchDocumentUrl(messageId, external, undefined);
+                this.dispatchDocumentUrl(messageId, external, STREAM_SOURCE);
                 return;
             }
         }
@@ -1681,13 +1682,14 @@ export class GramMediaRouter {
                 this.dispatchDownloadProgress(messageId, 100, true);
                 this.notifyEmojiUrlKind(external, this.emojiKindFor(mime));
                 this.notifyEmojiUrl(String(document.id), external, mime);
-                this.dispatchDocumentUrl(messageId, external, undefined);
+                this.dispatchDocumentUrl(messageId, external, STREAM_SOURCE);
                 if (this.debug) log.info('[gram-media] external stream url messageId=' + messageId);
                 return;
             }
         }
 
-        if (mime.startsWith('video/') && supportsStreaming && typeof MediaSource !== 'undefined' && !this.isEmojiKey(String(messageId)) && !opts?.limit) {
+        const pickerGif = String(messageId).startsWith('gif-');
+        if (mime.startsWith('video/') && supportsStreaming && !pickerGif && typeof MediaSource !== 'undefined' && !this.isEmojiKey(String(messageId)) && !opts?.limit) {
             this.videoStreamInflight.add(messageId);
             try {
                 const mseSupported = typeof MediaSource.isTypeSupported === 'function' && MediaSource.isTypeSupported(mime);
@@ -1727,7 +1729,7 @@ export class GramMediaRouter {
                         urlDispatched = true;
                         this.notifyEmojiUrlKind(mseUrl, this.emojiKindFor(mime));
                         this.notifyEmojiUrl(String(doc.id), mseUrl, mime);
-                        this.dispatchDocumentUrl(messageId, mseUrl, undefined);
+                        this.dispatchDocumentUrl(messageId, mseUrl, STREAM_SOURCE);
                     };
                     try {
                         if (mseSupported) {
@@ -1737,7 +1739,7 @@ export class GramMediaRouter {
                                 urlDispatched = true;
                                 this.notifyEmojiUrlKind(mseUrl, this.emojiKindFor(mime));
                                 this.notifyEmojiUrl(String(doc.id), mseUrl, mime);
-                                this.dispatchDocumentUrl(messageId, mseUrl, undefined);
+                                this.dispatchDocumentUrl(messageId, mseUrl, STREAM_SOURCE);
                             }
                             mse.addEventListener('sourceopen', () => {
                                 if (mseFailed || !mse) return;
@@ -1794,7 +1796,7 @@ export class GramMediaRouter {
                             mseEndRequested = true;
                             pumpMse();
                             if (gen !== this.documentDownloadGen) return;
-                            if (streamCacheSource && !this.isSyntheticDocId(messageId)) this.host.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT_SOURCE', messageId, cacheSource: streamCacheSource });
+                            if (streamCacheSource && !this.isSyntheticDocId(messageId)) this.host.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT_SOURCE', messageId, cacheSource: STREAM_SOURCE });
                             if (this.debug) log.info('[gram-media] mse stream done', messageId, 'chunks:', chunkCount);
                             break;
                         }
@@ -1813,7 +1815,10 @@ export class GramMediaRouter {
                         }
                         const url = this.bytesToBlobUrl(merged.buffer as ArrayBuffer, mime);
                         if (gen !== this.documentDownloadGen) return;
-                        this.announceDownloadedUrl(messageId, doc, mime, url, streamCacheSource);
+                        const announcedSource = streamCacheSource === 'memory' || streamCacheSource === 'persisted'
+                            ? streamCacheSource
+                            : STREAM_SOURCE;
+                        this.announceDownloadedUrl(messageId, doc, mime, url, announcedSource);
 
                         const u8 = new Uint8Array(chunks[0]);
                         const magic = Array.from(u8.slice(0, 12)).map(b => b.toString(16).padStart(2, '0')).join(' ');

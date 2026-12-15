@@ -40,13 +40,31 @@ describe('GramMediaRouter video streaming', () => {
         const done = lastOfType(actions, 'UPDATE_MESSAGE_DOCUMENT')!;
         expect(done.url).toMatch(/^blob:/);
         expect(done.messageId).toBe(1);
-        expect(done.cacheSource).toBe('migrate-server');
+        expect(done.cacheSource).toBe('stream');
 
         const progress = actionsOfType(actions, 'UPDATE_MESSAGE_DOCUMENT_PROGRESS').map((a) => a.progress);
         expect(progress).toContain(50);
         expect(progress).toContain(90);
         expect(progress).not.toContain(99);
         expect(progress[progress.length - 1]).toBe(100);
+    });
+
+    test('merged stream blob keeps local cache source labels', async () => {
+        const transport = makeTransport({
+            startVideoStream: async (doc, onChunk) => {
+                onChunk(new Uint8Array([1, 2, 3, 4]).buffer as ArrayBuffer, true, 'video/mp4');
+                return { cacheSource: 'memory' };
+            },
+        });
+        const { router, actions, setTransport } = makeRouter();
+        setTransport(transport);
+
+        router.queueDocumentDownload(makeVideoDocument(8, 'cached-video'), 7, 1);
+        await flushTicks();
+
+        const done = lastOfType(actions, 'UPDATE_MESSAGE_DOCUMENT')!;
+        expect(done.url).toMatch(/^blob:/);
+        expect(done.cacheSource).toBe('memory');
     });
 
     test('dispatches progress only on 10% boundaries', async () => {
@@ -206,6 +224,7 @@ describe('GramMediaRouter external video stream dispatch', () => {
         await flushTicks();
         expect(streamUrl).toHaveBeenCalledTimes(1);
         expect(lastOfType(actions, 'UPDATE_MESSAGE_DOCUMENT')!.url).toBe('/media/stream/tok');
+        expect(lastOfType(actions, 'UPDATE_MESSAGE_DOCUMENT')!.cacheSource).toBe('stream');
 
         router.queueDocumentDownload(makeVideoDocument(1000), 21, 1);
         await flushTicks();

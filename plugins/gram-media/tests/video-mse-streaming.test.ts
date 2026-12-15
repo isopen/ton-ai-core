@@ -105,6 +105,7 @@ describe('GramMediaRouter video MSE streaming', () => {
     const first = actionsOfType(actions, 'UPDATE_MESSAGE_DOCUMENT')[0];
     expect(first.messageId).toBe('story:user_111:7');
     expect(first.url).toBe('blob:mse-url');
+    expect(first.cacheSource).toBe('stream');
 
     const mse = FakeMediaSource.instances[0];
     expect(mse).toBeTruthy();

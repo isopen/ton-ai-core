@@ -41,7 +41,7 @@ describe('GramMediaRouter document queue', () => {
         const done = lastOfType(actions, 'UPDATE_MESSAGE_DOCUMENT');
         expect(done).toBeTruthy();
         expect(done!.url).toMatch(/^blob:/);
-        expect(done!.cacheSource).toBe('home-server');
+        expect(done!.cacheSource).toBe('stream');
         const progress = actionsOfType(actions, 'UPDATE_MESSAGE_DOCUMENT_PROGRESS');
         expect(progress[0]!.progress).toBe(0);
         expect(progress[progress.length - 1]!.progress).toBe(100);
