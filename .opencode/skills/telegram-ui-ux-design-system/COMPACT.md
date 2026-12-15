@@ -48,6 +48,24 @@ Poll media: image/video/animation/GIF/sticker/preview. Order: question → media
 
 Media: progressive load, placeholder, aspect ratio, dark theme, fullscreen/open. Video UI minimal: play, duration, progress, mute only when needed.
 
+Sending media: attach menu, drag-and-drop, and paste all land in one preview strip (thumbnails, remove, caption, mute/spoiler/compressed toggles where supported).
+
+Send is optimistic: local preview bubble with upload progress, tap progress to cancel, failed bubble retries in place, server media swaps in without layout jump. Up to 10 photos/videos form one album, order preserved. Full pattern: `references/media.md` §26–33.
+
+## Stories
+
+Rail: avatar, gradient ring when unseen, grey when seen, LIVE badge, "My story" tile first.
+
+Viewer: fullscreen dark layer, segment progress on top, compact header, reply plus quick reactions at the bottom.
+
+Timing: photo about 5s per segment; buffering pauses the segment clock; last item closes instead of looping.
+
+Gestures: tap edges to navigate, hold to pause, swipe down to close, swipe up to reply; keyboard equivalents required (`Esc`, arrows, `Space`).
+
+Media: placeholder until first frame, saved mute preference, HEVC/unsupported fallback over a black frame, error with retry next to the cause.
+
+Seen state updates rail and viewer together; expired items are skipped silently. Full pattern: `references/stories.md`.
+
 ## Overlays and navigation
 
 - Context menu: compact, fast, anchored, danger actions separated.
@@ -73,10 +91,10 @@ Cover emoji, stickers, message actions, selection mode, reply, forward, reaction
 
 Use semantic controls, accessible names, keyboard navigation, focus return after modal close, and reduced motion.
 
-Component APIs should be reusable: `RadioButton`, `Checkbox`, `Poll`, `PollOption`, `PollResult`, `MediaPreview`, `MessageBubble`, `ContextMenu`, `BottomSheet`, `Dialog`, `SettingsRow`.
+Component APIs should be reusable: `RadioButton`, `Checkbox`, `Poll`, `PollOption`, `PollResult`, `MediaPreview`, `MessageBubble`, `ContextMenu`, `BottomSheet`, `Dialog`, `SettingsRow`, `StoriesRail`, `StoryViewer`.
 
 ## Final check
 
 Telegram pattern used; existing component reused; tokens reused; light/dark; hover/active/focus/disabled/loading/error; mobile/desktop; keyboard/touch; accessibility; long text; empty state; network state; animation; reduced motion; performance.
 
-Load `SKILL.md` only for exact patterns, polls, media, overlays, or the full checklist.
+Load `SKILL.md` only for exact patterns, polls, media, stories, overlays, or the full checklist.

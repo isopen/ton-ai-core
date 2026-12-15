@@ -1,6 +1,6 @@
 ---
 name: telegram-ui-ux-design-system
-description: Telegram UI/UX Design System — strict Telegram-client patterns for chats, messages, polls, media, selection controls, menus, sheets, dialogs, navigation, dark theme, animations, responsive. Use for any Telegram client UI task.
+description: Telegram UI/UX Design System — strict Telegram-client patterns for chats, messages, stories, polls, media, selection controls, menus, sheets, dialogs, navigation, dark theme, animations, responsive. Use for any Telegram client UI task, including stories rail/viewer work in gram-browser.
 ---
 
 # Telegram UI/UX Design System
@@ -15,7 +15,8 @@ Read `COMPACT.md` first. Use the references below only for the exact pattern you
 | Chat layout, messages, bubbles, metadata, avatars, header, navigation, sidebar, chat list, search | `references/chat.md` |
 | Buttons, radio, checkbox, context menu, bottom sheet, dialog, settings, list rows, switch, selection list | `references/controls.md` |
 | Polls, single/multiple choice, results, poll media | `references/polls.md` |
-| Images, loading, video | `references/media.md` |
+| Images, loading, video, sending photos/videos (attach, picker, preview, progress, albums) | `references/media.md` |
+| Stories rail, story viewer, segments, gestures, story media/reply | `references/stories.md` |
 | Empty/loading/error, dark theme, colors, radius, shadows, hover, active, focus, touch, mobile, desktop, tablet, animation, scroll, virtualization | `references/interaction.md` |
 | Emoji, stickers, actions, selection, reply, forward, reactions, unread, typing, badges, accessibility, performance, optimistic UI, realtime, consistency, component API, optical alignment, text, RTL, confirmation, feedback, microcopy | `references/content.md` |
 | Final design checklist and final rule | `references/checklists.md` |
@@ -35,6 +36,8 @@ Read `COMPACT.md` first. Use the references below only for the exact pattern you
 - Radio means one option and applies immediately. Checkbox means multiple options and needs `Done (n)`. Switch means a binary setting.
 - Poll media is part of the question. Order: question → media → answers. Do not let media break width or jump.
 - Media keeps aspect ratio, shows a placeholder, loads progressively, and supports the existing media pipeline. Do not add a second renderer.
+- Sending media in chat follows Telegram: attach → picker/preview with caption → optimistic bubble with progress, tap to cancel, retry on failure; up to 10 items form an album. Use `references/media.md` §26–33.
+- Stories are a fullscreen segmented viewer (rail rings, segment progress, tap/hold/swipe gestures, bottom reply), not a chat message or gallery. Use `references/stories.md` for any stories work.
 - Context menus are compact and anchored; bottom sheets are mobile-first and respect safe areas; dialogs only for important actions; settings use list rows, not dashboards.
 - Hover is subtle. Active is stronger than hover but not a large animation. Focus must be visible. Touch targets must be large enough.
 - Use semantic elements, keyboard focus, accessible names, and reduced-motion support.
