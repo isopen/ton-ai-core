@@ -1424,9 +1424,11 @@ async function callRpcOnDcInner(dcId: number, methodName: string, params: Record
                         rejectDcPending(dc, new Error('Connection closed'));
                     }
                     dc = null;
-                    if (connRebuilds < 3) {
+                    if (connRebuilds < 5) {
                         connRebuilds++;
-                        wlog('[worker] DC ' + dcId + ' ' + methodName + ' conn-level error "' + msg + '" — rebuilding connection (' + connRebuilds + '/3)');
+                        const backoff = Math.min(4000, 300 * connRebuilds);
+                        wlog('[worker] DC ' + dcId + ' ' + methodName + ' conn-level error "' + msg + '" — rebuilding connection (' + connRebuilds + '/5) in ' + backoff + 'ms');
+                        await new Promise(r => setTimeout(r, backoff));
                         continue;
                     }
                     throw e;
