@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { render } from '@ton-ai/atom/render';
 import type { Dispatch } from '../state.js';
 import { t, S } from '@ton-ai/gram-lang';
+import { FloatingMenu } from '../primitives/floating-menu.js';
 import { getLogger } from '@ton-ai/gram-debug';
 import { EmojiCanvas } from './emoji-canvas.js';
 
@@ -179,14 +180,20 @@ function emitTypingStop() {
 
 type Mode = 'idle' | 'recording' | 'ready';
 
+type PickedMedia = { id: number; file: File; url: string; kind: 'photo' | 'video' };
+
+const MAX_PICKED = 10;
+
 export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch: Dispatch; onEmojiToggle: () => void; documentUrls?: Record<string, string> }) {
   const [mode, setMode] = useState<Mode>('idle');
   const [hasText, setHasText] = useState(false);
-  const [showToolbar, setShowToolbar] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [recSeed, setRecSeed] = useState(3);
   const [voice, setVoice] = useState<{ url: string; seconds: number; blob: Blob | null } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [composing, setComposing] = useState(false);
+  const [picked, setPicked] = useState<PickedMedia[]>([]);
+  const [dragging, setDragging] = useState(false);
 
   const editRef = useRef<HTMLDivElement | null>(null);
   const barsRef = useRef<HTMLDivElement | null>(null);
@@ -199,6 +206,10 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
   const startRef = useRef(0);
   const secondsRef = useRef(0);
   const playRafRef = useRef(0);
+  const attachRef = useRef<HTMLButtonElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pickedIdRef = useRef(0);
 
   const stopLoops = () => {
     if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0; }
@@ -250,7 +261,91 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
     refreshEmojiPreviews(editRef.current, documentUrls || {});
   }, [documentUrls]);
 
+  useEffect(() => {
+    const onGallery = () => galleryInputRef.current?.click();
+    const onFile = () => fileInputRef.current?.click();
+    const onPicked = (e: Event) => addFiles((e as CustomEvent).detail?.files);
+    const onDragOver = (e: DragEvent) => {
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+      e.preventDefault();
+      setDragging(true);
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (e.relatedTarget) return;
+      setDragging(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      setDragging(false);
+      addFiles(e.dataTransfer.files);
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      const files = Array.from(e.clipboardData?.files || []);
+      if (!files.length) return;
+      e.preventDefault();
+      addFiles(files);
+    };
+    window.addEventListener('tg-attach-gallery', onGallery);
+    window.addEventListener('tg-attach-file', onFile);
+    window.addEventListener('tg-attach-picked', onPicked);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    window.addEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('tg-attach-gallery', onGallery);
+      window.removeEventListener('tg-attach-file', onFile);
+      window.removeEventListener('tg-attach-picked', onPicked);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+      window.removeEventListener('paste', onPaste);
+    };
+  }, []);
+
   const readRich = () => serializeInput(editRef.current);
+
+  const addFiles = (files: FileList | File[] | null | undefined) => {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    setPicked((prev) => {
+      const next = [...prev];
+      for (const file of list) {
+        if (next.length >= MAX_PICKED) break;
+        pickedIdRef.current += 1;
+        const kind: PickedMedia['kind'] = (file.type || '').startsWith('video/') ? 'video' : 'photo';
+        next.push({ id: pickedIdRef.current, file, url: URL.createObjectURL(file), kind });
+      }
+      return next;
+    });
+  };
+
+  const removePicked = (id: number) => {
+    setPicked((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target) URL.revokeObjectURL(target.url);
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  const clearPicked = () => {
+    setPicked((prev) => {
+      for (const item of prev) URL.revokeObjectURL(item.url);
+      return [];
+    });
+  };
+
+  const sendPicked = () => {
+    if (!picked.length) return;
+    const { text } = readRich();
+    window.dispatchEvent(new CustomEvent('tg-send-media', { detail: { files: picked.map((item) => item.file), caption: text } }));
+    if (editRef.current) editRef.current.textContent = '';
+    setHasText(false);
+    clearPicked();
+    emitTypingStop();
+    editRef.current?.focus();
+  };
 
   const doSend = () => {
     const { text, entities } = readRich();
@@ -386,16 +481,13 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
 
   const heights = seededHeights(BAR_COUNT, recSeed);
 
-  const toolbar = (
-    <div class="ci-toolbar">
-      <button type="button" class="ci-icon-btn" aria-label="Attach file" onClick={() => attachKind('file')}><Icon d={P_ATTACH} /></button>
-      <button type="button" class="ci-icon-btn" aria-label="Gallery" onClick={() => attachKind('gallery')}><Icon d={P_GALLERY} /></button>
-      <button type="button" class="ci-icon-btn" aria-label="Camera" onClick={() => attachKind('camera')}><Icon d={P_CAMERA} /></button>
-      <button type="button" class="ci-icon-btn" aria-label="File" onClick={() => attachKind('file')}><Icon d={P_FILE} /></button>
-      <button type="button" class="ci-icon-btn" aria-label="Location" onClick={() => attachKind('location')}><Icon d={P_LOCATION} /></button>
-      <button type="button" class="ci-icon-btn" aria-label="More" onClick={() => attachKind('more')}><Icon d={P_MORE} /></button>
-    </div>
-  );
+  const attachItems = [
+    { id: 'gallery', label: t(S.ATTACH_GALLERY), icon: <Icon d={P_GALLERY} />, onSelect: () => attachKind('gallery') },
+    { id: 'file', label: t(S.ATTACH_FILE), icon: <Icon d={P_FILE} />, onSelect: () => attachKind('file') },
+    { id: 'camera', label: t(S.ATTACH_CAMERA), icon: <Icon d={P_CAMERA} />, disabled: true },
+    { id: 'location', label: t(S.ATTACH_LOCATION), icon: <Icon d={P_LOCATION} />, disabled: true },
+    { id: 'more', label: t(S.ATTACH_MORE), icon: <Icon d={P_MORE} />, disabled: true },
+  ];
 
   if (mode === 'recording') {
     return (
@@ -438,12 +530,46 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
     );
   }
 
-  const sendState = hasText ? 'active' : 'inactive';
+  const sendState = hasText || picked.length ? 'active' : 'inactive';
   return (
     <div class="ci-root">
-      {showToolbar ? toolbar : null}
+      {dragging ? <div class="ci-dropzone">{t(S.ATTACH_DROP)}</div> : null}
+      <input ref={(el: HTMLInputElement | null) => { galleryInputRef.current = el; }} class="ci-file" type="file" accept="image/*,video/*" multiple onChange={(e: any) => { addFiles(e.target.files); e.target.value = ''; }} />
+      <input ref={(el: HTMLInputElement | null) => { fileInputRef.current = el; }} class="ci-file" type="file" multiple onChange={(e: any) => { addFiles(e.target.files); e.target.value = ''; }} />
+      {picked.length ? (
+        <div class="ci-preview" data-role="preview">
+          {picked.map((item) => (
+            <div class="ci-preview__item" key={item.id}>
+              {item.kind === 'video'
+                ? <video class="ci-preview__thumb" src={item.url} muted playsinline preload="metadata" />
+                : <img class="ci-preview__thumb" src={item.url} alt="" />}
+              <button type="button" class="ci-preview__remove" aria-label={t(S.ATTACH_REMOVE)} onClick={() => removePicked(item.id)}>×</button>
+            </div>
+          ))}
+          <button type="button" class="ci-preview__send" aria-label={t(S.ATTACH_SEND)} onClick={sendPicked}>{picked.length}</button>
+        </div>
+      ) : null}
+      <FloatingMenu
+        open={menuOpen}
+        anchorRef={attachRef}
+        items={attachItems}
+        onClose={() => setMenuOpen(false)}
+        placement="top"
+        align="start"
+        offset={8}
+        width={220}
+        ariaLabel={t(S.ATTACH_FILE)}
+      />
       <div class="chat-input chat-input--standard" data-role="bar">
-        <button type="button" class="ci-icon-btn" aria-label="Attach" onClick={() => setShowToolbar((v) => !v)}><Icon d={P_ATTACH} size={21} /></button>
+        <button
+          type="button"
+          class="ci-icon-btn"
+          aria-label="Attach"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen ? 'true' : 'false'}
+          ref={(el: HTMLButtonElement | null) => { attachRef.current = el; }}
+          onClick={() => setMenuOpen((v) => !v)}
+        ><Icon d={P_ATTACH} size={21} /></button>
         <div class="ci-field">
           <div
             id="tg-msg-input"
@@ -467,10 +593,10 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
           class="ci-action-btn"
           data-role="action"
           data-state={sendState}
-          aria-label={hasText ? 'Send message' : 'Record voice'}
-          onClick={() => { if (hasText) doSend(); else void startRecording(); }}
+          aria-label={hasText || picked.length ? 'Send message' : 'Record voice'}
+          onClick={() => { if (picked.length) sendPicked(); else if (hasText) doSend(); else void startRecording(); }}
         >
-          <Icon d={hasText ? P_SEND : P_MIC} size={19} />
+          <Icon d={hasText || picked.length ? P_SEND : P_MIC} size={19} />
         </button>
       </div>
     </div>

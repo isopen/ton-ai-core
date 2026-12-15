@@ -2900,6 +2900,28 @@ function inputDocumentOf(document: any): Record<string, any> | null {
     return { _: 'inputDocument', id, access_hash: accessHash, file_reference: buf };
 }
 
+function inputPhotoOf(photo: any): Record<string, any> | null {
+    if (!photo || photo.id == null || photo.access_hash == null) return null;
+    const id = typeof photo.id === 'string' ? BigInt(photo.id) : photo.id;
+    const accessHash = typeof photo.access_hash === 'string' ? BigInt(photo.access_hash) : photo.access_hash;
+    const ref = photo.file_reference;
+    const buf = ref == null ? Buffer.alloc(0) : typeof ref === 'string' ? Buffer.from(ref, 'hex') : Buffer.from(ref);
+    return { _: 'inputPhoto', id, access_hash: accessHash, file_reference: buf };
+}
+
+async function uploadMediaInputAction(params: { peer: Record<string, any>; media: any }): Promise<any> {
+    const result = await callRpc('messages.uploadMedia', { peer: params.peer, media: params.media });
+    if (result?._ === 'messageMediaPhoto' && result.photo) {
+        const id = inputPhotoOf(result.photo);
+        if (id) return { _: 'inputMediaPhoto', id };
+    }
+    if (result?._ === 'messageMediaDocument' && result.document) {
+        const id = inputDocumentOf(result.document);
+        if (id) return { _: 'inputMediaDocument', id };
+    }
+    throw new Error('uploadMedia returned ' + String(result?._ || 'empty'));
+}
+
 async function sendMediaAction(params: { peer: Record<string, any>; document: any; sticker?: boolean; topMsgId?: number }): Promise<any> {
     const inputDocument = inputDocumentOf(params.document);
     if (!inputDocument) throw new Error('Document reference expired, reopen the picker');
@@ -5004,7 +5026,38 @@ export { callRpc, callRpcOnDc, resolvePeer, sendCode, resendCode, importLoginTok
 export { handleConnectInternal as handleConnect };
 export { handleDisconnect as disconnect };
 export { handleLogout as logout };
-export { sendMessageAction as sendMessage_, sendMediaAction as sendMedia_ };
+async function sendMediaInputAction(params: { peer: Record<string, any>; media: any; message?: string; topMsgId?: number }): Promise<any> {
+    const randomId = crypton.getRandomBytes(8).readBigUInt64LE(0);
+    const topMsgId = Number.isFinite(params.topMsgId) && (params.topMsgId as number) > 0 ? (params.topMsgId as number) : 0;
+    const replyTo = topMsgId > 0 ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: topMsgId, top_msg_id: topMsgId } : undefined;
+    return await callRpc('messages.sendMedia', {
+        flags: replyTo ? 1 : 0,
+        peer: params.peer,
+        media: params.media,
+        message: params.message || '',
+        random_id: randomId,
+        ...(replyTo ? { reply_to: replyTo } : {}),
+    });
+}
+
+async function sendMultiMediaAction(params: { peer: Record<string, any>; medias: any[]; message?: string; topMsgId?: number }): Promise<any> {
+    const topMsgId = Number.isFinite(params.topMsgId) && (params.topMsgId as number) > 0 ? (params.topMsgId as number) : 0;
+    const replyTo = topMsgId > 0 ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: topMsgId, top_msg_id: topMsgId } : undefined;
+    const multiMedia = (params.medias || []).map((media, index) => ({
+        _: 'inputSingleMedia',
+        media,
+        random_id: crypton.getRandomBytes(8).readBigUInt64LE(0),
+        message: index === 0 ? (params.message || '') : '',
+    }));
+    return await callRpc('messages.sendMultiMedia', {
+        flags: replyTo ? 1 : 0,
+        peer: params.peer,
+        multi_media: multiMedia,
+        ...(replyTo ? { reply_to: replyTo } : {}),
+    });
+}
+
+export { sendMessageAction as sendMessage_, sendMediaAction as sendMedia_, sendMediaInputAction as sendMediaInput_, sendMultiMediaAction as sendMultiMedia_, uploadMediaInputAction as uploadMediaInput_ };
 export function isConnected(): boolean { return connected; }
 export function isAuthenticated(): boolean { return authenticated; }
 export function getAuthState(): 'none' | 'code_sent' | 'password_needed' | 'authenticated' {

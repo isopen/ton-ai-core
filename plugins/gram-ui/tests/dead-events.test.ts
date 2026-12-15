@@ -53,24 +53,20 @@ describe('dead action feedback', () => {
     }
   });
 
-  test('attach events surface unavailable error', async () => {
+  test('file and gallery attach are wired, the rest surface unavailable error', async () => {
     const { ui } = makeUi();
     try {
       window.dispatchEvent(new CustomEvent('tg-attach-file'));
       await tick();
-      expect(ui.state.error).toBe('Attachments are not supported yet');
+      expect(ui.state.error).toBe('');
       window.dispatchEvent(new CustomEvent('tg-attach-gallery'));
       await tick();
-      expect(ui.state.error).toBe('Attachments are not supported yet');
-      window.dispatchEvent(new CustomEvent('tg-attach-camera'));
-      await tick();
-      expect(ui.state.error).toBe('Attachments are not supported yet');
-      window.dispatchEvent(new CustomEvent('tg-attach-location'));
-      await tick();
-      expect(ui.state.error).toBe('Attachments are not supported yet');
-      window.dispatchEvent(new CustomEvent('tg-attach-more'));
-      await tick();
-      expect(ui.state.error).toBe('Attachments are not supported yet');
+      expect(ui.state.error).toBe('');
+      for (const kind of ['camera', 'location', 'more']) {
+        window.dispatchEvent(new CustomEvent('tg-attach-' + kind));
+        await tick();
+        expect(ui.state.error).toBe('Attachments are not supported yet');
+      }
     } finally {
       ui.destroy();
       document.body.innerHTML = '';

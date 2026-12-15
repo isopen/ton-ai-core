@@ -30,6 +30,7 @@ import { formatMessageTime, formatDaySeparator, senderColor, getMediaType, getSt
 import { loadDefaultWallpaper } from './wallpaper-store.js';
 import { MediaPlayer } from './media-player.js';
 import { VideoMessage } from './video-message.js';
+import { LocalMediaBubble } from './local-media-bubble.js';
 import { PhotoLoader } from './photo-loader.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, resolveEmojiFormat, resolveMediaSource } from './emoji-source.js';
@@ -929,7 +930,9 @@ export function MessageItem({ m, sameSenderPrev, sameSenderNext, isGroup, readOu
         }
         return null;
       })()}
-      {mediaType === 'sticker'
+      {m.localMedia
+        ? <LocalMediaBubble m={m} timeStr={timeStr} out={out} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} />
+        : mediaType === 'sticker'
         ? <StickerBubble m={m} timeStr={timeStr} out={out} status={status} documentUrls={rowUrls} documentProgress={rowProgress} documentSource={documentSource} />
         : mediaType === 'dice'
           ? <DiceBubble m={m} timeStr={timeStr} out={out} status={status} documentSources={documentSources} />

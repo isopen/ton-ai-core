@@ -169,6 +169,18 @@ export class SharedWorkerClient {
         });
     }
 
+    async uploadMediaInput(peer: Record<string, any>, media: any): Promise<any> {
+        return this.send({ type: 'uploadMediaInput', peer, media }, 120_000);
+    }
+
+    async sendMediaInput(peer: Record<string, any>, media: any, message?: string, topMsgId?: number): Promise<any> {
+        return this.send({ type: 'sendMediaInput', peer, media, message, topMsgId }, 120_000);
+    }
+
+    async sendMultiMedia(peer: Record<string, any>, medias: any[], message?: string, topMsgId?: number): Promise<any> {
+        return this.send({ type: 'sendMultiMedia', peer, medias, message, topMsgId }, 120_000);
+    }
+
     async downloadFiles(docs: Array<{ document: any; priority?: number; offset?: number; limit?: number }>, onProgress?: (index: number, pct: number) => void): Promise<Array<{ index: number; type: string; bytes: ArrayBuffer; error?: string; cacheSource?: string }>> {
         if (onProgress === undefined && !(docs || []).some((d) => d && (d.offset !== undefined || d.limit !== undefined))) {
             const resp = await this.send({ type: 'downloadFiles', docs }, 180_000);

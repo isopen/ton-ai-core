@@ -84,6 +84,18 @@ export class TelegramWorkerClient {
         return this.client.downloadFile(document, photo, opts);
     }
 
+    async uploadMediaInput(peer: Record<string, any>, media: any): Promise<any> {
+        return this.client.uploadMediaInput(peer, media);
+    }
+
+    async sendMediaInput(peer: Record<string, any>, media: any, message?: string, topMsgId?: number): Promise<any> {
+        return this.client.sendMediaInput(peer, media, message, topMsgId);
+    }
+
+    async sendMultiMedia(peer: Record<string, any>, medias: any[], message?: string, topMsgId?: number): Promise<any> {
+        return this.client.sendMultiMedia(peer, medias, message, topMsgId);
+    }
+
     async downloadFiles(docs: Array<{ document: any; priority?: number; offset?: number; limit?: number }>, onProgress?: (index: number, pct: number) => void): Promise<Array<{ index: number; type: string; bytes: ArrayBuffer; error?: string; cacheSource?: string }>> {
         return this.client.downloadFiles(docs, onProgress);
     }

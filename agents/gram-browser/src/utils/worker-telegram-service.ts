@@ -350,6 +350,21 @@ export class WorkerTelegramService extends TelegramService {
         return { bytes: result.bytes, type: result.fileType, cacheSource: result.cacheSource };
     }
 
+    async uploadMediaInput(peer: Record<string, any>, media: any): Promise<any> {
+        if (!this.workerClient) throw new Error('not connected');
+        return this.workerClient.uploadMediaInput(peer, media);
+    }
+
+    async sendMediaInput(peer: Record<string, any>, media: any, message?: string, topMsgId?: number): Promise<any> {
+        if (!this.workerClient) throw new Error('not connected');
+        return this.workerClient.sendMediaInput(peer, media, message, topMsgId);
+    }
+
+    async sendMultiMedia(peer: Record<string, any>, medias: any[], message?: string, topMsgId?: number): Promise<any> {
+        if (!this.workerClient) throw new Error('not connected');
+        return this.workerClient.sendMultiMedia(peer, medias, message, topMsgId);
+    }
+
     async downloadFiles(docs: Array<{ document: any; priority?: number; offset?: number; limit?: number }>, onProgress?: (index: number, pct: number) => void): Promise<Array<{ index: number; type: string; bytes: ArrayBuffer; error?: string; cacheSource?: string }>> {
         this.onLog?.('→ downloadFiles count=' + (docs?.length || 0));
         if (!this.workerClient) throw new Error('not connected');

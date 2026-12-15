@@ -125,6 +125,27 @@ ctx.onconnect = (e: { ports: PortLike[] }) => {
             } else if (msg.type === 'cancelVideoStreams') {
                 try { TW.cancelVideoStreams(); } catch {}
                 try { port.postMessage({ type: 'response', id: msg.id, result: {} }); } catch {}
+            } else if (msg.type === 'uploadMediaInput') {
+                try {
+                    const result = await TW.uploadMediaInput_({ peer: msg.peer, media: msg.media });
+                    try { port.postMessage({ type: 'response', id: msg.id, result }); } catch {}
+                } catch (e: any) {
+                    try { port.postMessage({ type: 'response', id: msg.id, error: e.message }); } catch {}
+                }
+            } else if (msg.type === 'sendMediaInput') {
+                try {
+                    const result = await TW.sendMediaInput_({ peer: msg.peer, media: msg.media, message: msg.message, topMsgId: msg.topMsgId });
+                    try { port.postMessage({ type: 'response', id: msg.id, result: { type: 'messageSent', data: result } }); } catch {}
+                } catch (e: any) {
+                    try { port.postMessage({ type: 'response', id: msg.id, error: e.message }); } catch {}
+                }
+            } else if (msg.type === 'sendMultiMedia') {
+                try {
+                    const result = await TW.sendMultiMedia_({ peer: msg.peer, medias: msg.medias, message: msg.message, topMsgId: msg.topMsgId });
+                    try { port.postMessage({ type: 'response', id: msg.id, result: { type: 'messageSent', data: result } }); } catch {}
+                } catch (e: any) {
+                    try { port.postMessage({ type: 'response', id: msg.id, error: e.message }); } catch {}
+                }
             } else if (msg.type === 'downloadFile' && msg.withProgress) {
                 try {
                     const dfRange = typeof msg.limit === 'number' && msg.limit > 0

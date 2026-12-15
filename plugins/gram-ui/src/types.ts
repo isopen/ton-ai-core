@@ -79,6 +79,23 @@ export interface Message {
     fwdName?: string;
 
     fwdPeer?: PeerInfo | null;
+
+    localMedia?: LocalMediaState;
+}
+
+export interface LocalMediaItem {
+    id: number;
+    url: string;
+    kind: 'photo' | 'video';
+    width: number;
+    height: number;
+    duration?: number;
+    progress: number;
+    failed?: boolean;
+}
+
+export interface LocalMediaState {
+    items: LocalMediaItem[];
 }
 
 export interface ForumTopic {

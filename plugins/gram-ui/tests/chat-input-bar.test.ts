@@ -23,6 +23,13 @@ function typeText(container: HTMLElement, text: string) {
 }
 
 describe('new chat input', () => {
+    beforeAll(() => {
+        if (typeof (URL as any).createObjectURL !== 'function') {
+            (URL as any).createObjectURL = () => 'blob:test';
+            (URL as any).revokeObjectURL = () => {};
+        }
+    });
+
     test('empty input shows mic action button', async () => {
         const c = mount();
         await new Promise((r) => setTimeout(r, 20));
@@ -76,16 +83,25 @@ describe('new chat input', () => {
         }
     });
 
-    test('attach button toggles toolbar', async () => {
+    test('attach button opens the floating attach menu', async () => {
         const c = mount();
         await new Promise((r) => setTimeout(r, 20));
-        expect(c.querySelector('.ci-toolbar')).toBeNull();
-        const btns = Array.from(c.querySelectorAll('.ci-icon-btn'));
-        (btns[0] as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        await new Promise((r) => setTimeout(r, 20));
-        const bar = c.querySelector('.ci-toolbar') as HTMLElement;
-        expect(bar).not.toBeNull();
-        expect(bar.querySelectorAll('.ci-icon-btn').length).toBe(6);
+        expect(c.querySelector('.FloatingMenu')).toBeNull();
+        const attach = c.querySelector('button[aria-haspopup="menu"]') as HTMLElement;
+        expect(attach).not.toBeNull();
+        attach.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 40));
+        const menu = c.querySelector('.FloatingMenu') as HTMLElement;
+        expect(menu).not.toBeNull();
+        expect(menu.className).toContain('FloatingMenu_top');
+        const items = Array.from(menu.querySelectorAll('.FloatingMenu__item')) as HTMLButtonElement[];
+        expect(items.length).toBe(5);
+        expect(items[0].disabled).toBe(false);
+        expect(items[1].disabled).toBe(false);
+        expect(items[2].disabled).toBe(true);
+        attach.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 40));
+        expect(c.querySelector('.FloatingMenu')).toBeNull();
         document.body.removeChild(c);
     });
 
@@ -142,6 +158,30 @@ describe('new chat input', () => {
             if (origMR !== undefined) g.MediaRecorder = origMR; else delete g.MediaRecorder;
             (URL as any).createObjectURL = origCreate;
             (URL as any).revokeObjectURL = origRevoke;
+        }
+    });
+
+    test('picked files show a preview strip and send as media', async () => {
+        const sent: any[] = [];
+        const onMedia = (e: Event) => { sent.push((e as CustomEvent).detail); };
+        window.addEventListener('tg-send-media', onMedia);
+        try {
+            const c = mount();
+            await new Promise((r) => setTimeout(r, 20));
+            const file = new File([new Uint8Array([1, 2, 3])], 'cat.jpg', { type: 'image/jpeg' });
+            window.dispatchEvent(new CustomEvent('tg-attach-picked', { detail: { files: [file] } }));
+            await new Promise((r) => setTimeout(r, 30));
+            expect(c.querySelectorAll('.ci-preview__item').length).toBe(1);
+            const send = c.querySelector('.ci-preview__send') as HTMLElement;
+            expect(send.textContent).toBe('1');
+            send.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 20));
+            expect(sent.length).toBe(1);
+            expect(sent[0].files).toEqual([file]);
+            expect(c.querySelectorAll('.ci-preview__item').length).toBe(0);
+            document.body.removeChild(c);
+        } finally {
+            window.removeEventListener('tg-send-media', onMedia);
         }
     });
 });

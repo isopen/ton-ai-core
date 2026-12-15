@@ -68,6 +68,7 @@ export interface TelegramUICallbacks {
   incrementStoryViews?: (peer: PeerInfo, storyIds: number[]) => void;
   downloadStoryMedia?: (media: any, key: string) => Promise<{ unsupported?: boolean; codec?: string; hevc?: boolean } | void>;
   ensureHevcDecoder?: () => Promise<boolean>;
+  sendMediaFiles?: (files: File[], caption: string) => Promise<void>;
   storyVideoStreamUrl?: (media: any, key: string, candidateIndex?: number) => string | null;
   refreshStoryMedia?: (peer: PeerInfo, storyId: number) => Promise<void>;
   refreshPeerStories?: (peer: PeerInfo) => Promise<void>;
@@ -341,8 +342,7 @@ export class TelegramUI {
       'tg-send-gif': (e: any) => { this.callbacks.sendGif?.(e.detail.document); },
       'tg-send-voice': () => { log.info('[TGUI] voice send unavailable'); this.setError(t(S.VOICE_SEND_UNAVAILABLE)); },
       'tg-send-gift': () => { log.info('[TGUI] gift send unavailable'); this.setError(t(S.GIFT_SEND_UNAVAILABLE)); },
-      'tg-attach-file': () => { log.info('[TGUI] attach unavailable file'); this.setError(t(S.ATTACH_UNAVAILABLE)); },
-      'tg-attach-gallery': () => { log.info('[TGUI] attach unavailable gallery'); this.setError(t(S.ATTACH_UNAVAILABLE)); },
+      'tg-send-media': (e: any) => { this.callbacks.sendMediaFiles?.(e.detail.files || [], e.detail.caption || ''); },
       'tg-attach-camera': () => { log.info('[TGUI] attach unavailable camera'); this.setError(t(S.ATTACH_UNAVAILABLE)); },
       'tg-attach-location': () => { log.info('[TGUI] attach unavailable location'); this.setError(t(S.ATTACH_UNAVAILABLE)); },
       'tg-attach-more': () => { log.info('[TGUI] attach unavailable more'); this.setError(t(S.ATTACH_UNAVAILABLE)); },

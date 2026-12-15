@@ -1,4 +1,4 @@
-import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity } from '@ton-ai/gram-ui';
+import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity, LocalMediaItem } from '@ton-ai/gram-ui';
 import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments } from '@ton-ai/gram-ui';
 import { ensureHevcWasm } from './hevc-loader';
 import { t, tpl, S } from '@ton-ai/gram-lang';
@@ -50,6 +50,68 @@ function detachedPaths(value: any): string[] {
   return out.slice(0, 12);
 }
 
+function randomLong(): bigint {
+  const words = new Uint32Array(2);
+  crypto.getRandomValues(words);
+  return ((BigInt(words[1]) << 32n) | BigInt(words[0])) & 0x7fffffffffffffffn;
+}
+
+function newMessagesOf(data: any): any[] {
+  const updates = data?.data;
+  if (!updates || !Array.isArray(updates.updates)) return [];
+  return updates.updates
+    .filter((u: any) => u._ === 'updateNewMessage' || u._ === 'updateNewChannelMessage')
+    .map((u: any) => u.message)
+    .filter(Boolean);
+}
+
+async function uploadBytes(svc: any, bytes: Uint8Array, onProgress?: (done: number, total: number) => boolean): Promise<{ fileId: bigint; parts: number } | null> {
+  const fileId = randomLong();
+  const partSize = 512 * 1024;
+  const parts = Math.max(1, Math.ceil(bytes.length / partSize));
+  for (let part = 0; part < parts; part += 1) {
+    if (onProgress && !onProgress(part, parts)) return null;
+    const chunk = bytes.subarray(part * partSize, Math.min(bytes.length, (part + 1) * partSize));
+    await svc.callRpc('upload.saveFilePart', { file_id: fileId, file_part: part, bytes: chunk });
+  }
+  return { fileId, parts };
+}
+
+function localMediaInfoOf(file: File): Promise<{ width: number; height: number; duration?: number }> {
+  const kind = (file.type || '').startsWith('video/') ? 'video' : 'photo';
+  if (kind === 'video') {
+    return new Promise((resolve) => {
+      const el = document.createElement('video');
+      const url = URL.createObjectURL(file);
+      el.preload = 'metadata';
+      el.onloadedmetadata = () => {
+        const info = { width: el.videoWidth, height: el.videoHeight, duration: el.duration };
+        URL.revokeObjectURL(url);
+        resolve(info);
+      };
+      el.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve({ width: 0, height: 0 });
+      };
+      el.src = url;
+    });
+  }
+  return new Promise((resolve) => {
+    const el = new Image();
+    const url = URL.createObjectURL(file);
+    el.onload = () => {
+      const info = { width: el.naturalWidth, height: el.naturalHeight };
+      URL.revokeObjectURL(url);
+      resolve(info);
+    };
+    el.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve({ width: 0, height: 0 });
+    };
+    el.src = url;
+  });
+}
+
 function inputPeerOf(p: PeerInfo): Record<string, any> {
   return {
     _: p.type === 'user' ? 'inputPeerUser' : p.type === 'channel' ? 'inputPeerChannel' : 'inputPeerChat',
@@ -85,6 +147,238 @@ function docAltOf(document: any): string {
   const attrs = Array.isArray(document?.attributes) ? document.attributes : [];
   const found = attrs.find((a: any) => (a?._ === 'documentAttributeSticker' || a?._ === 'documentAttributeCustomEmoji') && typeof a.alt === 'string' && a.alt);
   return found ? String(found.alt) : '';
+}
+
+
+type MediaSendEntry = {
+  itemId: number;
+  messageId: number;
+  file: File;
+  peer: PeerInfo;
+  topicId: number;
+  caption: string;
+  cancelled: boolean;
+  failed: boolean;
+  localUrl: string;
+  info: { width: number; height: number; duration?: number };
+};
+
+const pendingMediaSends = new Map<number, MediaSendEntry>();
+let mediaSendListenersAttached = false;
+let reloadHistory: (() => void) | null = null;
+
+function patchLocalItem(s: GramState, messageId: number, itemId: number, patch: Record<string, any>): void {
+  const tgui = s.tgui.current;
+  if (!tgui) return;
+  tgui.setMessages((tgui.state.messages || []).map((m) => (m.id === messageId && m.localMedia
+    ? { ...m, localMedia: { ...m.localMedia, items: m.localMedia.items.map((item) => (item.id === itemId ? { ...item, ...patch } : item)) } }
+    : m)));
+}
+
+function removeLocalItem(s: GramState, entry: MediaSendEntry, keepUrl = false): void {
+  const tgui = s.tgui.current;
+  if (!tgui) return;
+  pendingMediaSends.delete(entry.itemId);
+  if (!keepUrl) {
+    try { URL.revokeObjectURL(entry.localUrl); } catch {}
+  }
+  const next = (tgui.state.messages || [])
+    .map((m) => (m.id === entry.messageId && m.localMedia
+      ? { ...m, localMedia: { ...m.localMedia, items: m.localMedia.items.filter((item) => item.id !== entry.itemId) } }
+      : m))
+    .filter((m) => !m.localMedia || m.localMedia.items.length > 0);
+  tgui.setMessages(next);
+}
+
+function markLocalFailed(s: GramState, entry: MediaSendEntry): void {
+  entry.failed = true;
+  patchLocalItem(s, entry.messageId, entry.itemId, { failed: true, progress: 0 });
+}
+
+function messageFromUpdate(raw: any, topicId: number): Message {
+  return {
+    id: raw.id,
+    fromId: null,
+    sender: t(S.SENDER_YOU),
+    date: raw.date || Math.floor(Date.now() / 1000),
+    message: raw.message || '',
+    out: true,
+    peerId: null,
+    media: raw.media,
+    entities: raw.entities,
+    groupedId: raw.grouped_id,
+    topicId: topicId > 1 ? topicId : undefined,
+  };
+}
+
+async function applyMediaResult(s: GramState, peer: PeerInfo, topicId: number, caption: string, data: any, sentEntries: MediaSendEntry[]): Promise<boolean> {
+  const tgui = s.tgui.current;
+  if (!tgui) return false;
+  const updates = data?.data;
+  const realMsgs = newMessagesOf(data);
+  histLog.info('[send] media result ' + String(updates?._ || '?') + ' new=' + realMsgs.length + ' peer=' + peer.type + '_' + peer.id);
+  let mapped: Message[] = realMsgs.map((raw: any) => messageFromUpdate(raw, topicId));
+  if (!mapped.length && updates?._ === 'updateShortSentMessage') {
+    mapped = [{
+      id: updates.id,
+      fromId: null,
+      sender: t(S.SENDER_YOU),
+      date: updates.date || Math.floor(Date.now() / 1000),
+      message: caption,
+      out: true,
+      peerId: null,
+      media: updates.media,
+      topicId: topicId > 1 ? topicId : undefined,
+    }];
+  }
+  const peerKey = `${peer.type}_${peer.id}`;
+  if (!mapped.length) {
+    histLog.warn('[send] media updates unparsed, forcing top history reload peer=' + peerKey);
+    const selected = s.selectedPeerRef.current;
+    if (selected && `${selected.type}_${selected.id}` === peerKey) {
+      const cacheKey = topicCacheKey(peerKey, topicId);
+      s.maxFetchedIdRef.current.delete(cacheKey);
+      s.historyEndRef.current.delete(peerKey);
+      s.historyEndRef.current.delete(cacheKey);
+      s.historyInitRef.current.delete(peerKey);
+      reloadHistory?.();
+    }
+    for (const entry of sentEntries) removeLocalItem(s, entry);
+    return false;
+  }
+  const cacheKey = topicCacheKey(peerKey, topicId);
+  const current = tgui.state.messages || [];
+  tgui.setMessages([...current, ...mapped]);
+  tgui.scrollChatToBottom();
+  const cached = s.messagesCache.current.get(cacheKey);
+  if (Array.isArray(cached)) {
+    let list = cached;
+    for (const real of mapped) list = insertHistoryMessage(list, real).list;
+    await setMessageCache(s, cacheKey, list);
+  }
+  const last = mapped[mapped.length - 1];
+  const dialogs = s.dialogsRef.current.map((d) => (`${d.peer.type}_${d.peer.id}` === peerKey
+    ? { ...d, topMessage: last.id, lastMsg: last.message, lastMsgEntities: last.entities, date: last.date, unreadCount: 0 }
+    : d));
+  s.dialogsRef.current = dialogs;
+  tgui.setDialogs(dialogs);
+  const updatedDialog = s.dialogsRef.current.find((d) => `${d.peer.type}_${d.peer.id}` === peerKey);
+  if (updatedDialog) addOrphanedDialog(s, peerKey, updatedDialog);
+  for (let i = 0; i < mapped.length; i += 1) {
+    const real = mapped[i];
+    const entry = sentEntries.length === 1 ? sentEntries[0] : sentEntries[i];
+    if (!entry) continue;
+    const url = entry.localUrl;
+    if (real.media?.photo) {
+      const sizes = Array.isArray(real.media.photo.sizes) ? real.media.photo.sizes : [];
+      const best = sizes.reduce((a: any, b: any) => ((b?.w || 0) * (b?.h || 0) > (a?.w || 0) * (a?.h || 0) ? b : a), sizes[0] || null);
+      if (best?.type) tgui.dispatch({ type: 'UPDATE_MESSAGE_PHOTO', messageId: real.id, sizeType: best.type, url });
+    } else if (real.media?.document) {
+      tgui.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: real.id, url });
+    }
+    removeLocalItem(s, entry, true);
+  }
+  for (const entry of sentEntries.slice(mapped.length)) removeLocalItem(s, entry);
+  return true;
+}
+
+async function runMediaSend(s: GramState, entries: MediaSendEntry[]): Promise<void> {
+  const svc = s.tgService.current;
+  const tgui = s.tgui.current;
+  if (!svc || !tgui) return;
+  const peer = entries[0]?.peer;
+  if (!peer) return;
+  const inputPeer = inputPeerOf(peer);
+  const sent: Array<{ entry: MediaSendEntry; media: any }> = [];
+  for (const entry of entries) {
+    if (entry.cancelled) {
+      removeLocalItem(s, entry);
+      continue;
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await entry.file.arrayBuffer());
+    } catch {
+      markLocalFailed(s, entry);
+      continue;
+    }
+    const mime = entry.file.type || 'application/octet-stream';
+    let uploaded: { fileId: bigint; parts: number } | null = null;
+    try {
+      uploaded = await uploadBytes(svc, bytes, (done, total) => {
+        if (entry.cancelled) return false;
+        patchLocalItem(s, entry.messageId, entry.itemId, { progress: Math.round((done * 100) / total) });
+        return true;
+      });
+    } catch {
+      uploaded = null;
+    }
+    if (entry.cancelled) {
+      removeLocalItem(s, entry);
+      continue;
+    }
+    if (!uploaded) {
+      markLocalFailed(s, entry);
+      continue;
+    }
+    patchLocalItem(s, entry.messageId, entry.itemId, { progress: 100 });
+    const inputFile = { _: 'inputFile', id: uploaded.fileId, parts: uploaded.parts, name: entry.file.name || 'file', md5_checksum: '' };
+    const rawMedia = mime.startsWith('video/')
+      ? {
+        _: 'inputMediaUploadedDocument',
+        file: inputFile,
+        mime_type: mime,
+        attributes: [{ _: 'documentAttributeVideo', duration: Math.max(1, Math.round(entry.info.duration || 0)), w: Math.round(entry.info.width || 0), h: Math.round(entry.info.height || 0), supports_streaming: true }],
+      }
+      : { _: 'inputMediaUploadedPhoto', file: inputFile };
+    let media: any;
+    try {
+      media = await svc.uploadMediaInput(inputPeer, rawMedia);
+    } catch (e: any) {
+      histLog.warn('[send] uploadMedia failed: ' + String(e?.message || e));
+      markLocalFailed(s, entry);
+      continue;
+    }
+    sent.push({ entry, media });
+  }
+  if (!sent.length) return;
+  const caption = sent[0].entry.caption;
+  const topicId = sent[0].entry.topicId;
+  if (sent.length > 1) {
+    try {
+      const data = await svc.sendMultiMedia(inputPeer, sent.map((item) => item.media), caption, topicId > 1 ? topicId : undefined);
+      await applyMediaResult(s, peer, topicId, caption, data, sent.map((item) => item.entry));
+      return;
+    } catch (e: any) {
+      histLog.warn('[send] album failed (' + String(e?.message || e) + '), falling back to single sends n=' + sent.length);
+    }
+  }
+  for (const item of sent) {
+    try {
+      const data = await svc.sendMediaInput(inputPeer, item.media, caption, topicId > 1 ? topicId : undefined);
+      await applyMediaResult(s, peer, topicId, caption, data, [item.entry]);
+    } catch (e: any) {
+      histLog.warn('[send] media failed: ' + String(e?.message || e));
+      markLocalFailed(s, item.entry);
+      tgui.setError(String(e?.message || e));
+    }
+  }
+}
+
+function attachMediaSendListeners(s: GramState): void {
+  if (mediaSendListenersAttached) return;
+  mediaSendListenersAttached = true;
+  window.addEventListener('tg-cancel-media', (e: any) => {
+    const entry = pendingMediaSends.get(Number(e?.detail?.itemId));
+    if (entry) entry.cancelled = true;
+  });
+  window.addEventListener('tg-retry-media', (e: any) => {
+    const entry = pendingMediaSends.get(Number(e?.detail?.itemId));
+    if (!entry || !entry.failed) return;
+    entry.failed = false;
+    patchLocalItem(s, entry.messageId, entry.itemId, { failed: false, progress: 0 });
+    runMediaSend(s, [entry]).catch(() => {});
+  });
 }
 
 function parseSentUpdates(data: any, optimisticId: number): { sentId: number; sentDate: number; sentMedia: any; newMsgUpdate: any } {  const updates = data?.data;
@@ -316,6 +610,9 @@ async function sendMediaDoc(s: GramState, stickerDoc: any, sticker: boolean, ref
     const updatedMsgs = (s.tgui.current?.state.messages || []).map(m => m.id === optimisticId ? realMsg : m);
     s.tgui.current!.setMessages(updatedMsgs);
     s.tgui.current?.scrollChatToBottom();
+    try {
+      window.dispatchEvent(new CustomEvent('tg-download-document', { detail: { document: doc, messageId: sentId, priority: 1 } }));
+    } catch {}
     const cached = s.messagesCache.current.get(cacheKey);
     if (Array.isArray(cached)) {
       const filtered = cached.filter(c => c.id !== optimisticId && c.id !== sentId);
@@ -344,6 +641,7 @@ export function createCallbacks(
   s: GramState,
   getCallbacks: () => TelegramUICallbacks,
 ): Partial<TelegramUICallbacks> {
+  reloadHistory = () => getCallbacks().loadHistory();
   return {
     sendMessage: async (text: string, entities?: CustomEmojiEntity[]) => {
       const p = s.selectedPeerRef.current;
@@ -375,6 +673,12 @@ export function createCallbacks(
         const updatedMsgs = (s.tgui.current?.state.messages || []).map(p => p.id === optimisticId ? realMsg : p);
         s.tgui.current!.setMessages(updatedMsgs);
         s.tgui.current?.scrollChatToBottom();
+        try {
+          const emojiIds = (realMsg.entities || []).filter((e: any) => e?._ === 'messageEntityCustomEmoji' && e.document_id != null).map((e: any) => String(e.document_id));
+          if (emojiIds.length > 0) {
+            window.dispatchEvent(new CustomEvent('tg-fetch-custom-emoji', { detail: { ids: emojiIds } }));
+          }
+        } catch {}
         const cached = s.messagesCache.current.get(cacheKey);
         if (Array.isArray(cached)) {
           const filtered = cached.filter(c => c.id !== optimisticId && c.id !== sentId);
@@ -407,6 +711,49 @@ export function createCallbacks(
       const svc = s.tgService.current;
       if (!svc) throw new Error('not connected');
       await svc.callRpc('stories.sendReaction', { peer: inputPeerOf(peer), story_id: storyId, reaction: { _: 'reactionEmoji', emoticon } });
+    },
+    sendMediaFiles: async (files: File[], caption: string) => {
+      const p = s.selectedPeerRef.current;
+      const tgui = s.tgui.current;
+      if (!p || !tgui) return;
+      const list = (files || []).slice(0, 10);
+      if (!list.length) return;
+      const peerKey = `${p.type}_${p.id}`;
+      const topicId = activeTopicId(s, peerKey);
+      const messageId = -(Date.now() % 1000000) - 1;
+      const entries: MediaSendEntry[] = [];
+      const items: LocalMediaItem[] = [];
+      try {
+        for (let i = 0; i < list.length; i += 1) {
+          const file = list[i];
+          const info = await localMediaInfoOf(file);
+          const itemId = messageId - 1 - i * 7;
+          const localUrl = URL.createObjectURL(file);
+          const entry: MediaSendEntry = { itemId, messageId, file, peer: p, topicId, caption, cancelled: false, failed: false, localUrl, info };
+          entries.push(entry);
+          pendingMediaSends.set(itemId, entry);
+          items.push({ id: itemId, url: localUrl, kind: (file.type || '').startsWith('video/') ? 'video' : 'photo', width: info.width, height: info.height, duration: info.duration, progress: 0 });
+        }
+      } catch (e: any) {
+        histLog.warn('[send] media prepare failed: ' + String(e?.message || e));
+        tgui.setError(String(e?.message || e));
+        return;
+      }
+      const optimistic: Message = {
+        id: messageId,
+        fromId: null,
+        sender: t(S.SENDER_YOU),
+        date: Math.floor(Date.now() / 1000),
+        message: caption,
+        out: true,
+        peerId: null,
+        localMedia: { items },
+        topicId: topicId > 1 ? topicId : undefined,
+      };
+      tgui.setMessages([...(tgui.state.messages || []), optimistic]);
+      tgui.scrollChatToBottom();
+      attachMediaSendListeners(s);
+      await runMediaSend(s, entries);
     },
     markStoriesRead: (peer: PeerInfo, maxId: number) => {
       const svc = s.tgService.current;
