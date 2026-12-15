@@ -32,6 +32,8 @@ export class PickerPipelineImpl {
   private featuredEmojiCache: any[] | null = null;
   private featuredEmojiHash = 0;
   private featuredEmojiLoading = false;
+  private featuredUnread: any[] = [];
+  private featuredEmojiUnread: any[] = [];
   private emojiSetsCache: any[] | null = null;
   private emojiSetsHash = 0;
   private emojiSetsLoading = false;
@@ -102,9 +104,18 @@ export class PickerPipelineImpl {
       this.emojiSetsLoading = false;
     }
   };
+  private registerCovers(sets: any[]): void {
+    for (const s of sets || []) {
+      const cover = s?.cover || s?.covers?.[0] || s?.documents?.[0];
+      if (!cover) continue;
+      this.router.registerStickerDoc(cover);
+      try { this.router.emoji.registerCustomDoc(cover); } catch {}
+    }
+  }
+
   private onFetchFeaturedSets = async () => {
     if (this.featuredCache && this.featuredCache.length > 0) {
-      this.router.emitWindow('tg-featured-sticker-sets-ready', { sets: this.featuredCache });
+      this.router.emitWindow('tg-featured-sticker-sets-ready', { sets: this.featuredCache, unread: this.featuredUnread });
       return;
     }
     if (this.featuredLoading) return;
@@ -112,14 +123,16 @@ export class PickerPipelineImpl {
     try {
       const res = await this.router.transport?.callRpc('messages.getFeaturedStickers', { hash: this.featuredHash });
       if (res && String(res._ || '').toLowerCase().includes('notmodified')) {
-        this.router.emitWindow('tg-featured-sticker-sets-ready', { sets: this.featuredCache || [] });
+        this.router.emitWindow('tg-featured-sticker-sets-ready', { sets: this.featuredCache || [], unread: this.featuredUnread });
       } else {
         const sets = Array.isArray(res?.sets) ? res.sets : [];
+        this.registerCovers(sets);
+        this.featuredUnread = Array.isArray(res?.unread) ? res.unread : [];
         if (sets.length > 0) {
           this.featuredHash = Number(res?.hash ?? 0);
           this.featuredCache = sets;
         }
-        this.router.emitWindow('tg-featured-sticker-sets-ready', { sets });
+        this.router.emitWindow('tg-featured-sticker-sets-ready', { sets, unread: this.featuredUnread });
       }
       log.info('[picker] featured sticker sets got=' + (Array.isArray(res?.sets) ? res.sets.length : 0));
     } catch (err: any) {
@@ -131,7 +144,7 @@ export class PickerPipelineImpl {
   };
   private onFetchFeaturedEmojiSets = async () => {
     if (this.featuredEmojiCache && this.featuredEmojiCache.length > 0) {
-      this.router.emitWindow('tg-featured-emoji-sets-ready', { sets: this.featuredEmojiCache });
+      this.router.emitWindow('tg-featured-emoji-sets-ready', { sets: this.featuredEmojiCache, unread: this.featuredEmojiUnread });
       return;
     }
     if (this.featuredEmojiLoading) return;
@@ -139,14 +152,16 @@ export class PickerPipelineImpl {
     try {
       const res = await this.router.transport?.callRpc('messages.getFeaturedEmojiStickers', { hash: this.featuredEmojiHash });
       if (res && String(res._ || '').toLowerCase().includes('notmodified')) {
-        this.router.emitWindow('tg-featured-emoji-sets-ready', { sets: this.featuredEmojiCache || [] });
+        this.router.emitWindow('tg-featured-emoji-sets-ready', { sets: this.featuredEmojiCache || [], unread: this.featuredEmojiUnread });
       } else {
         const sets = Array.isArray(res?.sets) ? res.sets : [];
+        this.registerCovers(sets);
+        this.featuredEmojiUnread = Array.isArray(res?.unread) ? res.unread : [];
         if (sets.length > 0) {
           this.featuredEmojiHash = Number(res?.hash ?? 0);
           this.featuredEmojiCache = sets;
         }
-        this.router.emitWindow('tg-featured-emoji-sets-ready', { sets });
+        this.router.emitWindow('tg-featured-emoji-sets-ready', { sets, unread: this.featuredEmojiUnread });
       }
       log.info('[picker] featured emoji sets got=' + (Array.isArray(res?.sets) ? res.sets.length : 0));
     } catch (err: any) {
@@ -169,7 +184,7 @@ export class PickerPipelineImpl {
       const lim = Number(limit);
       const page = lim > 0 ? docs.slice(start, start + lim) : docs.slice(start);
       for (const d of page) this.router.registerStickerDoc(d);
-      this.router.emitWindow('tg-sticker-pack-ready', { setId: String(setId), title, offset: start, total: docs.length, documents: page, packs, hasMore: start + page.length < docs.length });
+      this.router.emitWindow('tg-sticker-pack-ready', { setId: String(setId), title, premium: !!res?.set?.premium, offset: start, total: docs.length, documents: page, packs, hasMore: start + page.length < docs.length });
       log.info('[picker] pack set=' + String(setId) + ' offset=' + start + ' got=' + page.length + '/' + docs.length);
     } catch (err: any) {
       log.error('[picker] pack error set=' + String(setId) + ' ' + (err?.message || String(err)));
@@ -241,6 +256,78 @@ export class PickerPipelineImpl {
       this.giftsLoading = false;
     }
   };
+  private onReadFeatured = async (e: Event) => {
+    const detail = (e as CustomEvent).detail || {};
+    const emoji = !!detail?.emoji;
+    const ids = (emoji ? this.featuredEmojiUnread : this.featuredUnread)
+      .map((x: any) => { try { return BigInt(String(x)); } catch { return null; } })
+      .filter((x: any) => x !== null);
+    if (ids.length > 0) {
+      try {
+        await this.router.transport?.callRpc('messages.readFeaturedStickers', { id: ids });
+      } catch (err: any) {
+        log.error('[picker] readFeaturedStickers error: ' + (err?.message || String(err)));
+      }
+    }
+    if (emoji) {
+      this.featuredEmojiUnread = [];
+      this.router.emitWindow('tg-featured-emoji-sets-ready', { sets: this.featuredEmojiCache || [], unread: [] });
+    } else {
+      this.featuredUnread = [];
+      this.router.emitWindow('tg-featured-sticker-sets-ready', { sets: this.featuredCache || [], unread: [] });
+    }
+  };
+
+  private afterSetChange(detail: any, action: string): void {
+    if (detail?.emoji) {
+      this.emojiSetsCache = null;
+      this.emojiSetsHash = 0;
+    } else {
+      this.setsCache = null;
+      this.setsHash = 0;
+    }
+    this.router.emitWindow('tg-sticker-set-changed', { ok: true, action, id: String(detail?.id ?? ''), emoji: !!detail?.emoji });
+    if (detail?.emoji) {
+      this.onFetchEmojiSets().catch(() => {});
+    } else {
+      this.onFetchSets().catch(() => {});
+    }
+  }
+
+  private onInstallSet = async (e: Event) => {
+    const detail = (e as CustomEvent).detail || {};
+    const input = detail.shortName
+      ? { _: 'inputStickerSetShortName', short_name: String(detail.shortName) }
+      : toInputSetId({ id: detail.id, access_hash: detail.accessHash });
+    if (!input) {
+      this.router.emitWindow('tg-sticker-set-changed', { ok: false, action: 'install', id: String(detail?.id ?? ''), emoji: !!detail?.emoji, error: 'invalid sticker set' });
+      return;
+    }
+    try {
+      await this.router.transport?.callRpc('messages.installStickerSet', { stickerset: input, archived: false });
+      this.afterSetChange(detail, 'install');
+    } catch (err: any) {
+      log.error('[picker] installStickerSet error: ' + (err?.message || String(err)));
+      this.router.emitWindow('tg-sticker-set-changed', { ok: false, action: 'install', id: String(detail?.id ?? ''), emoji: !!detail?.emoji, error: String(err?.message || err) });
+    }
+  };
+
+  private onUninstallSet = async (e: Event) => {
+    const detail = (e as CustomEvent).detail || {};
+    const input = toInputSetId({ id: detail.id, access_hash: detail.accessHash });
+    if (!input) {
+      this.router.emitWindow('tg-sticker-set-changed', { ok: false, action: 'uninstall', id: String(detail?.id ?? ''), emoji: !!detail?.emoji, error: 'invalid sticker set' });
+      return;
+    }
+    try {
+      await this.router.transport?.callRpc('messages.uninstallStickerSet', { stickerset: input });
+      this.afterSetChange(detail, 'uninstall');
+    } catch (err: any) {
+      log.error('[picker] uninstallStickerSet error: ' + (err?.message || String(err)));
+      this.router.emitWindow('tg-sticker-set-changed', { ok: false, action: 'uninstall', id: String(detail?.id ?? ''), emoji: !!detail?.emoji, error: String(err?.message || err) });
+    }
+  };
+
   attach(w: Window): void {
     const events: Array<[string, (e: Event) => void]> = [
       ['tg-fetch-sticker-sets', this.onFetchSets],
@@ -251,6 +338,9 @@ export class PickerPipelineImpl {
       ['tg-search-stickers', this.onSearchStickers],
       ['tg-fetch-saved-gifs', this.onFetchGifs],
       ['tg-fetch-star-gifts', this.onFetchGifts],
+      ['tg-sticker-set-install', this.onInstallSet],
+      ['tg-sticker-set-uninstall', this.onUninstallSet],
+      ['tg-read-featured-stickers', this.onReadFeatured],
     ];
     for (const [event, fn] of events) {
       w.addEventListener(event, fn);

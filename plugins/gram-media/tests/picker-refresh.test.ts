@@ -30,7 +30,7 @@ describe('picker featured collections', () => {
         const transport = makeTransport({
             callRpc: async (method) => {
                 if (method === 'messages.getFeaturedStickers') {
-                    return { _: 'messages.featuredStickers', hash: 3, count: 1, sets: [{ id: '71', access_hash: '72', title: 'Trend', short_name: 'trend', count: 5 }], unread: [] };
+                    return { _: 'messages.featuredStickers', hash: 3, count: 1, sets: [{ _: 'stickerSetCovered', set: { id: '71', access_hash: '72', title: 'Trend', short_name: 'trend', count: 5 }, cover: { id: '711', mime_type: 'image/webp' } }], unread: ['71'] };
                 }
                 return {};
             },
@@ -47,14 +47,15 @@ describe('picker featured collections', () => {
         await flushMicrotasks();
         expect(ready.length).toBeGreaterThanOrEqual(1);
         expect(ready[0].sets.length).toBe(1);
-        expect(String(ready[0].sets[0].id)).toBe('71');
+        expect(String(ready[0].sets[0].set.id)).toBe('71');
+        expect(ready[0].unread).toEqual(['71']);
     });
 
     test('featured emoji sets emit server sets', async () => {
         const transport = makeTransport({
             callRpc: async (method) => {
                 if (method === 'messages.getFeaturedEmojiStickers') {
-                    return { _: 'messages.featuredStickers', hash: 4, count: 1, sets: [{ id: '73', access_hash: '74', title: 'Hot', short_name: 'hot', count: 6 }], unread: [] };
+                    return { _: 'messages.featuredStickers', hash: 4, count: 1, sets: [{ _: 'stickerSetCovered', set: { id: '73', access_hash: '74', title: 'Hot', short_name: 'hot', count: 6 }, cover: { id: '731', mime_type: 'image/webp' } }], unread: [] };
                 }
                 return {};
             },
@@ -71,7 +72,7 @@ describe('picker featured collections', () => {
         await flushMicrotasks();
         expect(ready.length).toBeGreaterThanOrEqual(1);
         expect(ready[0].sets.length).toBe(1);
-        expect(String(ready[0].sets[0].id)).toBe('73');
+        expect(String(ready[0].sets[0].set.id)).toBe('73');
     });
 
     test('sticker pack limit 0 returns full set without paging', async () => {
@@ -137,5 +138,97 @@ describe('picker emoji expired-ref recovery', () => {
         const delivered = actions.filter((a) => a.type === 'UPDATE_MESSAGE_DOCUMENT' && String(a.messageId) === 'emojipack-901' && typeof a.url === 'string');
         expect(downloads).toBeGreaterThanOrEqual(2);
         expect(delivered.length).toBeGreaterThanOrEqual(1);
+    });
+});
+
+
+describe('picker synthetic document retries', () => {
+    beforeAll(() => configure({ noMediaCache: false }));
+    test('non-emoji synthetic key retries after transient download error', async () => {
+        const doc = makeDocument({ id: '902', mime_type: 'image/webp' });
+        let calls = 0;
+        const transport = makeTransport({
+            downloadFile: async () => {
+                calls++;
+                if (calls === 1) throw new Error('transient transport failure');
+                return { bytes: webpBytes(), type: 'image/webp' };
+            },
+        });
+        const { host, actions, setTransport } = makeHost();
+        const router = new GramMediaRouter(host);
+        liveRouters.push(router);
+        setTransport(transport);
+        router.attach();
+        window.dispatchEvent(new CustomEvent('tg-download-document', {
+            detail: { document: doc, messageId: 'sticker-902', priority: 1 },
+        }));
+        await flushMicrotasks();
+        await new Promise((r) => setTimeout(r, 750));
+        await flushMicrotasks();
+        const delivered = actions.filter((a) => a.type === 'UPDATE_MESSAGE_DOCUMENT' && String(a.messageId) === 'sticker-902' && typeof a.url === 'string');
+        expect(calls).toBeGreaterThanOrEqual(2);
+        expect(delivered.length).toBeGreaterThanOrEqual(1);
+    });
+
+    test('cancelling a pending synthetic retry prevents redownload', async () => {
+        const doc = makeDocument({ id: '903', mime_type: 'image/webp' });
+        let calls = 0;
+        const transport = makeTransport({
+            downloadFile: async () => {
+                calls++;
+                throw new Error('transient transport failure');
+            },
+        });
+        const { host, setTransport } = makeHost();
+        const router = new GramMediaRouter(host);
+        liveRouters.push(router);
+        setTransport(transport);
+        router.attach();
+        window.dispatchEvent(new CustomEvent('tg-download-document', {
+            detail: { document: doc, messageId: 'sticker-903', priority: 1 },
+        }));
+        await flushMicrotasks();
+        expect(calls).toBe(1);
+        window.dispatchEvent(new CustomEvent('tg-cancel-document-download', {
+            detail: { messageId: 'sticker-903' },
+        }));
+        await new Promise((r) => setTimeout(r, 750));
+        await flushMicrotasks();
+        expect(calls).toBe(1);
+    });
+});
+
+
+describe('picker synthetic document cache', () => {
+    beforeAll(() => configure({ noMediaCache: false }));
+    test('repeated sticker request reuses cached blob URL', async () => {
+        const doc = makeDocument({ id: '904', mime_type: 'image/webp' });
+        let calls = 0;
+        const transport = makeTransport({
+            downloadFile: async () => {
+                calls++;
+                return { bytes: webpBytes(), type: 'image/webp' };
+            },
+        });
+        const { host, actions, setTransport } = makeHost();
+        const router = new GramMediaRouter(host);
+        liveRouters.push(router);
+        setTransport(transport);
+        router.attach();
+        window.dispatchEvent(new CustomEvent('tg-download-document', {
+            detail: { document: doc, messageId: 'sticker-904', priority: 1 },
+        }));
+        await flushMicrotasks();
+        await new Promise((r) => setTimeout(r, 30));
+        await flushMicrotasks();
+        window.dispatchEvent(new CustomEvent('tg-download-document', {
+            detail: { document: doc, messageId: 'sticker-904', priority: 1 },
+        }));
+        await flushMicrotasks();
+        await new Promise((r) => setTimeout(r, 30));
+        await flushMicrotasks();
+        const delivered = actions.filter((a) => a.type === 'UPDATE_MESSAGE_DOCUMENT' && String(a.messageId) === 'sticker-904' && typeof a.url === 'string');
+        expect(calls).toBe(1);
+        expect(delivered.length).toBeGreaterThanOrEqual(2);
     });
 });

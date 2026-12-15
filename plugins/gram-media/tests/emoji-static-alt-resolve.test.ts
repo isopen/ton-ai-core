@@ -102,7 +102,7 @@ describe('an unresolved emoji alt consults the full set index', () => {
         expect(h.calls).toContain('messages.getStickers');
         expect(h.calls).toContain('messages.getEmojiStickers');
         expect(h.calls).toContain('messages.getStickerSet');
-        expect(h.docsReady).toContainEqual({ alt: ALT, docId: DOC_ID });
+        expect(h.docsReady).toContainEqual(expect.objectContaining({ alt: ALT, docId: DOC_ID, mime: 'image/webp' }));
         expect(h.requested).toContain(DOC_ID);
     });
 

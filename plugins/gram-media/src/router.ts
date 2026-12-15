@@ -96,8 +96,8 @@ export class GramMediaRouter {
     private downloadQueues: Record<QueueKey, Array<{ document: any; messageId: number | string; mime: string; priority: number; ctx?: string; offset?: number; limit?: number }>> = { video_queue: [], gif_queue: [], photo_queue: [], emoji_dialog_queue: [], emoji_chat_queue: [], emoji_fx_prefetch_queue: [], dice_queue: [], tgs_queue: [] };
     private downloadInProgress: Record<QueueKey, number> = { video_queue: 0, gif_queue: 0, photo_queue: 0, emoji_dialog_queue: 0, emoji_chat_queue: 0, emoji_fx_prefetch_queue: 0, dice_queue: 0, tgs_queue: 0 };
     private downloadQueueMicrotasks = new Set<QueueKey>();
-    private documentRetryCounts = new Map<number, number>();
-    private documentRetryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+    private documentRetryCounts = new Map<number | string, number>();
+    private documentRetryTimers = new Map<number | string, ReturnType<typeof setTimeout>>();
     private retryPendingDocs = new Set<number | string>();
 
     readonly emoji: EmojiPipeline;
@@ -176,6 +176,13 @@ export class GramMediaRouter {
         };
         w.addEventListener('tg-download-document', onDownloadDocument);
 
+        const onCancelDocument = (e: Event) => {
+            const messageId = (e as CustomEvent).detail?.messageId;
+            if (messageId == null) return;
+            this.cancelDocumentDownload(messageId, true);
+        };
+        w.addEventListener('tg-cancel-document-download', onCancelDocument);
+
         const onMediaViewport = (e: Event) => {
             const detail = (e as CustomEvent).detail || {};
             const ids: unknown[] = Array.isArray(detail.ids) ? detail.ids : [];
@@ -215,6 +222,7 @@ export class GramMediaRouter {
             w.removeEventListener('tg-download-photo', onDownloadPhoto);
             w.removeEventListener('tg-download-document-thumb', onDownloadDocumentThumb);
             w.removeEventListener('tg-download-document', onDownloadDocument);
+            w.removeEventListener('tg-cancel-document-download', onCancelDocument);
             w.removeEventListener('tg-media-stream-failed', onStreamFailed);
             w.removeEventListener('tg-media-viewport', onMediaViewport);
             w.removeEventListener('tg-retain-blob-url', onRetainBlobUrl);
@@ -437,7 +445,7 @@ export class GramMediaRouter {
             }
         }
         if (this.documentPending.delete(messageId)) cancelled = true;
-        if (typeof messageId === 'number') {
+        {
             const retryTimer = this.documentRetryTimers.get(messageId);
             if (retryTimer) {
                 clearTimeout(retryTimer);
@@ -447,6 +455,9 @@ export class GramMediaRouter {
         }
         if (this.retryPendingDocs.delete(messageId)) cancelled = true;
         this.downloadProgressLast.delete(messageId);
+        if (cancelled && typeof messageId === 'string' && this.isEmojiKey(messageId)) {
+            this.emoji.clearEmojiDownloads([this.emojiDocIdOf(messageId)]);
+        }
         return cancelled;
     }
 
@@ -1215,6 +1226,10 @@ export class GramMediaRouter {
         return s.startsWith('wallpaper-');
     }
 
+    private isPickerDocumentKey(s: string): boolean {
+        return s.startsWith('sticker-') || s.startsWith('gif-');
+    }
+
     private isWallpaperRefError(msg: string): boolean {
         return msg.includes('FILE_REFERENCE_EXPIRED') || msg.includes('INPUT_FETCH_ERROR');
     }
@@ -1344,6 +1359,16 @@ export class GramMediaRouter {
                     if (this.debug) log.info('[gram-media] escalated queued emoji FX doc to chat queue messageId=' + messageId);
                     return;
                 }
+            }
+        }
+        if (typeof messageId === 'string' && this.isPickerDocumentKey(messageId)) {
+            const cachedUrl = this.emojiUrlCache.get(messageId);
+            if (cachedUrl) {
+                const mime = (document.mime_type || 'application/octet-stream').toLowerCase();
+                this.notifyEmojiUrlKind(cachedUrl, this.emojiKindFor(mime));
+                this.notifyEmojiUrl(String(document.id), cachedUrl, mime);
+                this.dispatchDocumentUrl(messageId, cachedUrl, this.emojiUrlSources.get(messageId));
+                return;
             }
         }
         if (this.documentPending.has(messageId)) {
@@ -1497,7 +1522,7 @@ export class GramMediaRouter {
                     const docId = this.emojiDocIdOf(it.messageId);
                     this.emoji.onEmojiDownloadFailed(docId, 'batch result missing');
                     this.emitWindow('tg-emoji-bad', { docId, error: 'batch result missing' });
-                } else if (typeof it.messageId === 'number') {
+                } else if (typeof it.messageId === 'number' || typeof it.messageId === 'string') {
                     this.scheduleDocumentRetry(it.messageId, it.document);
                 }
             }
@@ -1539,6 +1564,9 @@ export class GramMediaRouter {
             this.rememberDocSource(String(item.document?.id ?? ''), result.cacheSource);
             const { kind, url } = await this.emojiKindAndUrlFor(bytes, item.mime);
             if (gen !== this.documentDownloadGen) return;
+            if (typeof item.messageId === 'string' && this.isPickerDocumentKey(item.messageId) && url) {
+                this.setCachedEmojiUrl(item.messageId, url);
+            }
             this.notifyEmojiUrlKind(url, kind);
             this.notifyEmojiUrl(String(item.document.id), url, item.mime, kind);
             this.dispatchDocumentUrl(item.messageId, url, result.cacheSource);
@@ -1561,8 +1589,7 @@ export class GramMediaRouter {
             }
             return;
         }
-        if (typeof item.messageId !== 'number') return;
-        if (error.includes('FILE_REFERENCE_EXPIRED')) {
+        if (error.includes('FILE_REFERENCE_EXPIRED') && typeof item.messageId === 'number') {
             if (this.debug) log.info('[gram-media] batch FILE_REFERENCE_EXPIRED, re-fetching message', item.messageId);
             try {
                 const freshMsg = await withDeadline(this.refreshMessage(item.messageId), PHOTO_REFRESH_TIMEOUT_MS, 'batch document refresh exceeded');
@@ -1600,6 +1627,9 @@ export class GramMediaRouter {
         this.rememberDocSource(String(document?.id ?? ''), cacheSource);
         if (typeof messageId === 'string' && this.isEmojiKey(messageId)) {
             this.emoji.onEmojiDownloadSuccess(this.emojiDocIdOf(messageId), url);
+        }
+        if (typeof messageId === 'string' && this.isPickerDocumentKey(messageId) && url) {
+            this.setCachedEmojiUrl(messageId, url);
         }
         this.notifyEmojiUrlKind(url, this.emojiKindFor(mime));
         this.notifyEmojiUrl(String(document.id), url, mime);
@@ -1824,7 +1854,7 @@ export class GramMediaRouter {
                                     log.error('[gram-media] video fallback refresh error:', e3.message, messageId);
                                 }
                             }
-                            if (typeof messageId === 'number') this.scheduleDocumentRetry(messageId, fbDoc);
+                            if (typeof messageId === 'number' || typeof messageId === 'string') this.scheduleDocumentRetry(messageId, fbDoc);
                         }
                         break;
                     }
@@ -1878,12 +1908,12 @@ export class GramMediaRouter {
                         this.dispatchDownloadProgress(messageId, 100, true);
                     } else if (typeof messageId === 'string' && this.isEmojiKey(messageId)) {
                         this.emoji.onEmojiDownloadFailed(this.emojiDocIdOf(messageId));
-                    } else if (typeof messageId === 'number') {
+                    } else if (typeof messageId === 'number' || typeof messageId === 'string') {
                         this.scheduleDocumentRetry(messageId, document);
                     }
                 } else if (typeof messageId === 'string' && this.isEmojiKey(messageId)) {
                     this.emoji.onEmojiDownloadFailed(this.emojiDocIdOf(messageId));
-                } else if (typeof messageId === 'number') {
+                } else if (typeof messageId === 'number' || typeof messageId === 'string') {
                     this.scheduleDocumentRetry(messageId, document);
                 }
             } catch (err: any) {
@@ -1909,12 +1939,14 @@ export class GramMediaRouter {
                         await this.retryWallpaperDownload(document, messageId, mime, gen);
                     } else if (typeof messageId === 'string' && this.isEmojiKey(messageId)) {
                         this.emoji.onEmojiDownloadFailed(this.emojiDocIdOf(messageId), err?.message || 'FILE_REFERENCE_EXPIRED');
+                    } else if (typeof messageId === 'string') {
+                        this.scheduleDocumentRetry(messageId, document);
                     }
                 } else {
                     log.error('[gram-media] document download error:', err.message, messageId);
                     if (typeof messageId === 'string' && this.isEmojiKey(messageId)) {
                         this.emoji.onEmojiDownloadFailed(this.emojiDocIdOf(messageId), err?.message || err);
-                    } else if (typeof messageId === 'number') {
+                    } else if (typeof messageId === 'number' || typeof messageId === 'string') {
                         this.scheduleDocumentRetry(messageId, document);
                     }
                 }
@@ -1922,7 +1954,7 @@ export class GramMediaRouter {
         }
     }
 
-    private scheduleDocumentRetry(messageId: number, document: any): void {
+    private scheduleDocumentRetry(messageId: number | string, document: any): void {
         if (this.documentRetryTimers.has(messageId)) return;
         if ((this.documentRetryCounts.get(messageId) || 0) >= 5) {
             if (this.debug) log.info('[gram-media] document give up retries messageId=' + messageId);

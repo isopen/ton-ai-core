@@ -7,6 +7,7 @@ const log = getLogger('gram-media');
 export interface EmojiPipeline {
     attach(w: Window): void;
     detach(w: Window): void;
+    registerCustomDoc(doc: any): void;
     findEmojiDoc(docId: string): any;
     onEmojiDownloadSuccess(docId: string, url: string, kindOverride?: EmojiKind): void;
     onEmojiDownloadFailed(docId: string, error?: string): void;
@@ -457,6 +458,16 @@ export class EmojiPipelineImpl implements EmojiPipeline {
         this.emojiDocsById = next;
     }
 
+    registerCustomDoc(doc: any): void {
+        if (!doc?.id) return;
+        const id = String(doc.id);
+        this.emojiCustomDocsById.set(id, doc);
+        this.emojiStubDocIds.delete(id);
+        this.unresolvedEmojiIds.delete(id);
+        this.resetEmojiAttempts(id);
+        this.indexEmojiDocs();
+    }
+
     findEmojiDoc(docId: string): any {
         const stub = this.emojiStubDocIds.get(docId);
         if (stub != null && Date.now() - stub < EMOJI_STUB_BAN_MS) return undefined;
@@ -577,7 +588,7 @@ export class EmojiPipelineImpl implements EmojiPipeline {
         this.router.emitWindow('tg-emoji-kind', { docId: id, kind });
     }
 
-    private notifyEmojiDocsReady(entries: Array<{ alt: string; docId: string }>): void {
+    private notifyEmojiDocsReady(entries: Array<{ alt: string; docId: string; mime?: string }>): void {
         if (entries.length === 0) return;
         this.router.emitWindow('tg-emoji-docs-ready', { entries });
     }
@@ -1167,7 +1178,7 @@ export class EmojiPipelineImpl implements EmojiPipeline {
             return;
         }
         this.requestedEmojiAlts.add(nAlt);
-        const readyEntries: Array<{ alt: string; docId: string }> = [];
+        const readyEntries: Array<{ alt: string; docId: string; mime?: string }> = [];
         try {
             const res = await this.router.transport?.callRpc('messages.getStickers', { emoticon: alt, hash: 0 });
             const stickers = Array.isArray(res?.stickers) ? res.stickers : [];
@@ -1183,7 +1194,7 @@ export class EmojiPipelineImpl implements EmojiPipeline {
             setEmojiMapDoc(this.emojiStickerDocs, nAlt, resolved, 4);
             this.indexEmojiDocs();
             const id = String(resolved.id);
-            readyEntries.push({ alt: nAlt, docId: id });
+            readyEntries.push({ alt: nAlt, docId: id, mime: String(resolved.mime_type || '') });
             if (this.canRequestEmojiDoc(id)) {
                 this.markEmojiDocInFlight(id);
                 this.downloadEmojiDoc(resolved, id, priority, ctx);
@@ -1387,7 +1398,7 @@ export class EmojiPipelineImpl implements EmojiPipeline {
         if (!this.canRequestEmojiDoc(id)) return;
         this.markEmojiDocInFlight(id);
         this.indexEmojiDocs();
-        this.notifyEmojiDocsReady([{ alt: nAlt, docId: id }]);
+        this.notifyEmojiDocsReady([{ alt: nAlt, docId: id, mime: String(doc.mime_type || '') }]);
         this.downloadEmojiDoc(doc, id, priority, ctx);
         if (this.debug) log.info('[gram-media] emoji alt resolved from full set index: ' + alt + ' -> ' + id);
     }
@@ -1430,7 +1441,7 @@ export class EmojiPipelineImpl implements EmojiPipeline {
             this.emojiNoStickerAlts.delete(nAlt);
             setEmojiMapDoc(this.emojiStickerDocs, nAlt, doc, 4);
             this.indexEmojiDocs();
-            this.notifyEmojiDocsReady([{ alt: nAlt, docId: String(doc.id) }]);
+            this.notifyEmojiDocsReady([{ alt: nAlt, docId: String(doc.id), mime: String(doc.mime_type || '') }]);
             this.requestedEmojiAlts.delete(nAlt);
             const id = String(doc.id);
             if (this.canRequestEmojiDoc(id)) {

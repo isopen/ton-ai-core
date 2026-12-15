@@ -140,6 +140,14 @@
     "gram-browser:media": {
       "enabled": true,
       "level": "info"
+    },
+    "gram-ui:picker": {
+      "enabled": true,
+      "level": "debug"
+    },
+    "gram-media:picker": {
+      "enabled": true,
+      "level": "debug"
     }
   }
 }
