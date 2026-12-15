@@ -118,9 +118,9 @@ describe('VideoPlayer', () => {
             onMutedChange: (m: boolean) => { mutes.push(m); },
         });
         await new Promise((r) => setTimeout(r, 30));
-        const center = c.querySelector('button.VideoPlayer__centerBtn') as HTMLButtonElement | null;
-        expect(center).not.toBeNull();
-        center!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        const poster = c.querySelector('button.VideoPlayer__poster') as HTMLButtonElement | null;
+        expect(poster).not.toBeNull();
+        poster!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         expect(toggles).toBe(1);
 
         const barBtn = c.querySelector('button[data-action="play-toggle"]') as HTMLButtonElement | null;

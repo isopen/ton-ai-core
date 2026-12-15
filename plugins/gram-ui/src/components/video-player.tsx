@@ -1,6 +1,11 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
 import { useState, useEffect, useRef } from '@ton-ai/atom/hooks';
 import { Spinner } from '../primitives/spinner.js';
+import { getLogger } from '@ton-ai/gram-debug';
+
+const playerLog = getLogger('gram-ui:media');
+
+export type VideoPlayerVariant = 'chat' | 'story' | 'fullscreen';
 
 export interface VideoPlayerProps {
   src: string;
@@ -16,9 +21,12 @@ export interface VideoPlayerProps {
   allowMutedFallback?: boolean;
   noFrameTimeoutMs?: number;
   stallTimeoutMs?: number;
+  variant?: VideoPlayerVariant;
   showControls?: boolean;
   showSeek?: boolean;
   showVolume?: boolean;
+  showTime?: boolean;
+  showSpeed?: boolean;
   durationHint?: number;
   onReady?: () => void;
   onError?: () => void;
@@ -39,8 +47,10 @@ export interface VideoPlayerProps {
   onFullscreen?: () => void;
 }
 
+const SPEEDS = [1, 1.5, 2, 0.5];
+
 function fmtTime(s: number): string {
-  const t = Math.max(0, Math.round(s || 0));
+  const t = Math.max(0, Math.floor(s || 0));
   return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
 }
 
@@ -48,50 +58,53 @@ function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
 }
 
-function IconPlay() {
+function IconPlay({ big }: { big?: boolean }) {
   return (
-    <svg class="icon icon-play" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <polygon points="8,5 19,12 8,19" />
+    <svg class="icon icon-play" width={big ? 26 : 20} height={big ? 26 : 20} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M8 5.5v13a1 1 0 0 0 1.53.85l10.2-6.5a1 1 0 0 0 0-1.7L9.53 4.65A1 1 0 0 0 8 5.5Z" />
     </svg>
   );
 }
 
-function IconPause() {
+function IconPause({ big }: { big?: boolean }) {
   return (
-    <svg class="icon icon-pause" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" />
+    <svg class="icon icon-pause" width={big ? 26 : 20} height={big ? 26 : 20} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />
     </svg>
   );
 }
 
 function IconVolume() {
   return (
-    <svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-      <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" />
-      <path d="M16.2 8.6c1.4.9 2.3 2.5 2.3 4.2s-.9 3.3-2.3 4.2" /><path d="M18.6 6.3c2.2 1.4 3.6 3.9 3.6 6.6s-1.4 5.2-3.6 6.6" />
+    <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M3 9v6h4l5 4.5c.8.72 2 .13 2-.94V5.44c0-1.07-1.2-1.66-2-.94L7 9H3Zm13.3-2.3a.9.9 0 0 0-1.3 1.3 6.5 6.5 0 0 1 0 8 .9.9 0 1 0 1.3 1.3 8.3 8.3 0 0 0 0-10.6Zm-2.6 2.6a.9.9 0 0 0-1.3 1.3 2.8 2.8 0 0 1 0 2.8.9.9 0 1 0 1.3 1.3 4.6 4.6 0 0 0 0-5.4Z" />
     </svg>
   );
 }
 
 function IconMute() {
   return (
-    <svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-      <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" />
-      <path d="M15.2 9.2l6 6M21.2 9.2l-6 6" />
+    <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M3 9v6h4l5 4.5c.8.72 2 .13 2-.94V5.44c0-1.07-1.2-1.66-2-.94L7 9H3Z" />
+      <path d="M15.4 9.2 17 7.6l2 2 2-2 1.6 1.6-2 2 2 2L21 14.8l-2-2-2 2-1.6-1.6 2-2Z" />
     </svg>
   );
 }
 
-function IconFullscreen() {
-  return (
-    <svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+function IconFullscreen({ compress }: { compress?: boolean }) {
+  return compress ? (
+    <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10 4v5H5M10 4 4 10M14 20v-5h5m0 5-6.5-6.5M20 10h-5V4m5 6-6-6M4 14h5v6m-5-6 6 6" />
+    </svg>
+  ) : (
+    <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4 9V4h5M4 4l6.5 6.5M20 9V4h-5m5 0-6.5 6.5M4 15v5h5m-5 0 6.5-6.5M20 15v5h-5m5 0-6.5-6.5" />
     </svg>
   );
 }
 
 export function VideoPlayer(props: VideoPlayerProps) {
-  const { src, posterUrl, paused, muted, volume, loop, preload, className, dataStoryKey, showControls, showSeek, showVolume, durationHint } = props;
+  const { src, posterUrl, paused, muted, volume, loop, preload, className, dataStoryKey, variant = 'chat', showControls, showSeek, showVolume, showTime, showSpeed, durationHint } = props;
   const internalRef = useRef<HTMLVideoElement | null>(null);
   const propsRef = useRef(props);
   propsRef.current = props;
@@ -102,6 +115,9 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const seekingRef = useRef(false);
   const lastProgressAtRef = useRef(0);
   const lastCtRef = useRef(0);
+  const mountAtRef = useRef(0);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [firstFrame, setFirstFrame] = useState(false);
   const [playSignal, setPlaySignal] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -110,8 +126,14 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const [internalMuted, setInternalMuted] = useState(false);
   const [internalVolume, setInternalVolume] = useState(1);
   const [playing, setPlaying] = useState(false);
+  const [started, setStarted] = useState(false);
+  const [ended, setEnded] = useState(false);
   const [displayCt, setDisplayCt] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
+  const [buffered, setBuffered] = useState<Array<[number, number]>>([]);
+  const [chromeHidden, setChromeHidden] = useState(false);
+  const [flash, setFlash] = useState<'play' | 'pause' | null>(null);
+  const [speedIdx, setSpeedIdx] = useState(0);
 
   const effPaused = paused !== undefined ? paused : internalPaused;
   const effMuted = muted !== undefined ? muted : internalMuted;
@@ -120,6 +142,17 @@ export function VideoPlayer(props: VideoPlayerProps) {
   effMutedRef.current = effMuted;
   const effPausedRef = useRef(effPaused);
   effPausedRef.current = effPaused;
+
+  const preset = variant === 'story'
+    ? { seek: false, volume: true, time: false, speed: false }
+    : variant === 'fullscreen'
+      ? { seek: true, volume: true, time: true, speed: true }
+      : { seek: true, volume: true, time: true, speed: false };
+  const effShowSeek = showSeek !== undefined ? showSeek : preset.seek;
+  const effShowVolume = showVolume !== undefined ? showVolume : preset.volume;
+  const effShowTime = showTime !== undefined ? showTime : preset.time;
+  const effShowSpeed = showSpeed !== undefined ? showSpeed : preset.speed;
+  const effShowControls = showControls !== false;
 
   const mergedRefCb = useRef((el: HTMLVideoElement | null) => {
     internalRef.current = el;
@@ -131,6 +164,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
     if (firstFrameRef.current) return;
     firstFrameRef.current = true;
     lastProgressAtRef.current = Date.now();
+    playerLog.info('[video] first frame in ' + Math.round(performance.now() - mountAtRef.current) + 'ms');
     setFirstFrame(true);
     propsRef.current.onFirstFrame?.();
   }).current;
@@ -153,6 +187,12 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const fireFailure = useRef((reason: 'error' | 'no-frame' | 'stall') => {
     if (failureFiredRef.current) return;
     failureFiredRef.current = true;
+    const failedEl = internalRef.current;
+    const mediaErr = failedEl?.error;
+    const detail = reason === 'error'
+      ? ' code=' + String(mediaErr?.code ?? '?') + ' msg=' + String(mediaErr?.message || '').slice(0, 80) + ' src=' + String(failedEl?.currentSrc || src || '').slice(0, 96)
+      : '';
+    playerLog.warn('[video] playback failed reason=' + reason + ' after ' + Math.round(performance.now() - mountAtRef.current) + 'ms' + detail);
     setFailed(true);
     setWaitingNow(false);
     if (reason === 'error') propsRef.current.onError?.();
@@ -160,10 +200,18 @@ export function VideoPlayer(props: VideoPlayerProps) {
     propsRef.current.onPlaybackFailed?.(reason);
   }).current;
 
+  const readBuffered = useRef(() => {
+    const el = internalRef.current;
+    if (!el) return;
+    const ranges: Array<[number, number]> = [];
+    try {
+      for (let i = 0; i < el.buffered.length; i += 1) ranges.push([el.buffered.start(i), el.buffered.end(i)]);
+    } catch {}
+    setBuffered(ranges);
+  }).current;
+
   const handlers = useRef({
-    error: () => {
-      fireFailure('error');
-    },
+    error: () => { fireFailure('error'); },
     canPlay: () => {
       setWaitingNow(false);
       propsRef.current.onWaitingChange?.(false);
@@ -181,6 +229,8 @@ export function VideoPlayer(props: VideoPlayerProps) {
     playing: () => {
       setPlaySignal((s) => s + 1);
       setPlaying(true);
+      setStarted(true);
+      setEnded(false);
       pauseRetryRef.current = 0;
       setWaitingNow(false);
       lastProgressAtRef.current = Date.now();
@@ -215,7 +265,9 @@ export function VideoPlayer(props: VideoPlayerProps) {
         lastCtRef.current = el.currentTime;
         lastProgressAtRef.current = Date.now();
       }
+      readBuffered();
     },
+    progress: () => { readBuffered(); },
     timeUpdate: () => {
       const el = internalRef.current;
       if (!el || !Number.isFinite(el.currentTime)) return;
@@ -241,6 +293,8 @@ export function VideoPlayer(props: VideoPlayerProps) {
     ended: () => {
       setPlaying(false);
       setDisplayCt(0);
+      setStarted(false);
+      setEnded(true);
       propsRef.current.onEnded?.();
     },
   }).current;
@@ -267,6 +321,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
   }).current;
 
   useEffect(() => {
+    mountAtRef.current = performance.now();
     failureFiredRef.current = false;
     pauseRetryRef.current = 0;
     firstFrameRef.current = false;
@@ -278,8 +333,12 @@ export function VideoPlayer(props: VideoPlayerProps) {
     setWaitingNow(false);
     setFirstFrame(false);
     setPlaying(false);
+    setStarted(false);
+    setEnded(false);
     setDisplayCt(0);
     setMediaDuration(0);
+    setBuffered([]);
+    setSpeedIdx(0);
   }, [src]);
 
   useEffect(() => {
@@ -287,12 +346,13 @@ export function VideoPlayer(props: VideoPlayerProps) {
     if (!el || !src) return;
     el.muted = !!effMuted;
     try { el.volume = Math.min(1, Math.max(0, effVolume)); } catch {}
+    try { el.playbackRate = SPEEDS[speedIdx]; } catch {}
     if (effPaused) {
       el.pause();
       return;
     }
     tryPlay(el);
-  }, [src, effPaused, effMuted, effVolume, tryPlay]);
+  }, [src, effPaused, effMuted, effVolume, tryPlay, speedIdx]);
 
   useEffect(() => {
     if (!src || firstFrame) return;
@@ -339,20 +399,39 @@ export function VideoPlayer(props: VideoPlayerProps) {
     return () => clearInterval(id);
   }, [src, fireFailure]);
 
+  useEffect(() => () => {
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+  }, []);
+
   if (!src) return null;
 
-  const overlayOpacity = firstFrame ? '0' : '1';
   const duration = mediaDuration > 0 ? mediaDuration : (durationHint || 0);
   const seekPct = duration > 0 ? clamp01(displayCt / duration) * 100 : 0;
-  const hasVolume = showVolume === true;
   const mutedShown = effMuted || effVolume === 0;
 
+  const flashIcon = (kind: 'play' | 'pause') => {
+    setFlash(kind);
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = setTimeout(() => setFlash(null), 460);
+  };
+
+  const pokeChrome = () => {
+    setChromeHidden(false);
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    if (playing) hideTimerRef.current = setTimeout(() => setChromeHidden(true), 2500);
+  };
+
   const togglePlay = () => {
+    const wasPlaying = playing;
     if (propsRef.current.onTogglePlay) {
       propsRef.current.onTogglePlay();
     } else {
       setInternalPaused((p) => !p);
     }
+    setStarted(true);
+    flashIcon(wasPlaying ? 'pause' : 'play');
+    pokeChrome();
   };
 
   const toggleMute = () => {
@@ -381,11 +460,64 @@ export function VideoPlayer(props: VideoPlayerProps) {
     applySeek(ratio * duration);
   };
 
+  const cycleSpeed = () => {
+    const next = (speedIdx + 1) % SPEEDS.length;
+    setSpeedIdx(next);
+    const el = internalRef.current;
+    if (el) {
+      try { el.playbackRate = SPEEDS[next]; } catch {}
+    }
+  };
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    const key = e.key;
+    if (key === ' ' || key === 'k' || key === 'K') {
+      e.preventDefault();
+      togglePlay();
+    } else if (key === 'm' || key === 'M') {
+      toggleMute();
+    } else if (key === 'f' || key === 'F') {
+      propsRef.current.onFullscreen?.();
+    } else if (key === 'ArrowRight') {
+      e.preventDefault();
+      applySeek(Math.min(duration, displayCt + 5));
+    } else if (key === 'ArrowLeft') {
+      e.preventDefault();
+      applySeek(Math.max(0, displayCt - 5));
+    } else if (key === 'Home') {
+      e.preventDefault();
+      applySeek(0);
+    } else if (key === 'End') {
+      e.preventDefault();
+      applySeek(duration);
+    }
+  };
+
+  const posterVisible = !started;
+  const centerVisible = started && !playing && effShowControls;
+  const rootCls = 'VideoPlayer VideoPlayer_' + variant
+    + (effPaused ? ' VideoPlayer_is-paused' : '')
+    + (chromeHidden && playing ? ' VideoPlayer_chrome-hidden' : '');
+  const bufferedSegs = duration > 0
+    ? buffered.map(([start, end]) => (
+      <span key={start + ':' + end} style={'left:' + clamp01(start / duration) * 100 + '%;width:' + clamp01((end - start) / duration) * 100 + '%'} />
+    ))
+    : [];
+  const mediaCls = 'VideoPlayer__media' + (className ? ' ' + className : '');
+
   return (
-    <div class={'VideoPlayer' + (effPaused ? ' VideoPlayer_is-paused' : '')}>
+    <div
+      class={rootCls}
+      tabindex={0}
+      role="region"
+      aria-label="Video player"
+      onPointerMove={pokeChrome}
+      onPointerDown={pokeChrome}
+      onKeyDown={onKeyDown as any}
+    >
       <video
         ref={mergedRefCb}
-        class={className}
+        class={mediaCls}
         src={src}
         poster={posterUrl || undefined}
         loop={loop}
@@ -393,7 +525,6 @@ export function VideoPlayer(props: VideoPlayerProps) {
         preload={preload ?? 'metadata'}
         autoplay={!effPaused}
         data-story-key={dataStoryKey}
-        style="position:absolute;inset:0;width:100%;height:100%;pointer-events:auto;"
         onError={handlers.error}
         onCanPlay={handlers.canPlay}
         onLoadedData={handlers.loadedData}
@@ -402,105 +533,100 @@ export function VideoPlayer(props: VideoPlayerProps) {
         onPause={handlers.pause}
         onWaiting={handlers.waiting}
         onSeeked={handlers.seeked}
+        onProgress={handlers.progress}
         onTimeUpdate={handlers.timeUpdate}
         onLoadedMetadata={handlers.loadedMetadata}
         onEnded={handlers.ended}
         onClick={() => propsRef.current.onClick?.()}
       />
       {posterUrl ? (
-        <img
-          class="VideoPlayer__posterImg"
-          src={posterUrl}
-          alt=""
-          aria-hidden="true"
-          style={'opacity:' + overlayOpacity}
-        />
+        <img class="VideoPlayer__posterImg" src={posterUrl} alt="" aria-hidden="true" style={'opacity:' + (firstFrame ? '0' : '1')} />
       ) : null}
-      {!failed && (!firstFrame || waitingNow) ? (
-        <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
-      ) : null}
-      {showControls ? (
-        <button
-          type="button"
-          class="VideoPlayer__centerBtn"
-          data-action="center"
-          aria-label={playing ? 'Pause' : 'Play'}
-          onClick={(e: any) => { e.stopPropagation(); togglePlay(); }}
-        >
-          <IconPlay />
+
+      <div class="VideoPlayer__top">
+        <button type="button" class="VideoPlayer__circleBtn" data-action="top-mute" aria-label={mutedShown ? 'Unmute' : 'Mute'} onClick={(e: any) => { e.stopPropagation(); toggleMute(); }}>
+          {mutedShown ? <IconMute /> : <IconVolume />}
+        </button>
+      </div>
+
+      {posterVisible ? (
+        <button type="button" class="VideoPlayer__poster" aria-label={ended ? 'Replay video' : 'Play video'} onClick={(e: any) => { e.stopPropagation(); if (ended) applySeek(0); togglePlay(); }}>
+          <span class="VideoPlayer__bigPlay"><IconPlay big /></span>
+          {duration > 0 ? <span class="VideoPlayer__posterDur">{fmtTime(duration)}</span> : null}
         </button>
       ) : null}
-      {showControls ? (
-        <div class="VideoPlayer__chrome">
-          <button
-            type="button"
-            class="VideoPlayer__btn"
-            data-action="play-toggle"
-            aria-label={playing ? 'Pause' : 'Play'}
-            onClick={(e: any) => { e.stopPropagation(); togglePlay(); }}
-          >
-            {playing ? <IconPause /> : <IconPlay />}
-          </button>
-          <span class="VideoPlayer__time">{fmtTime(displayCt)} / {fmtTime(duration)}</span>
-          {showSeek !== false ? (
-            <div
-              class="VideoPlayer__seek"
-              data-role="seek-track"
-              onClick={(e: any) => e.stopPropagation()}
-              onPointerDown={(e: any) => {
-                e.stopPropagation();
-                seekingRef.current = true;
-                seekFromClientX(e.clientX, e.currentTarget);
-              }}
-              onPointerMove={(e: any) => {
-                if (seekingRef.current) seekFromClientX(e.clientX, e.currentTarget);
-              }}
-              onPointerUp={() => { seekingRef.current = false; }}
-              onPointerLeave={() => { seekingRef.current = false; }}
-            >
-              <span class="VideoPlayer__seekTrack">
-                <span class="VideoPlayer__seekFill" style={'width:' + seekPct + '%'} />
-                <span class="VideoPlayer__seekKnob" style={'left:' + seekPct + '%'} />
-              </span>
-            </div>
-          ) : null}
-          {hasVolume ? (
-            <div class="VideoPlayer__volumeWrap">
-              <button
-                type="button"
-                class="VideoPlayer__btn"
-                data-action="mute"
-                aria-label={mutedShown ? 'Unmute' : 'Mute'}
-                onClick={(e: any) => { e.stopPropagation(); toggleMute(); }}
-              >
-                {mutedShown ? <IconMute /> : <IconVolume />}
-              </button>
-              <input
-                type="range"
-                class="VideoPlayer__volume"
-                min="0"
-                max="1"
-                step="0.05"
-                value={mutedShown ? 0 : effVolume}
-                aria-label="Volume"
-                onClick={(e: any) => e.stopPropagation()}
-                onInput={(e: any) => { e.stopPropagation(); changeVolume(parseFloat(e.target?.value ?? '0')); }}
-              />
-            </div>
-          ) : null}
-          {props.onFullscreen ? (
-            <button
-              type="button"
-              class="VideoPlayer__btn"
-              data-action="fullscreen"
-              aria-label="Fullscreen"
-              onClick={(e: any) => { e.stopPropagation(); propsRef.current.onFullscreen?.(); }}
-            >
-              <IconFullscreen />
-            </button>
-          ) : null}
+
+      {centerVisible ? (
+        <button type="button" class="VideoPlayer__centerBtn" data-action="center" aria-label={playing ? 'Pause' : 'Play'} onClick={(e: any) => { e.stopPropagation(); togglePlay(); }}>
+          <span class="VideoPlayer__bigPlay"><IconPlay big /></span>
+        </button>
+      ) : null}
+
+      {flash ? (
+        <div class="VideoPlayer__flash is-shown" aria-hidden="true">
+          <span class="VideoPlayer__flashRing">{flash === 'pause' ? <IconPause big /> : <IconPlay big />}</span>
         </div>
       ) : null}
+
+      {!failed && (!firstFrame || waitingNow) ? (
+        <div class="VideoPlayer__loader" role="status" aria-label="Loading video">
+          <Spinner />
+        </div>
+      ) : null}
+
+      {variant === 'story' ? null : (
+        <div class="VideoPlayer__bottom">
+          <div
+            class="VideoPlayer__progress VideoPlayer__seek"
+            role="slider"
+            aria-label="Playback position"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow={String(Math.round(seekPct) || 0)}
+            hidden={!effShowSeek}
+            onPointerDown={(e: any) => {
+              e.stopPropagation();
+              seekingRef.current = true;
+              seekFromClientX(e.clientX, e.currentTarget);
+            }}
+            onPointerMove={(e: any) => {
+              if (seekingRef.current) seekFromClientX(e.clientX, e.currentTarget);
+            }}
+            onPointerUp={() => { seekingRef.current = false; }}
+            onPointerLeave={() => { seekingRef.current = false; }}
+          >
+            <div class="VideoPlayer__track">
+              <div class="VideoPlayer__buffered">{bufferedSegs}</div>
+              <div class="VideoPlayer__played" style={'width:' + seekPct + '%'} />
+              <div class="VideoPlayer__knob" style={'left:' + seekPct + '%'} />
+            </div>
+          </div>
+          <div class="VideoPlayer__controls">
+            <button type="button" class="VideoPlayer__btn" data-action="play-toggle" aria-label={playing ? 'Pause' : 'Play'} onClick={(e: any) => { e.stopPropagation(); togglePlay(); }}>
+              {playing ? <IconPause /> : <IconPlay />}
+            </button>
+            {effShowTime ? <span class="VideoPlayer__time">{fmtTime(displayCt)} / {fmtTime(duration)}</span> : null}
+            <span class="VideoPlayer__spacer" />
+            {effShowSpeed ? (
+              <button type="button" class="VideoPlayer__speed" data-action="speed" aria-label="Playback speed" onClick={(e: any) => { e.stopPropagation(); cycleSpeed(); }}>
+                {SPEEDS[speedIdx]}×
+              </button>
+            ) : null}
+            {effShowVolume ? (
+              <span class="VideoPlayer__volumeWrap">
+                <button type="button" class="VideoPlayer__btn" data-action="mute" aria-label={mutedShown ? 'Unmute' : 'Mute'} onClick={(e: any) => { e.stopPropagation(); toggleMute(); }}>
+                  {mutedShown ? <IconMute /> : <IconVolume />}
+                </button>
+              </span>
+            ) : null}
+            {props.onFullscreen ? (
+              <button type="button" class="VideoPlayer__btn" data-action="fullscreen" aria-label="Fullscreen" onClick={(e: any) => { e.stopPropagation(); propsRef.current.onFullscreen?.(); }}>
+                <IconFullscreen />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -3095,146 +3095,315 @@ body {
   pointer-events: none;
   transition: opacity 0.25s ease;
 }
-.VideoPlayer__loader {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-}
+
 .VideoPlayer {
   position: absolute;
   inset: 0;
+  overflow: hidden;
+  background: #000000;
+  outline: none;
+  user-select: none;
   pointer-events: none;
 }
-.VideoPlayer__chrome {
+
+.VideoPlayer__media {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: auto;
+}
+
+.VideoPlayer_chrome-hidden {
+  cursor: none;
+}
+
+.VideoPlayer_chrome-hidden .VideoPlayer__bottom,
+.VideoPlayer_chrome-hidden .VideoPlayer__top {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.VideoPlayer__top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px;
+  background: linear-gradient(rgba(0, 0, 0, 0.38), transparent);
+  transition: opacity 0.18s ease;
+  pointer-events: none;
+}
+
+.VideoPlayer__top > * {
+  pointer-events: auto;
+}
+
+.VideoPlayer:not(.VideoPlayer_story) .VideoPlayer__top {
+  display: none;
+}
+
+.VideoPlayer__circleBtn {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.VideoPlayer__circleBtn:hover {
+  background: rgba(0, 0, 0, 0.65);
+}
+
+.VideoPlayer__poster {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: rgba(0, 0, 0, 0.16);
+  color: #ffffff;
+  font-family: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.VideoPlayer__bigPlay {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.52);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+}
+
+.VideoPlayer__poster .VideoPlayer__bigPlay .icon {
+  margin-left: 3px;
+}
+
+.VideoPlayer__posterDur {
+  position: absolute;
+  right: 10px;
+  bottom: 60px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.VideoPlayer__centerBtn {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #ffffff;
+  font-family: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.VideoPlayer__centerBtn .VideoPlayer__bigPlay {
+  width: 64px;
+  height: 64px;
+}
+
+.VideoPlayer__centerBtn .icon {
+  margin-left: 3px;
+}
+
+.VideoPlayer__flash {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.VideoPlayer__flashRing {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.VideoPlayer__flash.is-shown {
+  animation: vp-flash 0.45s ease;
+}
+
+@keyframes vp-flash {
+  0% { opacity: 0; transform: scale(0.85); }
+  25% { opacity: 1; }
+  100% { opacity: 0; transform: scale(1.08); }
+}
+
+.VideoPlayer__loader {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+}
+
+.VideoPlayer__bottom {
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 26px 10px 8px;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.55), transparent);
-  opacity: 0;
-  pointer-events: none;
+  z-index: 4;
+  padding: 30px 10px 8px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.58));
   transition: opacity 0.18s ease;
+  pointer-events: none;
 }
-.VideoPlayer:hover .VideoPlayer__chrome,
-.VideoPlayer_is-paused .VideoPlayer__chrome {
-  opacity: 1;
+
+.VideoPlayer__bottom > * {
   pointer-events: auto;
 }
-.VideoPlayer__btn {
-  flex: none;
-  width: 34px;
-  height: 34px;
+
+.VideoPlayer__progress {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: center;
+  height: 18px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.VideoPlayer__track {
+  position: relative;
+  flex: 1;
+  height: 3.5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.VideoPlayer__buffered {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+}
+
+.VideoPlayer__buffered span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.38);
+}
+
+.VideoPlayer__played {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 999px;
+  background: #ffffff;
+}
+
+.VideoPlayer__knob {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
+}
+
+.VideoPlayer__controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.VideoPlayer__spacer {
+  flex: 1;
+}
+
+.VideoPlayer__time {
+  margin-left: 4px;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.VideoPlayer__btn {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: #fff;
+  color: #ffffff;
   cursor: pointer;
-  pointer-events: auto;
 }
+
 .VideoPlayer__btn:hover {
-  background: rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.14);
 }
-.VideoPlayer__time {
-  flex: none;
-  color: #fff;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
-}
-.VideoPlayer__seek {
-  position: relative;
-  flex: 1;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  pointer-events: auto;
-}
-.VideoPlayer__seekTrack {
-  position: relative;
-  display: block;
-  width: 100%;
-  height: 3px;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.35);
-}
-.VideoPlayer__seekFill {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  border-radius: 2px;
-  background: #fff;
-}
-.VideoPlayer__seekKnob {
-  position: absolute;
-  top: 50%;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: #fff;
-  transform: translate(-50%, -50%);
-}
-.VideoPlayer__volumeWrap {
-  flex: none;
-  display: flex;
-  align-items: center;
-}
-.VideoPlayer__volume {
-  width: 0;
-  opacity: 0;
-  pointer-events: none;
-  transition: width 0.18s ease, opacity 0.18s ease;
-  accent-color: #fff;
-}
-.VideoPlayer__volumeWrap:hover .VideoPlayer__volume {
-  width: 64px;
-  opacity: 1;
-  pointer-events: auto;
-}
-.VideoPlayer__centerBtn {
-  position: absolute;
-  inset: 0;
-  margin: auto;
-  width: 64px;
-  height: 64px;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+
+.VideoPlayer__speed {
+  min-width: 44px;
+  height: 36px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 50%;
-  background: rgba(0, 0, 0, 0.45);
-  color: #fff;
+  border-radius: 999px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.18s ease;
 }
-.VideoPlayer_is-paused .VideoPlayer__centerBtn {
-  opacity: 1;
-  pointer-events: auto;
+
+.VideoPlayer__speed:hover {
+  background: rgba(255, 255, 255, 0.14);
 }
+
+.VideoPlayer__volumeWrap {
+  display: flex;
+  align-items: center;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .VideoPlayer__chrome,
-  .VideoPlayer__centerBtn,
-  .VideoPlayer__volume {
+  .VideoPlayer__bottom,
+  .VideoPlayer__top,
+  .VideoPlayer__flash.is-shown,
+  .VideoPlayer__posterImg {
     transition: none;
+    animation: none !important;
   }
 }
+
 [data-state="loading"] .video-message__poster-blur,
 [data-state="error"] .video-message__poster-blur {
   filter: blur(30px) brightness(0.5) saturate(0.8);
