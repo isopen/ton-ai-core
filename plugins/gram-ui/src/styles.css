@@ -9158,3 +9158,970 @@ img.tgui-poll-optthumb {
   .DiffViewer__pane { display: none; }
   .DiffViewer__unified { display: block; overflow: auto; }
 }
+
+.tgui-picker {
+  position: absolute;
+  right: 12px;
+  bottom: calc(76px + env(safe-area-inset-bottom));
+  z-index: 30;
+  width: 345px;
+  max-width: calc(100vw - 24px);
+  height: min(600px, calc(100dvh - 150px));
+  min-height: 278px;
+  background: var(--bg-card);
+  border-radius: 8px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 255, 255, .06);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: panel-in .16s ease;
+}
+
+.tgui-picker .picker[hidden] {
+  display: none;
+}
+
+.tgui-picker .picker-head {
+  flex: none;
+}
+
+.tgui-picker .picker-tabs {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, .07);
+}
+
+.tgui-picker .ptab {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #7f91a4);
+  min-height: 38px;
+  padding: 0 0 10px;
+  font-size: 14.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+}
+
+.tgui-picker .ptab:hover {
+  color: var(--text-primary, #fff);
+}
+
+.tgui-picker .ptab.active {
+  color: var(--accent, #3390ec);
+}
+
+.tgui-picker .tab-underline {
+  position: absolute;
+  bottom: -1px;
+  left: 12px;
+  width: 40px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent, #3390ec);
+  transition: left .18s ease, width .18s ease;
+}
+
+.tgui-picker button {
+  font-family: inherit;
+}
+
+.tgui-picker .picker-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 14px 2px;
+}
+
+.tgui-picker .picker-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0 12px;
+  height: 38px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .07);
+  color: var(--text-secondary, #7f91a4);
+}
+
+.tgui-picker .picker-search-back {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.tgui-picker .picker-quick-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tgui-picker .picker-quick-btn {
+  width: 24px;
+  height: 38px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--text-secondary, #7f91a4);
+}
+
+.tgui-picker .picker-quick-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary, #fff);
+}
+
+.tgui-picker .picker-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary, #fff);
+  font-size: 14.5px;
+  font-family: inherit;
+}
+
+.tgui-picker .picker-search input::placeholder {
+  color: var(--text-secondary, #7f91a4);
+}
+
+.tgui-picker .icon-btn {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-secondary, #7f91a4);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.tgui-picker .icon-btn:hover {
+  background: rgba(255, 255, 255, .07); color: var(--text-primary, #fff);
+}
+
+.tgui-picker .icon-btn.big {
+  width: 48px; height: 48px; min-width: 48px;
+}
+
+.tgui-picker .icon-btn.active {
+  color: var(--accent, #3390ec); background: var(--accent-soft, rgba(51, 144, 236, .18));
+}
+
+.tgui-picker .panel {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative;
+}
+
+.tgui-picker .panel[hidden] {
+  display: none;
+}
+
+.tgui-picker .cat-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  position: relative;
+}
+
+.tgui-picker .section-head .section-title {
+  padding: 0;
+}
+
+.tgui-picker .cat-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 2px;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  background: var(--bg-hover);
+  border-radius: 999px;
+  padding: 3px;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.tgui-picker .cat-row.dragging,
+.tgui-picker .pack-strip.dragging {
+  cursor: grabbing;
+}
+
+.tgui-picker .cat-row::after {
+  content: "";
+  flex: 0 0 calc(50% - 19px);
+  pointer-events: none;
+}
+
+.tgui-picker .pack-strip::after {
+  content: "";
+  flex: 0 0 calc(50% - 21px);
+  pointer-events: none;
+}
+
+.tgui-picker .cat-row::-webkit-scrollbar {
+  display: none;
+}
+
+.tgui-picker .cat-btn {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  font-size: 18px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.tgui-picker .cat-btn:hover {
+  background: rgba(255, 255, 255, .08);
+}
+
+.tgui-picker .cat-btn.active {
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.tgui-picker .emoji-scroll {
+  flex: 1; min-width: 0; overflow-y: auto; padding: 4px 12px 12px; position: relative;
+}
+
+.tgui-picker .section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary, #7f91a4);
+  padding: 12px 4px 6px;
+}
+
+.tgui-picker .section-title--spaced {
+  margin-top: 10px;
+}
+
+.tgui-picker .section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 4px 6px;
+}
+
+.tgui-picker .skin-wrap {
+  position: relative;
+  flex: none;
+}
+
+.tgui-picker .skin-btn {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  font-size: 20px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.tgui-picker .skin-btn:hover {
+  background: var(--bg-hover);
+}
+
+.tgui-picker .skin-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .35);
+  z-index: 5;
+}
+
+.tgui-picker .skin-options {
+  display: flex;
+  gap: 4px;
+}
+
+.tgui-picker .skin-opt {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: transparent;
+  font-size: 19px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.tgui-picker .skin-opt:hover {
+  background: var(--bg-hover);
+}
+
+.tgui-picker .skin-opt.active {
+  border-color: var(--accent, #3390ec);
+  background: var(--accent-soft, rgba(51, 144, 236, .18));
+}
+
+.tgui-picker .recent-row {
+  display: grid;
+  gap: 4px;
+}
+
+.tgui-picker .emoji-grid {
+  display: grid;
+  gap: 2px;
+}
+
+.tgui-picker .emoji-doc {
+  min-width: 0;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  position: relative;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+  padding: 2px;
+  transition: background .12s ease;
+}
+
+.tgui-picker .emoji-doc:hover {
+  background: var(--bg-hover);
+}
+
+.tgui-picker .emoji-doc .tgui-media-source-badge--dot,
+.tgui-picker .tgui-emoji-cell .tgui-media-source-badge--dot,
+.tgui-picker .sticker .tgui-media-source-badge--dot,
+.tgui-picker .gif .tgui-media-source-badge--dot {
+  right: 2px;
+  bottom: 2px;
+}
+
+.tgui-picker .pack-preview .tgui-media-source-badge--dot,
+.tgui-picker .set-preview .tgui-media-source-badge--dot {
+  right: -2px;
+  bottom: -2px;
+}
+
+.tgui-picker .emoji-doc-media {
+  display: grid;
+  place-items: center;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.tgui-picker .emoji-doc-media .tgui-animated-sticker,
+.tgui-picker .emoji-doc-media video,
+.tgui-picker .emoji-doc-media img {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain;
+  display: block;
+}
+
+.tgui-picker .emoji-btn-cell {
+  aspect-ratio: 1;
+  min-width: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  font-size: inherit;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+
+.tgui-picker .emoji-btn-cell:hover {
+  background: var(--bg-hover);
+}
+
+.tgui-picker .cat-glyph {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.tgui-picker .pack-glyph {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.tgui-picker .empty-note {
+  padding: 18px 8px; color: var(--text-secondary, #7f91a4); font-size: 13.5px; text-align: center;
+}
+
+.tgui-picker .pack-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 12px 4px 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.tgui-picker .pack-count {
+  color: var(--text-secondary, #7f91a4); font-weight: 500; font-size: 12px;
+}
+
+.tgui-picker .picker-footer {
+  flex: none;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+}
+
+.tgui-picker .picker-footer[hidden] {
+  display: none;
+}
+
+.tgui-picker .pack-gear {
+  flex: none;
+}
+
+.tgui-picker .settings-view {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+}
+
+.tgui-picker .settings-view[hidden] {
+  display: none;
+}
+
+.tgui-picker .settings-head {
+  display: flex; align-items: center; gap: 2px; padding: 8px 10px 0;
+}
+
+.tgui-picker .settings-title {
+  font-size: 16px; font-weight: 700;
+}
+
+.tgui-picker .settings-tabs {
+  margin: 10px 16px 0;
+  display: flex;
+  background: rgba(255, 255, 255, .06);
+  border-radius: 999px;
+  padding: 3px;
+  gap: 2px;
+}
+
+.tgui-picker .settings-tabs .seg-btn {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #7f91a4);
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tgui-picker .settings-tabs .seg-btn:hover {
+  color: var(--text-primary, #fff);
+}
+
+.tgui-picker .settings-tabs .seg-btn.active {
+  background: var(--accent, #3390ec);
+  color: #fff;
+}
+
+.tgui-picker .settings-toast button {
+  border: 0;
+  background: transparent;
+  color: var(--accent, #3390ec);
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 4px 8px;
+  font-family: inherit;
+  flex: none;
+}
+
+.tgui-picker .settings-subtabs {
+  display: flex;
+  gap: 18px;
+  padding: 12px 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.tgui-picker .settings-subtab {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #7f91a4);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 6px 2px 9px;
+  margin-bottom: -1px;
+}
+
+.tgui-picker .settings-subtab:hover {
+  color: var(--text-primary, #fff);
+}
+
+.tgui-picker .settings-subtab.active {
+  color: var(--accent, #3390ec);
+  box-shadow: inset 0 -2px 0 var(--accent, #3390ec);
+}
+
+.tgui-picker .settings-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 5px;
+  border-radius: 999px;
+  background: var(--accent, #3390ec);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: top;
+}
+
+.tgui-picker .set-action.added {
+  background: var(--accent-soft, rgba(51, 144, 236, .18));
+  color: var(--accent, #3390ec);
+  cursor: default;
+}
+
+.tgui-picker .settings-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 16px 0;
+  padding: 0 12px;
+  height: 40px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .07);
+  color: var(--text-secondary, #7f91a4);
+}
+
+.tgui-picker .settings-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary, #fff);
+  font-size: 14.5px;
+  font-family: inherit;
+}
+
+.tgui-picker .settings-search input::placeholder {
+  color: var(--text-secondary, #7f91a4);
+}
+
+.tgui-picker .settings-add {
+  display: flex; gap: 8px; margin: 10px 16px 0;
+}
+
+.tgui-picker .settings-add input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  border: 0;
+  outline: 0;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .07);
+  color: var(--text-primary, #fff);
+  padding: 0 12px;
+  font-size: 14px;
+  font-family: inherit;
+}
+
+.tgui-picker .settings-add input::placeholder {
+  color: var(--text-secondary, #7f91a4);
+}
+
+.tgui-picker .set-add-btn {
+  border: 0;
+  border-radius: 12px;
+  min-height: 40px;
+  padding: 0 16px;
+  background: var(--accent, #3390ec);
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  flex: none;
+}
+
+.tgui-picker .settings-list {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 6px 10px 16px;
+}
+
+.tgui-picker .settings-section {
+  font-size: 12.5px; font-weight: 700; color: var(--text-secondary, #7f91a4); padding: 14px 8px 6px;
+}
+
+.tgui-picker .set-row {
+  display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 14px;
+}
+
+.tgui-picker .set-row:hover {
+  background: rgba(255, 255, 255, .05);
+}
+
+.tgui-picker .set-preview {
+  position: relative;
+  width: 44px; height: 44px; flex: none; display: grid; place-items: center; font-size: 28px;
+}
+
+.tgui-picker .set-preview svg {
+  width: 40px; height: 40px; display: block;
+}
+
+.tgui-picker .set-main {
+  flex: 1; min-width: 0;
+}
+
+.tgui-picker .set-name {
+  font-size: 14.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.tgui-picker .set-sub {
+  font-size: 12.5px; color: var(--text-secondary, #7f91a4); margin-top: 1px;
+}
+
+.tgui-picker .set-action {
+  border: 0;
+  border-radius: 999px;
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  flex: none;
+}
+
+.tgui-picker .set-action.add {
+  background: var(--accent, #3390ec); color: #fff;
+}
+
+.tgui-picker .set-action.remove {
+  background: transparent; color: #ff8a80;
+}
+
+.tgui-picker .set-action.remove:hover {
+  background: rgba(229, 57, 53, .14);
+}
+
+.tgui-picker .set-badge {
+  font-size: 11.5px;
+  color: var(--text-secondary, #7f91a4);
+  background: rgba(255, 255, 255, .08);
+  padding: 4px 9px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.tgui-picker .settings-toast {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100% - 24px);
+  background: var(--bg-surface);
+  border-radius: 999px;
+  padding: 9px 8px 9px 16px;
+  font-size: 13px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .5);
+  z-index: 5;
+}
+
+.tgui-picker .settings-toast[hidden] {
+  display: none;
+}
+
+.tgui-picker .pack-strip {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 2px;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.tgui-picker .pack-preview {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  pointer-events: none;
+}
+
+.tgui-picker .pack-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.tgui-picker .pack-icon {
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  padding: 5px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
+.tgui-picker .pack-icon svg {
+  width: 28px; height: 28px; display: block;
+}
+
+.tgui-picker .pack-icon:hover {
+  background: rgba(255, 255, 255, .08);
+}
+
+.tgui-picker .pack-icon.active {
+  background: var(--accent-soft, rgba(51, 144, 236, .18)); box-shadow: inset 0 0 0 2px var(--accent, #3390ec);
+}
+
+.tgui-picker .sticker-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 2px 10px 180px;
+}
+
+.tgui-picker .sticker-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+}
+
+.tgui-picker .sticker {
+  min-width: 0;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  position: relative;
+  background: transparent;
+  border: 0;
+  border-radius: 14px;
+  cursor: pointer;
+  padding: 6px;
+  transition: background .12s ease;
+}
+
+.tgui-picker .sticker:hover {
+  background: var(--bg-hover);
+}
+
+.tgui-picker .sticker:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+}
+
+.tgui-picker .sticker .tgui-animated-sticker,
+.tgui-picker .sticker video,
+.tgui-picker .sticker img {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain;
+  display: block;
+}
+
+.tgui-picker .sticker-premium {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .45);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tgui-picker .gif-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 14px;
+}
+
+.tgui-picker .gif-grid {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.tgui-picker .gif {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  cursor: pointer;
+  background: var(--bg-hover);
+  display: block;
+  padding: 0;
+}
+
+.tgui-picker .gif:hover {
+  outline: 2px solid var(--accent, #3390ec);
+  outline-offset: -2px;
+}
+
+.tgui-picker .gif:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+.tgui-picker .gif video,
+.tgui-picker .gif img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tgui-picker .gif::after {
+  content: "GIF";
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 2;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .6);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .04em;
+  pointer-events: none;
+}
+
+.tgui-picker {
+  animation: none;
+}
+
+.tgui-picker .fake-scroll {
+  overscroll-behavior: contain;
+}
+
+.tgui-picker .scroll-wrap {
+  position: relative; flex: 1; min-height: 0; display: flex;
+}
+
+.tgui-picker .scroll-wrap > .fake-scroll {
+  flex: 1; min-width: 0;
+}
+
+.tgui-picker .fake-thumb {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  z-index: 5;
+  width: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .3);
+  opacity: 0;
+  transition: opacity .3s ease;
+  pointer-events: none;
+}
+
+.tgui-picker .scroll-wrap.show-scroll .fake-thumb {
+  opacity: 1;
+}
+
+
+.tgui-picker .scroll-wrap > .emoji-scroll,
+.tgui-picker .scroll-wrap > .sticker-scroll,
+.tgui-picker .scroll-wrap > .gif-scroll,
+.tgui-picker .scroll-wrap > .gift-scroll {
+  flex: 1;
+  min-width: 0;
+}
+
+
+.tgui-picker .panel-scroll {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.tgui-picker .panel-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.tgui-picker .panel-scroll > .emoji-scroll,
+.tgui-picker .panel-scroll > .sticker-scroll,
+.tgui-picker .panel-scroll > .gif-scroll {
+  width: 100%;
+  overflow: visible;
+  padding: 2px 10px 12px;
+}
+
+.tgui-picker .panel-scroll > .emoji-scroll {
+  padding: 4px 12px 12px;
+}
+
+.tgui-picker .panel-scroll > .sticker-scroll {
+  padding-bottom: 180px;
+}

@@ -102,6 +102,12 @@ export function requestDocument(document: any, messageId: number | string, prior
   return true;
 }
 
+export function cancelDocumentDownload(messageId: number | string): void {
+  const w = eventTarget();
+  if (!w) return;
+  w.dispatchEvent(new CustomEvent('tg-cancel-document-download', { detail: { messageId } }));
+}
+
 export function requestDocumentThumb(document: any, messageId: number | string, thumbType: string, opts: DocumentRequestOptions = {}): boolean {
   if (!document) return false;
   const w = eventTarget();

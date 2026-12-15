@@ -58,12 +58,12 @@ describe('picker tgs does not blink on scroll', () => {
       await new Promise((r) => setTimeout(r, 100));
       window.dispatchEvent(new CustomEvent('tg-emoji-stickers-ready', { detail: { map: { T1: '9001' } } }));
       window.dispatchEvent(new CustomEvent('tg-emoji-picker-ready', {
-        detail: { categories: [], keywords: [{ keyword: 'heart', emoticons: ['T1'] }] },
+        detail: { categories: [], keywords: [{ keyword: 'zzblink', emoticons: ['T1'] }] },
       }));
       await new Promise((r) => setTimeout(r, 100));
       window.dispatchEvent(new CustomEvent('tg-emoji-url-kind', { detail: { url: 'blob:blink1', kind: 'tgs' } }));
-      const search = c.querySelector('.picker__body .search input') as HTMLInputElement;
-      search.value = 'heart';
+      const search = c.querySelector('.picker-search input') as HTMLInputElement;
+      search.value = 'zzblink';
       search.dispatchEvent(new Event('input', { bubbles: true }));
       await new Promise((r) => setTimeout(r, 100));
       fire('110px', true, false);

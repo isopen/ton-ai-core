@@ -44,7 +44,7 @@ describe('picker cell scaling', () => {
       document.documentElement.style.setProperty('--message-font-size', '22px');
       const c2 = mount(h(EmojiDocCell as any, { docId: 'd9', glyph: '😀', documentUrls: {} }));
       await new Promise((r) => setTimeout(r, 60));
-      const slot = c2.querySelector('.tgui-emoji-slot') as HTMLElement | null;
+      const slot = c2.querySelector('.emoji-doc-media') as HTMLElement | null;
       expect(slot).not.toBeNull();
       expect(slot!.getAttribute('style') || '').toContain('calc(var(--message-font-size, 14px) * 2.8571)');
       document.body.removeChild(c2);

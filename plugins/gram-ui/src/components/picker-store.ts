@@ -12,6 +12,7 @@ export interface StickerSetInfo {
   title: string;
   shortName: string;
   count: number;
+  thumb?: any;
 }
 
 export interface StickerPackState {
@@ -22,15 +23,23 @@ export interface StickerPackState {
   total: number;
   hasMore: boolean;
   loading: boolean;
+  premium?: boolean;
 }
 
 function setIdOf(s: any): string {
-  return String(s?.id ?? '');
+  return String(setFields(s)?.id ?? '');
+}
+
+function setFields(s: any): any {
+  return s && typeof s === 'object' && s.set && typeof s.set === 'object' ? s.set : s;
 }
 
 function mapSetInfos(raw: any): StickerSetInfo[] {
   const sets = Array.isArray(raw) ? raw : [];
-  return sets.map((s: any) => ({ id: setIdOf(s), accessHash: accessHashOf(s), title: titleOf(s), shortName: String(s?.short_name || ''), count: Number(s?.count || 0) })).filter((s: StickerSetInfo) => s.id);
+  return sets.map((s: any) => {
+    const f = setFields(s);
+    return { id: setIdOf(s), accessHash: accessHashOf(s), title: titleOf(s), shortName: String(f?.short_name || ''), count: Number(f?.count || 0), thumb: s?.cover ?? s?.covers?.[0] ?? s?.documents?.[0] ?? undefined };
+  }).filter((s: StickerSetInfo) => s.id);
 }
 
 function packSetInfo(id: string): StickerSetInfo | undefined {
@@ -62,6 +71,7 @@ export function ensureFeaturedStickers(): void {
       return;
     }
     featuredStickersAttempts = 0;
+    if (Array.isArray(detail.unread)) featuredStickersUnreadIds = detail.unread.map((x: any) => String(x));
     featuredStickers = mapSetInfos(detail.sets);
     log.info('[picker-store] featured stickers got=' + (featuredStickers?.length || 0));
     emitStickers();
@@ -90,6 +100,7 @@ export function ensureFeaturedEmojiSets(): void {
       return;
     }
     featuredEmojiSetsAttempts = 0;
+    if (Array.isArray(detail.unread)) featuredEmojiUnreadIds = detail.unread.map((x: any) => String(x));
     featuredEmojiSets = mapSetInfos(detail.sets);
     log.info('[picker-store] featured emoji got=' + (featuredEmojiSets?.length || 0));
     emitEmojiSets();
@@ -105,11 +116,12 @@ export function ensureFeaturedEmojiSets(): void {
 }
 
 function accessHashOf(s: any): string {
-  return String(s?.access_hash ?? '0');
+  return String(setFields(s)?.access_hash ?? '0');
 }
 
 function titleOf(s: any): string {
-  return String(s?.title || s?.short_name || '');
+  const f = setFields(s);
+  return String(f?.title || f?.short_name || '');
 }
 
 const stickerListeners = new Set<() => void>();
@@ -122,9 +134,30 @@ const PACK_ERROR_MAX_ATTEMPTS = 3;
 let featuredStickers: StickerSetInfo[] | null = null;
 let featuredStickersLoading = false;
 let featuredStickersAttempts = 0;
+let featuredStickersUnreadIds: string[] = [];
 let featuredEmojiSets: StickerSetInfo[] | null = null;
 let featuredEmojiSetsLoading = false;
 let featuredEmojiSetsAttempts = 0;
+let featuredEmojiUnreadIds: string[] = [];
+
+export function getFeaturedStickersUnread(): number {
+  return featuredStickersUnreadIds.length;
+}
+
+export function getFeaturedEmojiSetsUnread(): number {
+  return featuredEmojiUnreadIds.length;
+}
+
+export function readFeaturedStickers(emoji = false): void {
+  if (emoji) {
+    featuredEmojiUnreadIds = [];
+    emitEmojiSets();
+  } else {
+    featuredStickersUnreadIds = [];
+    emitStickers();
+  }
+  window.dispatchEvent(new CustomEvent('tg-read-featured-stickers', { detail: { emoji } }));
+}
 const packErrorAttempts = new Map<string, number>();
 const stickerPacks = new Map<string, StickerPackState>();
 let stickerRecent: any[] = [];
@@ -193,7 +226,7 @@ export function ensureStickerSets(): void {
     }
     stickerSetsAttempts = 0;
     const sets = Array.isArray(detail.sets) ? detail.sets : [];
-    stickerSets = sets.map((s: any) => ({ id: setIdOf(s), accessHash: accessHashOf(s), title: titleOf(s), shortName: String(s?.short_name || ''), count: Number(s?.count || 0) })).filter((s: StickerSetInfo) => s.id);
+    stickerSets = mapSetInfos(sets);
     log.info('[picker-store] sticker sets got=' + (stickerSets?.length || 0));
     emitStickers();
   };
@@ -241,7 +274,7 @@ export function ensureEmojiSets(): void {
     }
     emojiSetsAttempts = 0;
     const sets = Array.isArray(detail.sets) ? detail.sets : [];
-    emojiSets = sets.map((s: any) => ({ id: setIdOf(s), accessHash: accessHashOf(s), title: titleOf(s), shortName: String(s?.short_name || ''), count: Number(s?.count || 0) })).filter((s: StickerSetInfo) => s.id);
+    emojiSets = mapSetInfos(sets);
     log.info('[picker-store] emoji sets got=' + (emojiSets?.length || 0));
     emitEmojiSets();
   };
@@ -253,6 +286,61 @@ export function ensureEmojiSets(): void {
       window.removeEventListener('tg-emoji-sets-ready', onReady);
     }
   }, 15000);
+}
+
+function requestSetChange(event: string, detail: { id?: string; accessHash?: string; shortName?: string; emoji?: boolean; title?: string; count?: number }): Promise<{ ok: boolean; error?: string }> {
+  return new Promise((resolve) => {
+    const onChanged = (e: Event) => {
+      const d = (e as CustomEvent).detail || {};
+      if (d.action !== 'reorder' && String(d.id ?? '') !== String(detail.id ?? '')) return;
+      window.removeEventListener('tg-sticker-set-changed', onChanged);
+      if (d.ok) {
+        const targetId = String(detail.id ?? '');
+        const applyTo = (list: StickerSetInfo[] | null): StickerSetInfo[] | null => {
+          if (!list) return null;
+          if (d.action === 'uninstall' && targetId) return list.filter((s) => s.id !== targetId);
+          if (d.action === 'install' && targetId && detail.title !== undefined && !list.some((s) => s.id === targetId)) {
+            return [...list, { id: targetId, accessHash: String(detail.accessHash || ''), title: String(detail.title || ''), shortName: String(detail.shortName || ''), count: Number(detail.count || 0) }];
+          }
+          if (d.action === 'install' && targetId && list.some((s) => s.id === targetId)) return list;
+          return null;
+        };
+        if (d.emoji) {
+          emojiSets = applyTo(emojiSets);
+          emojiSetsAttempts = 0;
+        } else {
+          stickerSets = applyTo(stickerSets);
+          stickerSetsAttempts = 0;
+        }
+        emitStickers();
+        emitEmojiSets();
+        if (d.emoji) {
+          if (emojiSets === null) ensureEmojiSets();
+        } else if (stickerSets === null) {
+          ensureStickerSets();
+        }
+      }
+      resolve({ ok: !!d.ok, error: d.error ? String(d.error) : undefined });
+    };
+    window.addEventListener('tg-sticker-set-changed', onChanged);
+    window.dispatchEvent(new CustomEvent(event, { detail }));
+    window.setTimeout(() => {
+      window.removeEventListener('tg-sticker-set-changed', onChanged);
+      resolve({ ok: false, error: 'timeout' });
+    }, 15000);
+  });
+}
+
+export function installStickerSet(set: { id: string; accessHash: string; title?: string; shortName?: string; count?: number }, emoji = false): Promise<{ ok: boolean; error?: string }> {
+  return requestSetChange('tg-sticker-set-install', { id: set.id, accessHash: set.accessHash, emoji, title: set.title, shortName: set.shortName, count: set.count });
+}
+
+export function installStickerSetByShortName(shortName: string, emoji = false): Promise<{ ok: boolean; error?: string }> {
+  return requestSetChange('tg-sticker-set-install', { shortName, emoji });
+}
+
+export function uninstallStickerSet(set: { id: string; accessHash: string }, emoji = false): Promise<{ ok: boolean; error?: string }> {
+  return requestSetChange('tg-sticker-set-uninstall', { id: set.id, accessHash: set.accessHash, emoji });
 }
 
 export function docStickerAlt(doc: any): string {
@@ -295,7 +383,7 @@ export function ensureStickerPack(setId: string, accessHash: string): void {
     packErrorAttempts.delete(id);
     const docs = Array.isArray(detail.documents) ? detail.documents : [];
     const packs = Array.isArray(detail.packs) ? detail.packs : [];
-    stickerPacks.set(id, { setId: id, title: String(detail.title || ''), documents: docs, packs, total: Number(detail.total || docs.length), hasMore: !!detail.hasMore, loading: false });
+    stickerPacks.set(id, { setId: id, title: String(detail.title || ''), documents: docs, packs, total: Number(detail.total || docs.length), hasMore: !!detail.hasMore, loading: false, premium: !!detail.premium });
     log.info('[picker-store] pack set=' + id + ' got=' + docs.length);
     emitStickers();
   };
@@ -325,7 +413,7 @@ export function loadMoreStickerPack(setId: string): void {
     if (!prev) return;
     const merged = [...prev.documents, ...docs.filter((d: any) => !prev.documents.some((x: any) => String(x?.id) === String(d?.id)))];
     const packs = Array.isArray(detail.packs) && detail.packs.length > 0 ? detail.packs : prev.packs;
-    stickerPacks.set(id, { setId: id, title: String(detail.title || prev.title), documents: merged, packs, total: Number(detail.total || merged.length), hasMore: !!detail.hasMore, loading: false });
+    stickerPacks.set(id, { setId: id, title: String(detail.title || prev.title), documents: merged, packs, total: Number(detail.total || merged.length), hasMore: !!detail.hasMore, loading: false, premium: detail.premium !== undefined ? !!detail.premium : prev.premium });
     log.info('[picker-store] pack more set=' + id + ' total=' + merged.length);
     emitStickers();
   };
