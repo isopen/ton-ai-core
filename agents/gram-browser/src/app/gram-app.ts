@@ -15,6 +15,7 @@ import {
   setDialogsFromServer, loadCachedDialogs,
   fetchSelfUserId, fetchStories,
   loadOrphanedDialogs, loadEmojiPackMap,
+  resetDialogsState,
 } from './gram-utils';
 import { loadStrings, fetchLangOptions, fetchCachedCountries } from './gram-lang';
 import { createHandleUpdate, recoverUpdateGap } from './gram-updates';
@@ -201,7 +202,7 @@ export class GramApp {
       const curStep = s.tgui.current?.state?.authStep;
       const isAuthenticatedNow = await dbGet<string>('authenticated');
       const wasDialogs = prevPage === 'dialogs' || !!isAuthenticatedNow;
-      s.tgui.current?.dispatch({ type: 'SET_DIALOGS', dialogs: [] });
+      resetDialogsState(s);
       s.tgui.current?.setConnectionStatus('disconnected');
       s.tgui.current?.setPage('auth');
 
@@ -348,7 +349,7 @@ export class GramApp {
     } else {
       await dbDel('authenticated').catch(() => {});
       s.tgui.current!.setPage('auth');
-      s.tgui.current!.dispatch({ type: 'SET_DIALOGS', dialogs: [] });
+      resetDialogsState(s);
       try {
         try {
           bootAuthState = await service.getAuthState();

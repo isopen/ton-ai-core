@@ -318,12 +318,31 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
             return { type: 'customEmojiDocs', docs: Array.isArray(docs) ? docs : docs?.documents || [] };
         }
         case 'getDialogs': {
-            const dialogsResult = await TW.callRpc('messages.getDialogs', {
-                offset_date: 0, offset_id: 0,
-                offset_peer: { _: 'inputPeerEmpty' },
-                limit: msg.limit || 100, hash: BigInt(0),
-            });
-            const processed = await TW.processDialogsResult(dialogsResult);
+            const folderId = Number(msg.folderId) || 0;
+            const limit = Number(msg.limit) || 100;
+            const rawOffsetPeer = msg.offsetPeer;
+            const normalizeLong = (v: any): bigint => {
+                try { return BigInt(v ?? 0); } catch { return 0n; }
+            };
+            const offsetPeer = rawOffsetPeer && typeof rawOffsetPeer === 'object'
+                ? rawOffsetPeer._ === 'inputPeerUser'
+                    ? { _: 'inputPeerUser', user_id: normalizeLong(rawOffsetPeer.user_id), access_hash: normalizeLong(rawOffsetPeer.access_hash) }
+                    : rawOffsetPeer._ === 'inputPeerChat'
+                        ? { _: 'inputPeerChat', chat_id: normalizeLong(rawOffsetPeer.chat_id) }
+                        : rawOffsetPeer._ === 'inputPeerChannel'
+                            ? { _: 'inputPeerChannel', channel_id: normalizeLong(rawOffsetPeer.channel_id), access_hash: normalizeLong(rawOffsetPeer.access_hash) }
+                            : { _: 'inputPeerEmpty' }
+                : { _: 'inputPeerEmpty' };
+            const params: Record<string, any> = {
+                offset_date: Number(msg.offsetDate) || 0,
+                offset_id: Number(msg.offsetId) || 0,
+                offset_peer: offsetPeer,
+                limit,
+                hash: BigInt(0),
+            };
+            if (folderId > 0) params.folder_id = folderId;
+            const dialogsResult = await TW.callRpc('messages.getDialogs', params);
+            const processed = await TW.processDialogsResult(dialogsResult, { folderId, limit });
             return { type: 'dialogsResult', result: processed };
         }
         case 'getAllStories': {

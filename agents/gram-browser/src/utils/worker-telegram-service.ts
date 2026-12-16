@@ -209,10 +209,17 @@ export class WorkerTelegramService extends TelegramService {
         return r;
     }
 
-    async fetchDialogs(): Promise<any> {
-        this.onLog?.('→ messages.getDialogs');
+    async fetchDialogs(opts: { folderId?: number; limit?: number; offsetId?: number; offsetDate?: number; offsetPeer?: any } = {}): Promise<any> {
+        const folderId = Number(opts.folderId) || 0;
+        this.onLog?.('→ messages.getDialogs folder=' + folderId);
         if (!this.workerClient) throw new Error('not connected');
-        const resp = await this.workerClient.getDialogs(100);
+        const resp = await this.workerClient.getDialogs({
+            limit: opts.limit ?? 100,
+            folderId,
+            offsetId: opts.offsetId || 0,
+            offsetDate: opts.offsetDate || 0,
+            offsetPeer: opts.offsetPeer,
+        });
         return resp.result || resp;
     }
 

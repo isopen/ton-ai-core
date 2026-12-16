@@ -80,7 +80,7 @@ function initApp() {
 
   try {
     // @ts-ignore
-    const w = new SharedWorker(new URL('./worker/shared-worker.ts', import.meta.url) as any, { name: 'gram-browser-v4' } as any);
+    const w = new SharedWorker(new URL('./worker/shared-worker.ts', import.meta.url) as any, { name: 'gram-browser-v5' } as any);
     w.port.start();
     setTimeout(() => { try { w.port.close(); } catch {} }, 10000);
   } catch {}

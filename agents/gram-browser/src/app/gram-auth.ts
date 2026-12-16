@@ -2,7 +2,7 @@ import { tpl, t, S } from '@ton-ai/gram-lang';
 import { hexToBase64Url, makeQrUrl, generateQrDataUrl, QR_DEFAULTS, preloadQrModule, scheduleQrPreload, getThemedQrColors, getCurrentTheme } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel } from '@/utils/db';
 import { getApiCredentials } from '@/utils/api-creds';
-import { addLog, setDialogsFromServer, fetchSelfUserId, releaseStoryMediaUrls } from './gram-utils';
+import { addLog, setDialogsFromServer, fetchSelfUserId, releaseStoryMediaUrls, resetDialogsState } from './gram-utils';
 import { getLogger } from '@ton-ai/gram-debug';
 import { recoverUpdateGap } from './gram-updates';
 import type { GramState } from './gram-state';
@@ -524,6 +524,7 @@ export function createAuthCallbacks(
       stopQrPolling();
       passwordAttempts = 0;
       const gen = authGen;
+      resetDialogsState(s, { clearCache: true });
       s.tgui.current!.setPage('auth');
       s.tgui.current!.setAuthStep('phone');
       s.tgui.current!.dispatch({ type: 'SET_CONNECTION_STATUS', status: 'disconnected' });

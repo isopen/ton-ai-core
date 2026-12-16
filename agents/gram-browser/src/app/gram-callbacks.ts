@@ -1,5 +1,6 @@
 import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity, LocalMediaItem } from '@ton-ai/gram-ui';
-import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments } from '@ton-ai/gram-ui';
+import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments, encodeWaveformBytes, isVoiceMessage } from '@ton-ai/gram-ui';
+import { serializePeer } from '@ton-ai/telegram/dist/types';
 import { ensureHevcWasm } from './hevc-loader';
 import { t, tpl, S } from '@ton-ai/gram-lang';
 import type { GramState } from './gram-state';
@@ -8,6 +9,7 @@ import {
   applyReadReceipt, attachScrollRead, addOrphanedDialog,
   resolveFwdHeader, saveStoriesCache, fetchStories,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, saveScrollPosition,
+  findDialogEntry, findDialog, patchDialogByPeer, moveDialogFolderLocal, loadArchiveDialogs,
 } from './gram-utils';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
 import { mergeHistoryMessages, insertHistoryMessage, minPositiveHistoryId } from './gram-history';
@@ -82,6 +84,19 @@ function newMessagesOf(data: any): any[] {
     .filter((u: any) => u._ === 'updateNewMessage' || u._ === 'updateNewChannelMessage')
     .map((u: any) => u.message)
     .filter(Boolean);
+}
+
+function readFileBytes(file: Blob): Promise<Uint8Array> {
+  const anyFile = file as any;
+  if (typeof anyFile.arrayBuffer === 'function') {
+    return anyFile.arrayBuffer().then((buf: ArrayBuffer) => new Uint8Array(buf));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error || new Error('file read failed'));
+    reader.readAsArrayBuffer(file);
+  });
 }
 
 async function uploadBytes(svc: any, bytes: Uint8Array, onProgress?: (done: number, total: number) => boolean): Promise<{ fileId: bigint; parts: number } | null> {
@@ -180,6 +195,8 @@ type MediaSendEntry = {
   failed: boolean;
   localUrl: string;
   info: { width: number; height: number; duration?: number };
+  kind: 'photo' | 'video' | 'voice';
+  waveform?: Uint8Array;
 };
 
 const pendingMediaSends = new Map<number, MediaSendEntry>();
@@ -276,12 +293,10 @@ async function applyMediaResult(s: GramState, peer: PeerInfo, topicId: number, c
     await setMessageCache(s, cacheKey, list);
   }
   const last = mapped[mapped.length - 1];
-  const dialogs = s.dialogsRef.current.map((d) => (`${d.peer.type}_${d.peer.id}` === peerKey
-    ? { ...d, topMessage: last.id, lastMsg: last.message, lastMsgEntities: last.entities, date: last.date, unreadCount: 0 }
-    : d));
-  s.dialogsRef.current = dialogs;
-  tgui.setDialogs(dialogs);
-  const updatedDialog = s.dialogsRef.current.find((d) => `${d.peer.type}_${d.peer.id}` === peerKey);
+  const lastPreview = last.message || (isVoiceMessage(last.media) ? t(S.VOICE_MESSAGE) : '');
+  const updatedDialog = patchDialogByPeer(s, peerKey, (d) => ({
+    ...d, topMessage: last.id, lastMsg: lastPreview || d.lastMsg, lastMsgEntities: last.entities, date: last.date, unreadCount: 0,
+  }));
   if (updatedDialog) addOrphanedDialog(s, peerKey, updatedDialog);
   for (let i = 0; i < mapped.length; i += 1) {
     const real = mapped[i];
@@ -316,7 +331,7 @@ async function runMediaSend(s: GramState, entries: MediaSendEntry[]): Promise<vo
     }
     let bytes: Uint8Array;
     try {
-      bytes = new Uint8Array(await entry.file.arrayBuffer());
+      bytes = await readFileBytes(entry.file);
     } catch {
       markLocalFailed(s, entry);
       continue;
@@ -342,7 +357,21 @@ async function runMediaSend(s: GramState, entries: MediaSendEntry[]): Promise<vo
     }
     patchLocalItem(s, entry.messageId, entry.itemId, { progress: 100 });
     const inputFile = { _: 'inputFile', id: uploaded.fileId, parts: uploaded.parts, name: entry.file.name || 'file', md5_checksum: '' };
-    const rawMedia = mime.startsWith('video/')
+    const isVoice = entry.kind === 'voice' || mime.startsWith('audio/');
+    const rawMedia = isVoice
+      ? {
+        _: 'inputMediaUploadedDocument',
+        file: inputFile,
+        mime_type: mime,
+        attributes: [{
+          _: 'documentAttributeAudio',
+          flags: (1 << 10) | (entry.waveform && entry.waveform.length ? (1 << 2) : 0),
+          voice: true,
+          duration: Math.max(1, Math.round(entry.info.duration || 1)),
+          ...(entry.waveform && entry.waveform.length ? { waveform: entry.waveform } : {}),
+        }],
+      }
+      : mime.startsWith('video/')
       ? {
         _: 'inputMediaUploadedDocument',
         file: inputFile,
@@ -584,22 +613,32 @@ export async function fetchPeerWallpaper(s: GramState, peer: PeerInfo): Promise<
   }
 }
 
+function stripGifInlineMeta(doc: any): any {
+  if (!doc || (doc._inlineQueryId === undefined && doc._inlineResultId === undefined)) return doc;
+  const { _inlineQueryId, _inlineResultId, ...rest } = doc;
+  return rest;
+}
+
 async function sendMediaDoc(s: GramState, stickerDoc: any, sticker: boolean, refresh?: { setId?: string; accessHash?: string; savedGifs?: boolean }): Promise<void> {
   const p = s.selectedPeerRef.current;
   if (!p) return;
-  if (!stickerDoc || stickerDoc.id == null || stickerDoc.access_hash == null || stickerDoc.file_reference == null) {
+  const inline = stickerDoc?._inlineQueryId != null && stickerDoc?._inlineResultId != null
+    ? { queryId: String(stickerDoc._inlineQueryId), resultId: String(stickerDoc._inlineResultId) }
+    : null;
+  const cleanDoc = stripGifInlineMeta(stickerDoc);
+  if (!stickerDoc || stickerDoc.id == null || (!inline && (stickerDoc.access_hash == null || stickerDoc.file_reference == null))) {
     s.tgui.current!.setError('Document reference expired, reopen the picker');
     return;
   }
   const peerKey = `${p.type}_${p.id}`;
   const topicId = activeTopicId(s, peerKey);
   const cacheKey = topicCacheKey(peerKey, topicId);
-  const alt = docAltOf(stickerDoc);
+  const alt = docAltOf(cleanDoc);
   const optimisticId = -(Date.now() % 1000000) - 1;
   const optimistic: Message = {
     id: optimisticId, fromId: null, sender: t(S.SENDER_YOU),
     date: Math.floor(Date.now() / 1000), message: alt, out: true, peerId: null,
-    media: docMediaOf(stickerDoc) as any,
+    media: docMediaOf(cleanDoc) as any,
     topicId: topicId > 1 ? topicId : undefined,
   };
   const msgs = [...(s.tgui.current?.state.messages || []), optimistic];
@@ -608,18 +647,46 @@ async function sendMediaDoc(s: GramState, stickerDoc: any, sticker: boolean, ref
 
   try {
     const inputPeer = inputPeerOf(p);
-    let doc = stickerDoc;
+    let doc = cleanDoc;
     let data: any;
-    histLog.info('[send] media doc id=' + String(stickerDoc?.id) + ' ref=' + (typeof stickerDoc?.file_reference === 'string' ? 'hex:' + String(stickerDoc.file_reference.length) : 'bin:' + String(stickerDoc?.file_reference?.length ?? 0)) + ' set=' + String(refresh?.setId ?? 'none'));
-    try {
-      data = await s.tgService.current!.sendMedia(inputPeer, doc, sticker, topicId > 1 ? topicId : undefined);
-    } catch (e: any) {
-      if (!isRefError(e) || !refresh) throw e;
-      histLog.warn('[send] stale file reference, refreshing doc id=' + String(stickerDoc?.id));
-      const fresh = await refreshMediaDoc(s, stickerDoc, refresh);
-      if (!fresh) throw e;
-      doc = fresh;
-      data = await s.tgService.current!.sendMedia(inputPeer, doc, sticker, topicId > 1 ? topicId : undefined);
+    if (inline) {
+      let queryId: bigint;
+      try {
+        queryId = BigInt(inline.queryId);
+      } catch {
+        throw new Error('Invalid GIF search result');
+      }
+      try {
+        const replyTo = topicId > 1
+          ? { _: 'inputReplyToMessage', flags: 0b1, reply_to_msg_id: topicId, top_msg_id: topicId }
+          : undefined;
+        const result = await s.tgService.current!.callRpc('messages.sendInlineBotResult', {
+          flags: replyTo ? 1 : 0,
+          hide_via: true,
+          peer: inputPeer,
+          ...(replyTo ? { reply_to: replyTo } : {}),
+          random_id: randomLong(),
+          query_id: queryId,
+          id: inline.resultId,
+        });
+        data = { type: 'messageSent', data: result?.data ?? result };
+      } catch (e: any) {
+        if (doc.access_hash == null || doc.file_reference == null) throw e;
+        histLog.warn('[send] inline gif failed, fallback to media: ' + (e?.message || String(e)));
+        data = await s.tgService.current!.sendMedia(inputPeer, doc, sticker, topicId > 1 ? topicId : undefined);
+      }
+    } else {
+      histLog.info('[send] media doc id=' + String(stickerDoc?.id) + ' ref=' + (typeof stickerDoc?.file_reference === 'string' ? 'hex:' + String(stickerDoc.file_reference.length) : 'bin:' + String(stickerDoc?.file_reference?.length ?? 0)) + ' set=' + String(refresh?.setId ?? 'none'));
+      try {
+        data = await s.tgService.current!.sendMedia(inputPeer, doc, sticker, topicId > 1 ? topicId : undefined);
+      } catch (e: any) {
+        if (!isRefError(e) || !refresh) throw e;
+        histLog.warn('[send] stale file reference, refreshing doc id=' + String(stickerDoc?.id));
+        const fresh = await refreshMediaDoc(s, stickerDoc, refresh);
+        if (!fresh) throw e;
+        doc = fresh;
+        data = await s.tgService.current!.sendMedia(inputPeer, doc, sticker, topicId > 1 ? topicId : undefined);
+      }
     }
     addLog(s, t(S.LOG_MESSAGE_SENT));
     const { sentId, sentDate, sentMedia, newMsgUpdate } = parseSentUpdates(data, optimisticId);
@@ -630,7 +697,10 @@ async function sendMediaDoc(s: GramState, stickerDoc: any, sticker: boolean, ref
     s.tgui.current!.setMessages(updatedMsgs);
     s.tgui.current?.scrollChatToBottom();
     try {
-      window.dispatchEvent(new CustomEvent('tg-download-document', { detail: { document: doc, messageId: sentId, priority: 1 } }));
+      const downloadDoc = inline && realMsg.media?.document && realMsg.media.document._ !== 'documentEmpty'
+        ? realMsg.media.document
+        : doc;
+      window.dispatchEvent(new CustomEvent('tg-download-document', { detail: { document: downloadDoc, messageId: sentId, priority: 1 } }));
     } catch {}
     const cached = s.messagesCache.current.get(cacheKey);
     if (Array.isArray(cached)) {
@@ -639,15 +709,9 @@ async function sendMediaDoc(s: GramState, stickerDoc: any, sticker: boolean, ref
     } else {
       await setMessageCache(s, cacheKey, [realMsg]);
     }
-    const dialogs = s.dialogsRef.current.map(d => {
-      if (`${d.peer.type}_${d.peer.id}` === peerKey) {
-        return { ...d, topMessage: sentId, lastMsg: realMsg.message, lastMsgEntities: sentMsg?.entities, date: sentDate, unreadCount: 0 };
-      }
-      return d;
-    });
-    s.dialogsRef.current = dialogs;
-    s.tgui.current!.setDialogs(dialogs);
-    const updatedDialog = s.dialogsRef.current.find(d => `${d.peer.type}_${d.peer.id}` === peerKey);
+    const updatedDialog = patchDialogByPeer(s, peerKey, (d) => ({
+      ...d, topMessage: sentId, lastMsg: realMsg.message, lastMsgEntities: sentMsg?.entities, date: sentDate, unreadCount: 0,
+    }));
     if (updatedDialog) addOrphanedDialog(s, peerKey, updatedDialog);
   } catch (e: any) {
     const filtered = (s.tgui.current?.state.messages || []).filter(m => m.id !== optimisticId);
@@ -705,15 +769,9 @@ export function createCallbacks(
         } else {
           await setMessageCache(s, cacheKey, [realMsg]);
         }
-        const dialogs = s.dialogsRef.current.map(d => {
-          if (`${d.peer.type}_${d.peer.id}` === peerKey) {
-            return { ...d, topMessage: sentId, lastMsg: text, lastMsgEntities: sentMsg?.entities, date: sentDate, unreadCount: 0 };
-          }
-          return d;
-        });
-        s.dialogsRef.current = dialogs;
-        s.tgui.current!.setDialogs(dialogs);
-        const updatedDialog = s.dialogsRef.current.find(d => `${d.peer.type}_${d.peer.id}` === peerKey);
+        const updatedDialog = patchDialogByPeer(s, peerKey, (d) => ({
+          ...d, topMessage: sentId, lastMsg: text, lastMsgEntities: sentMsg?.entities, date: sentDate, unreadCount: 0,
+        }));
         if (updatedDialog) addOrphanedDialog(s, peerKey, updatedDialog);
       } catch (e: any) {
         const filtered = (s.tgui.current?.state.messages || []).filter(p => p.id !== optimisticId);
@@ -779,10 +837,11 @@ export function createCallbacks(
           const info = await localMediaInfoOf(file);
           const itemId = messageId - 1 - i * 7;
           const localUrl = URL.createObjectURL(file);
-          const entry: MediaSendEntry = { itemId, messageId, file, peer: p, topicId, caption, cancelled: false, failed: false, localUrl, info };
+          const kind: MediaSendEntry['kind'] = (file.type || '').startsWith('video/') ? 'video' : 'photo';
+          const entry: MediaSendEntry = { itemId, messageId, file, peer: p, topicId, caption, cancelled: false, failed: false, localUrl, info, kind };
           entries.push(entry);
           pendingMediaSends.set(itemId, entry);
-          items.push({ id: itemId, url: localUrl, kind: (file.type || '').startsWith('video/') ? 'video' : 'photo', width: info.width, height: info.height, duration: info.duration, progress: 0 });
+          items.push({ id: itemId, url: localUrl, kind, width: info.width, height: info.height, duration: info.duration, progress: 0 });
         }
       } catch (e: any) {
         histLog.warn('[send] media prepare failed: ' + String(e?.message || e));
@@ -804,6 +863,43 @@ export function createCallbacks(
       tgui.scrollChatToBottom();
       attachMediaSendListeners(s);
       await runMediaSend(s, entries);
+    },
+    sendVoice: async (voice) => {
+      const p = s.selectedPeerRef.current;
+      const tgui = s.tgui.current;
+      if (!p || !tgui) return;
+      const blob = voice?.blob;
+      if (!blob || blob.size === 0) throw new Error('voice message is empty');
+      const seconds = Math.max(1, Math.min(120, Math.round(Number(voice.seconds) || 1)));
+      const mime = String(voice.mimeType || blob.type || 'audio/ogg').split(';')[0].trim().toLowerCase() || 'audio/ogg';
+      const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : mime.includes('mpeg') ? 'mp3' : mime.includes('webm') ? 'webm' : 'ogg';
+      const file = new File([blob], 'voice.' + ext, { type: mime });
+      const peerKey = `${p.type}_${p.id}`;
+      const topicId = activeTopicId(s, peerKey);
+      const messageId = -(Date.now() % 1000000) - 1;
+      const itemId = messageId - 1;
+      const localUrl = URL.createObjectURL(file);
+      const waveform = Array.isArray(voice.waveform) && voice.waveform.length > 0 ? encodeWaveformBytes(voice.waveform) : undefined;
+      const entry: MediaSendEntry = {
+        itemId, messageId, file, peer: p, topicId, caption: '', cancelled: false, failed: false, localUrl,
+        info: { width: 0, height: 0, duration: seconds }, kind: 'voice', waveform,
+      };
+      pendingMediaSends.set(itemId, entry);
+      const optimistic: Message = {
+        id: messageId,
+        fromId: null,
+        sender: t(S.SENDER_YOU),
+        date: Math.floor(Date.now() / 1000),
+        message: '',
+        out: true,
+        peerId: null,
+        localMedia: { items: [{ id: itemId, url: localUrl, kind: 'voice', width: 0, height: 0, duration: seconds, progress: 0 }] },
+        topicId: topicId > 1 ? topicId : undefined,
+      };
+      tgui.setMessages([...(tgui.state.messages || []), optimistic]);
+      tgui.scrollChatToBottom();
+      attachMediaSendListeners(s);
+      await runMediaSend(s, [entry]);
     },
     markStoriesRead: (peer: PeerInfo, maxId: number) => {
       const svc = s.tgService.current;
@@ -951,7 +1047,7 @@ export function createCallbacks(
         const _cached = s.messagesCache.current.get(cacheKey);
         if (Array.isArray(_cached)) existing = _cached;
         let maxId = s.maxFetchedIdRef.current.get(cacheKey) || 0;
-        const dialog = s.dialogsRef.current.find(d => `${d.peer.type}_${d.peer.id}` === peerKey);
+        const dialog = findDialog(s, peerKey);
         if (dialog && typeof dialog.topMessage === 'number' && dialog.topMessage > 0) {
           const maxCached = existing.length ? Math.max(...existing.map(m => Number(m.id) || 0)) : 0;
           if (maxCached > 0 && dialog.topMessage > maxCached) {
@@ -1194,7 +1290,7 @@ export function createCallbacks(
       const cachedSources: Record<number, string> = {};
       for (const msgId of cachedIds) cachedSources[msgId] = 'memory';
       s.tgui.current!.dispatch({ type: 'SET_MESSAGES', messages: cachedMsgs, photoSources: cachedSources });
-      const dialog = s.dialogsRef.current.find(d => `${d.peer.type}_${d.peer.id}` === peerKey);
+      const dialog = findDialog(s, peerKey);
       const maxCachedId = rawMsgs.length ? Math.max(...rawMsgs.map(m => Number(m.id) || 0)) : 0;
       const isStale = !noCache && dialog && typeof dialog.topMessage === 'number' && dialog.topMessage > 0 && maxCachedId > 0 && dialog.topMessage > maxCachedId;
       if (!s.historyInitRef.current.has(peerKey) || noCache || isStale) {
@@ -1271,6 +1367,58 @@ export function createCallbacks(
     fetchWallpapers: () => {
       void fetchAccountWallpapers(s);
       void fetchSelfWallpaper(s);
+    },
+    loadArchive: () => {
+      void loadArchiveDialogs(s, false);
+    },
+    loadMoreArchive: () => {
+      void loadArchiveDialogs(s, true);
+    },
+    setDialogArchived: async (peer: PeerInfo, archived: boolean) => {
+      const peerKey = `${peer.type}_${peer.id}`;
+      const targetFolder = archived ? 1 : 0;
+      const entry = findDialogEntry(s, peerKey);
+      if (!entry || entry.folderId === targetFolder) return;
+      const seqMap = s.archiveMoveSeqRef?.current;
+      const seq = (seqMap?.get(peerKey) || 0) + 1;
+      if (seqMap) seqMap.set(peerKey, seq);
+      if (s.archivePendingRef) s.archivePendingRef.current.set(peerKey, targetFolder);
+      const prevFolder = entry.folderId;
+      const prevArchiveFolder = s.archiveFolderRef?.current ?? null;
+      const moved = moveDialogFolderLocal(s, peerKey, targetFolder);
+      if (!moved?.changed) {
+        if (seqMap?.get(peerKey) === seq) seqMap.delete(peerKey);
+        if (s.archivePendingRef && s.archivePendingRef.current.get(peerKey) === targetFolder) s.archivePendingRef.current.delete(peerKey);
+        return;
+      }
+      const svc = s.tgService.current;
+      if (!svc) {
+        moveDialogFolderLocal(s, peerKey, prevFolder, { archiveFolder: prevArchiveFolder });
+        if (seqMap?.get(peerKey) === seq) seqMap.delete(peerKey);
+        if (s.archivePendingRef && s.archivePendingRef.current.get(peerKey) === targetFolder) s.archivePendingRef.current.delete(peerKey);
+        s.tgui.current?.setError?.('not connected');
+        return;
+      }
+      try {
+        await svc.callRpc('folders.editPeerFolders', {
+          folder_peers: [{
+            _: 'inputFolderPeer',
+            peer: serializePeer(peer),
+            folder_id: targetFolder,
+          }],
+        });
+      } catch (e: any) {
+        if (seqMap?.get(peerKey) === seq) {
+          const cur = findDialogEntry(s, peerKey);
+          if (cur && cur.folderId === targetFolder) {
+            moveDialogFolderLocal(s, peerKey, prevFolder, { archiveFolder: prevArchiveFolder });
+          }
+          s.tgui.current?.setError?.(String(e?.message || e));
+        }
+      } finally {
+        if (seqMap?.get(peerKey) === seq) seqMap.delete(peerKey);
+        if (s.archivePendingRef && s.archivePendingRef.current.get(peerKey) === targetFolder) s.archivePendingRef.current.delete(peerKey);
+      }
     },
   };
 }

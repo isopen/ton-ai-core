@@ -27,7 +27,7 @@ export class SharedWorkerClient {
     async start(apiId: number, apiHash: string): Promise<void> {
         if (this.worker) return;
         try {
-            this.worker = new SharedWorker(new URL('./shared-worker.ts', import.meta.url), { name: 'gram-browser-v4' });
+            this.worker = new SharedWorker(new URL('./shared-worker.ts', import.meta.url), { name: 'gram-browser-v5' });
         } catch (e: any) {
             throw new Error('Failed to create SharedWorker: ' + e.message);
         }
@@ -287,8 +287,16 @@ export class SharedWorkerClient {
         return resp.docResult || {};
     }
 
-    async getDialogs(limit = 100): Promise<any> {
-        return this.send({ type: 'getDialogs', limit });
+    async getDialogs(limitOrOpts: number | { limit?: number; folderId?: number; offsetId?: number; offsetDate?: number; offsetPeer?: any } = 100, folderId = 0): Promise<any> {
+        const opts = typeof limitOrOpts === 'number' ? { limit: limitOrOpts, folderId } : (limitOrOpts || {});
+        return this.send({
+            type: 'getDialogs',
+            limit: opts.limit ?? 100,
+            folderId: Number(opts.folderId) || 0,
+            offsetId: Number(opts.offsetId) || 0,
+            offsetDate: Number(opts.offsetDate) || 0,
+            offsetPeer: opts.offsetPeer,
+        });
     }
 
     async getAllStories(params?: { next?: boolean; state?: string; hidden?: boolean }): Promise<any> {

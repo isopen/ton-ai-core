@@ -7,6 +7,7 @@ import {
   scheduleMessagesFlush, applyReadReceipt, addOrphanedDialog,
   fetchPeerInfo, dispatchAvatarDownload, resolveFwdHeader, applyUpdateMessagePoll,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, fetchStories,
+  findDialogEntry, adjustArchiveUnread, applyFolderPeersUpdate, ARCHIVE_FOLDER_ID,
 } from './gram-utils';
 import { isTypingUpdate, handleTypingUpdate } from './gram-typing';
 import { insertHistoryMessage, filterDeletedMessages } from './gram-history';
@@ -443,26 +444,37 @@ export function createHandleUpdate(s: GramState) {
               }
             }
           }
-          const dialogIdx = s.dialogsRef.current.findIndex(d => d.peer.id === peerId && d.peer.type === peerType);
-          if (dialogIdx >= 0) {
-            const dialogs = [...s.dialogsRef.current];
-            const isActiveChat = s.selectedPeerRef.current && `${s.selectedPeerRef.current.type}_${s.selectedPeerRef.current.id}` === cacheKey;
-            const prev = dialogs[dialogIdx];
-            const prevTop = prev.topMessage || 0;
-            const advance = (m.id || 0) > 0 && (m.id || 0) >= prevTop;
-            const preview = m.message ? { text: m.message, entities: m.entities } : dialogPreviewText(m);
-            const lastMsg = advance ? (preview.text || prev.lastMsg) : prev.lastMsg;
-            const lastMsgEntities = advance ? (preview.text ? preview.entities : prev.lastMsgEntities) : prev.lastMsgEntities;
-            dialogs[dialogIdx] = {
-              ...prev, topMessage: advance ? (m.id || prev.topMessage) : prev.topMessage,
-              lastMsg,
-              lastMsgEntities,
-              date: advance ? (m.date || prev.date) : prev.date,
-              unreadCount: m.out ? 0 : (isActiveChat ? prev.unreadCount : (isNew ? (prev.unreadCount || 0) + 1 : prev.unreadCount))
-            };
-            s.dialogsRef.current = dialogs;
-            scheduleDialogsFlush(s);
-            addOrphanedDialog(s, cacheKey, dialogs[dialogIdx]);
+          const dialogEntry = cacheKey ? findDialogEntry(s, cacheKey) : null;
+          if (dialogEntry) {
+            const listRef = dialogEntry.folderId === ARCHIVE_FOLDER_ID ? s.archivedDialogsRef : s.dialogsRef;
+            const currentList = listRef?.current || (dialogEntry.folderId === ARCHIVE_FOLDER_ID ? [] : s.dialogsRef.current);
+            const dialogIdx = currentList.findIndex(d => d.peer.id === peerId && d.peer.type === peerType);
+            if (dialogIdx >= 0) {
+              const dialogs = [...currentList];
+              const isActiveChat = s.selectedPeerRef.current && `${s.selectedPeerRef.current.type}_${s.selectedPeerRef.current.id}` === cacheKey;
+              const prev = dialogs[dialogIdx];
+              const prevUnread = Number(prev.unreadCount) || 0;
+              const prevTop = prev.topMessage || 0;
+              const advance = (m.id || 0) > 0 && (m.id || 0) >= prevTop;
+              const preview = m.message ? { text: m.message, entities: m.entities } : dialogPreviewText(m);
+              const lastMsg = advance ? (preview.text || prev.lastMsg) : prev.lastMsg;
+              const lastMsgEntities = advance ? (preview.text ? preview.entities : prev.lastMsgEntities) : prev.lastMsgEntities;
+              const nextUnread = m.out ? 0 : (isActiveChat ? prev.unreadCount : (isNew ? prevUnread + 1 : prevUnread));
+              dialogs[dialogIdx] = {
+                ...prev, topMessage: advance ? (m.id || prev.topMessage) : prev.topMessage,
+                lastMsg,
+                lastMsgEntities,
+                date: advance ? (m.date || prev.date) : prev.date,
+                unreadCount: nextUnread,
+              };
+              if (listRef) listRef.current = dialogs;
+              else s.dialogsRef.current = dialogs;
+              if (dialogEntry.folderId === ARCHIVE_FOLDER_ID && nextUnread !== prevUnread) {
+                adjustArchiveUnread(s, nextUnread - prevUnread, (nextUnread > 0 ? 1 : 0) - (prevUnread > 0 ? 1 : 0));
+              }
+              scheduleDialogsFlush(s);
+              addOrphanedDialog(s, cacheKey, dialogs[dialogIdx]);
+            }
           } else if (!m.out && peerId) {
             const pinfo = s.peerInfoMap.current.get(cacheKey) || {};
             const hasName = pinfo.firstName || pinfo.lastName || pinfo.username || pinfo.title;
@@ -538,12 +550,17 @@ export function createHandleUpdate(s: GramState) {
               s.historyInitRef.current.delete(k);
               s.maxFetchedIdRef.current.delete(k);
               s.historyEndRef.current.delete(k);
-              const dialog = s.dialogsRef.current.find(d => `${d.peer.type}_${d.peer.id}` === k);
+              const entry = findDialogEntry(s, k);
+              const dialog = entry?.dialog;
               if (dialog) {
+                const prevUnread = Number(dialog.unreadCount) || 0;
                 dialog.lastMsg = t(S.HISTORY_CLEARED);
                 dialog.topMessage = 0;
                 dialog.unreadCount = 0;
                 dialog.readInboxMaxId = 0;
+                if (entry!.folderId === ARCHIVE_FOLDER_ID && prevUnread !== 0) {
+                  adjustArchiveUnread(s, -prevUnread, (prevUnread > 0 ? -1 : 0));
+                }
                 addOrphanedDialog(s, k, dialog);
                 scheduleDialogsFlush(s);
                 if (s.selectedPeerRef.current && `${s.selectedPeerRef.current.type}_${s.selectedPeerRef.current.id}` === k) {
@@ -560,6 +577,8 @@ export function createHandleUpdate(s: GramState) {
         if (u._ === 'updateShort' && u.update?._ === 'updateReadHistoryInbox') { handleReadHistoryInbox(u.update); }
         if (u._ === 'updatePeerWallpaper') { applyPeerWallpaper(s, u); }
         if (u._ === 'updateShort' && u.update?._ === 'updatePeerWallpaper') { applyPeerWallpaper(s, u.update); }
+        if (u._ === 'updateFolderPeers') applyFolderPeersUpdate(s, u);
+        if (u._ === 'updateShort' && u.update?._ === 'updateFolderPeers') applyFolderPeersUpdate(s, u.update);
         if ((u._ === 'updates' || u._ === 'updatesCombined') && Array.isArray(u.updates)) {
           for (const upd of u.updates) {
             if (typeof upd.pts === 'number') rememberUpdateState({ pts: upd.pts + (upd.pts_count || 0) });
@@ -567,6 +586,7 @@ export function createHandleUpdate(s: GramState) {
             if (upd._ === 'updateStory') void fetchStories(s, { force: true });
             applyStoryUpdate(s, upd);
             if (upd._ === 'updatePeerWallpaper') applyPeerWallpaper(s, upd);
+            if (upd._ === 'updateFolderPeers') applyFolderPeersUpdate(s, upd);
             if (upd._ === 'updateNewMessage' || upd._ === 'updateNewChannelMessage') processNewMsg(upd.message);
             if (upd._ === 'updateEditMessage' || upd._ === 'updateEditChannelMessage') processNewMsg(upd.message);
             const applyMsgDeletions = (peerKey: string, deletedIds: Set<number>, deleteIncoming: boolean): boolean => {
@@ -576,8 +596,10 @@ export function createHandleUpdate(s: GramState) {
               const filtered = filterDeletedMessages(cached, deletedIds, deleteIncoming);
               if (filtered.length === before) return false;
               setMessageCache(s, peerKey, filtered);
-              const dialog = s.dialogsRef.current.find(d => `${d.peer.type}_${d.peer.id}` === peerKey);
+              const entry = findDialogEntry(s, peerKey);
+              const dialog = entry?.dialog;
               if (dialog) {
+                const prevUnread = Number(dialog.unreadCount) || 0;
                 if (filtered.length > 0) {
                   const last = filtered[filtered.length - 1];
                   const preview = dialogPreviewText(last as any);
@@ -588,6 +610,9 @@ export function createHandleUpdate(s: GramState) {
                   dialog.lastMsg = t(S.HISTORY_CLEARED);
                   dialog.topMessage = 0;
                   dialog.unreadCount = 0;
+                  if (entry!.folderId === ARCHIVE_FOLDER_ID && prevUnread !== 0) {
+                    adjustArchiveUnread(s, -prevUnread, (prevUnread > 0 ? -1 : 0));
+                  }
                   addOrphanedDialog(s, peerKey, dialog);
                 }
                 scheduleDialogsFlush(s);
@@ -627,7 +652,8 @@ export function createHandleUpdate(s: GramState) {
                   handleReadHistoryInbox(upd);
                 } else {
                   s.readOutboxMap.current.set(k, upd.max_id || 0);
-                  const d = s.dialogsRef.current.find(d => d.peer.id === peerKey && d.peer.type === peerType);
+                  const entry = findDialogEntry(s, k);
+                  const d = entry?.dialog;
                   if (d) {
                     d.readOutboxMaxId = upd.max_id || 0;
                     scheduleDialogsFlush(s);

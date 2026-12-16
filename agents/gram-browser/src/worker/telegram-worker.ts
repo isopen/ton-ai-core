@@ -1859,9 +1859,9 @@ export function registerStoriesPeerPhotos(result: any): void {
     }
 }
 
-export async function processDialogsResult(dialogsResult: any): Promise<{ dialogs: any[] }> {
+export async function processDialogsResult(dialogsResult: any, opts?: { folderId?: number; limit?: number }): Promise<{ dialogs: any[]; archiveFolder: any | null; hasMore: boolean; nextOffset: { offsetId: number; offsetDate: number; offsetPeer: any } | null }> {
     if (!dialogsResult || dialogsResult._ === 'messages.dialogsNotModified') {
-        return { dialogs: [] };
+        return { dialogs: [], archiveFolder: null, hasMore: false, nextOffset: null };
     }
     const usersMap = new Map<string, any>();
     const chatsMap = new Map<string, any>();
@@ -1973,10 +1973,34 @@ export async function processDialogsResult(dialogsResult: any): Promise<{ dialog
         }
         return '';
     };
+    const requestedFolder = typeof opts?.folderId === 'number' ? opts.folderId : undefined;
+    const rawDialogs = Array.isArray(dialogsResult.dialogs) ? dialogsResult.dialogs : [];
+    let archiveFolder: any | null = null;
+    let lastRegularRaw: any = null;
+    let lastRegularPeer: any = null;
+    let lastRegularDate = 0;
     const dialogs: any[] = [];
-    for (const d of (dialogsResult.dialogs || [])) {
+    for (const d of rawDialogs) {
+        if (d?._ === 'dialogFolder') {
+            const sourceFolder = d.folder && typeof d.folder === 'object' ? d.folder : {};
+            const folderId = Number(sourceFolder.id ?? d.folder_id ?? 1) || 1;
+            const unreadMuted = Number(d.unread_muted_messages_count) || 0;
+            const unreadUnmuted = Number(d.unread_unmuted_messages_count) || 0;
+            const peersMuted = Number(d.unread_muted_peers_count) || 0;
+            const peersUnmuted = Number(d.unread_unmuted_peers_count) || 0;
+            archiveFolder = {
+                folderId,
+                ...(sourceFolder.title ? { title: String(sourceFolder.title) } : {}),
+                ...(d.top_message != null ? { topMessage: Number(d.top_message) || 0 } : {}),
+                unreadCount: Math.max(0, unreadMuted + unreadUnmuted),
+                unreadPeers: Math.max(0, peersMuted + peersUnmuted),
+            };
+            continue;
+        }
         const peer = peerInfo(d.peer);
         if (!peer) continue;
+        const dialogFolderId = Number(d.folder_id ?? requestedFolder ?? 0) || 0;
+        if (requestedFolder !== undefined && dialogFolderId !== requestedFolder) continue;
         const pid = String(d.peer?.user_id ?? d.peer?.chat_id ?? d.peer?.channel_id ?? '');
         const chatObj = d.peer?._ === 'peerChannel' ? chatsMap.get(pid) : undefined;
         const lastMsg = lastMsgMap.get(pid);
@@ -2014,9 +2038,32 @@ export async function processDialogsResult(dialogsResult: any): Promise<{ dialog
         if (peer.type === 'channel' && chatObj && (chatObj as any).forum) {
             (peer as any).forum = true;
         }
-        dialogs.push({ peer, topMessage: d.top_message, unreadCount: d.unread_count || 0, lastMsg: lastMsgText, lastMsgEntities, date: lastMsg?.date, readInboxMaxId: d.read_inbox_max_id, readOutboxMaxId: d.read_outbox_max_id, ...(peer.type === 'channel' && chatObj && (chatObj as any).forum ? { forum: true } : {}) });
+        dialogs.push({ peer, topMessage: d.top_message, unreadCount: d.unread_count || 0, lastMsg: lastMsgText, lastMsgEntities, date: lastMsg?.date, readInboxMaxId: d.read_inbox_max_id, readOutboxMaxId: d.read_outbox_max_id, ...(dialogFolderId ? { folderId: dialogFolderId } : {}), ...(peer.type === 'channel' && chatObj && (chatObj as any).forum ? { forum: true } : {}) });
+        lastRegularRaw = d;
+        lastRegularPeer = peer;
+        lastRegularDate = Number(lastMsg?.date) || 0;
     }
-    return { dialogs };
+    let nextOffset: { offsetId: number; offsetDate: number; offsetPeer: any } | null = null;
+    if (lastRegularRaw && lastRegularPeer) {
+        const rawPeer = lastRegularRaw.peer;
+        const rawId = String(rawPeer?.user_id ?? rawPeer?.chat_id ?? rawPeer?.channel_id ?? '');
+        let offsetPeer: any = { _: 'inputPeerEmpty' };
+        if (rawPeer?._ === 'peerUser') {
+            offsetPeer = { _: 'inputPeerUser', user_id: rawId, access_hash: String(usersMap.get(rawId)?.access_hash ?? 0) };
+        } else if (rawPeer?._ === 'peerChat') {
+            offsetPeer = { _: 'inputPeerChat', chat_id: rawId };
+        } else if (rawPeer?._ === 'peerChannel') {
+            offsetPeer = { _: 'inputPeerChannel', channel_id: rawId, access_hash: String(chatsMap.get(rawId)?.access_hash ?? 0) };
+        }
+        nextOffset = {
+            offsetId: Number(lastRegularRaw.top_message) || 0,
+            offsetDate: lastRegularDate,
+            offsetPeer,
+        };
+    }
+    const limit = Number(opts?.limit) || 100;
+    const hasMore = dialogs.length > 0 && rawDialogs.length >= limit;
+    return { dialogs, archiveFolder, hasMore, nextOffset: hasMore ? nextOffset : null };
 }
 
 let resolveReadLoopEnd: (() => void) | null = null;

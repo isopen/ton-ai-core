@@ -1,11 +1,11 @@
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
-import { tpl } from '@ton-ai/gram-lang';
+import { tpl, S } from '@ton-ai/gram-lang';
 import { buildPeerBlurThumb, requestPhoto, storiesFromAllStories } from '@ton-ai/gram-ui';
-import type { Dialog, Message, PeerInfo, PeerStories, SelectedTopic } from '@ton-ai/gram-ui';
+import type { Dialog, Message, PeerInfo, PeerStories, SelectedTopic, ArchiveFolder } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel, dbGetMany, dbKeys } from '@/utils/db';
 import { MESSAGE_CACHE_PREFIX, DIALOG_CACHE_KEY, STORIES_CACHE_KEY, EMOJI_PACK_MAP_KEY, ORPHANED_KEY, ORPHAN_MAX, ORPHAN_TTL_MS } from './gram-constants';
 import { maxPositiveHistoryId, trimHistoryMessages, HISTORY_MAX_CACHED_PEERS } from './gram-history';
-import type { GramState } from './gram-state';
+import type { DialogNextOffset, GramState } from './gram-state';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
 
 const log = getLogger('gram-browser');
@@ -148,18 +148,232 @@ export async function loadMessageCache(s: GramState) {
   }
 }
 
+export const ARCHIVE_FOLDER_ID = 1;
+export const ARCHIVE_PAGE_LIMIT = 100;
+
+export function dialogPeerKeyOf(d: Dialog): string {
+  return d?.peer ? `${d.peer.type}_${d.peer.id}` : '';
+}
+
+export function dialogFolderOf(d: Dialog | null | undefined): number {
+  return Number(d?.folderId) === ARCHIVE_FOLDER_ID ? ARCHIVE_FOLDER_ID : 0;
+}
+
+export function findDialogEntry(s: GramState, peerKey: string): { dialog: Dialog; folderId: number } | null {
+  const main = s.dialogsRef?.current || [];
+  const mainDialog = main.find(d => dialogPeerKeyOf(d) === peerKey);
+  if (mainDialog) return { dialog: mainDialog, folderId: 0 };
+  const archived = s.archivedDialogsRef?.current || [];
+  const archivedDialog = archived.find(d => dialogPeerKeyOf(d) === peerKey);
+  if (archivedDialog) return { dialog: archivedDialog, folderId: ARCHIVE_FOLDER_ID };
+  return null;
+}
+
+export function findDialog(s: GramState, peerKey: string): Dialog | undefined {
+  return findDialogEntry(s, peerKey)?.dialog;
+}
+
+export function sortDialogsByDate(list: Dialog[]): Dialog[] {
+  return [...list].sort((a, b) => (b.date || 0) - (a.date || 0));
+}
+
+export function setArchiveFolderState(s: GramState, folder: ArchiveFolder | null): void {
+  if (s.archiveFolderRef) s.archiveFolderRef.current = folder;
+  s.tgui.current?.dispatch?.({ type: 'SET_ARCHIVE_FOLDER', folder });
+}
+
+export function pushDialogLists(s: GramState): void {
+  const main = [...(s.dialogsRef?.current || [])];
+  const archived = [...(s.archivedDialogsRef?.current || [])];
+  s.tgui.current?.setDialogs?.(main);
+  s.tgui.current?.setArchivedDialogs?.(archived);
+}
+
+export function adjustArchiveUnread(s: GramState, deltaMessages: number, deltaPeers = 0): void {
+  const folder = s.archiveFolderRef?.current;
+  if (!folder) return;
+  const nextUnread = Math.max(0, (Number(folder.unreadCount) || 0) + deltaMessages);
+  const nextPeers = folder.unreadPeers != null || deltaPeers !== 0
+    ? Math.max(0, (Number(folder.unreadPeers) || 0) + deltaPeers)
+    : undefined;
+  setArchiveFolderState(s, {
+    ...folder,
+    unreadCount: nextUnread,
+    ...(nextPeers !== undefined ? { unreadPeers: nextPeers } : {}),
+  });
+}
+
+export function persistDialogsCache(s: GramState, stripAvatars = false): void {
+  if (isNoDialogsCache()) {
+    log.info('[dialog-cache] disabled via gram-debug (noDialogsCache) - skip SAVE');
+    return;
+  }
+  const clean = (list: Dialog[]) => stripAvatars
+    ? list.map(d => d.peer?.avatarUrl ? { ...d, peer: { ...d.peer, avatarUrl: undefined } } : d)
+    : list;
+  const snapshot = {
+    dialogs: clean(s.dialogsRef?.current || []),
+    archivedDialogs: clean(s.archivedDialogsRef?.current || []),
+    archiveFolder: s.archiveFolderRef?.current ?? null,
+    archiveLoaded: s.archiveLoadedRef?.current === true,
+    archiveNextOffset: s.archiveNextOffsetRef?.current ?? null,
+  };
+  dbSet(DIALOG_CACHE_KEY, snapshot).catch((e: any) => log.error('[dialog-cache] SAVE error', e?.message));
+}
+
+export function patchDialogByPeer(s: GramState, peerKey: string, patch: (d: Dialog) => Dialog): Dialog | null {
+  const entry = findDialogEntry(s, peerKey);
+  if (!entry) return null;
+  const prevUnread = Number(entry.dialog.unreadCount) || 0;
+  let patched: Dialog | null = null;
+  const apply = (list: Dialog[]): Dialog[] => list.map(d => {
+    if (dialogPeerKeyOf(d) !== peerKey) return d;
+    const next = patch(d);
+    patched = next;
+    return next;
+  });
+  s.dialogsRef.current = apply(s.dialogsRef?.current || []);
+  if (s.archivedDialogsRef) s.archivedDialogsRef.current = apply(s.archivedDialogsRef.current || []);
+  if (patched && entry.folderId === ARCHIVE_FOLDER_ID) {
+    const nextUnread = Number((patched as Dialog).unreadCount) || 0;
+    if (nextUnread !== prevUnread) {
+      adjustArchiveUnread(s, nextUnread - prevUnread, (nextUnread > 0 ? 1 : 0) - (prevUnread > 0 ? 1 : 0));
+    }
+  }
+  pushDialogLists(s);
+  return patched;
+}
+
+export function moveDialogFolderLocal(
+  s: GramState,
+  peerKey: string,
+  targetFolder: number,
+  opts?: { archiveFolder?: ArchiveFolder | null },
+): { dialog: Dialog; prevFolder: number; changed: boolean } | null {
+  const entry = findDialogEntry(s, peerKey);
+  if (!entry) return null;
+  const target = targetFolder === ARCHIVE_FOLDER_ID ? ARCHIVE_FOLDER_ID : 0;
+  const prevFolder = entry.folderId;
+  if (prevFolder === target) {
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'archiveFolder')) {
+      setArchiveFolderState(s, opts.archiveFolder ?? null);
+      pushDialogLists(s);
+    }
+    return { dialog: entry.dialog, prevFolder, changed: false };
+  }
+  const moved: Dialog = { ...entry.dialog, folderId: target };
+  const main = [...(s.dialogsRef?.current || [])];
+  const archived = [...(s.archivedDialogsRef?.current || [])];
+  if (prevFolder === 0) {
+    const nextMain = main.filter(d => dialogPeerKeyOf(d) !== peerKey);
+    const nextArchived = [...archived.filter(d => dialogPeerKeyOf(d) !== peerKey), moved];
+    main.splice(0, main.length, ...sortDialogsByDate(nextMain));
+    archived.splice(0, archived.length, ...sortDialogsByDate(nextArchived));
+  } else {
+    const nextMain = [...main.filter(d => dialogPeerKeyOf(d) !== peerKey), moved];
+    const nextArchived = archived.filter(d => dialogPeerKeyOf(d) !== peerKey);
+    main.splice(0, main.length, ...sortDialogsByDate(nextMain));
+    archived.splice(0, archived.length, ...sortDialogsByDate(nextArchived));
+  }
+  s.dialogsRef.current = main;
+  if (s.archivedDialogsRef) s.archivedDialogsRef.current = archived;
+  let folder = s.archiveFolderRef?.current ?? null;
+  if (opts && Object.prototype.hasOwnProperty.call(opts, 'archiveFolder')) {
+    folder = opts.archiveFolder ?? null;
+  } else {
+    const unread = Math.max(0, Number(entry.dialog.unreadCount) || 0);
+    const peerUnread = unread > 0 ? 1 : 0;
+    if (target === ARCHIVE_FOLDER_ID) {
+      if (folder) {
+        const nextPeers = folder.unreadPeers == null ? undefined : Math.max(0, folder.unreadPeers + peerUnread);
+        folder = {
+          ...folder,
+          unreadCount: Math.max(0, (Number(folder.unreadCount) || 0) + unread),
+          ...(nextPeers !== undefined ? { unreadPeers: nextPeers } : {}),
+        };
+      }
+    } else if (folder) {
+      const nextUnread = Math.max(0, (Number(folder.unreadCount) || 0) - unread);
+      const nextPeers = folder.unreadPeers == null ? undefined : Math.max(0, folder.unreadPeers - peerUnread);
+      const remainingArchived = s.archivedDialogsRef?.current?.length || 0;
+      const loaded = s.archiveLoadedRef?.current === true;
+      const noMore = !s.archiveNextOffsetRef?.current;
+      folder = remainingArchived === 0 && loaded && noMore
+        ? null
+        : { ...folder, unreadCount: nextUnread, ...(nextPeers !== undefined ? { unreadPeers: nextPeers } : {}) };
+    }
+  }
+  pushDialogLists(s);
+  setArchiveFolderState(s, folder);
+  persistDialogsCache(s);
+  return { dialog: moved, prevFolder, changed: true };
+}
+
+function rawPeerKey(peer: any): string {
+  if (!peer || typeof peer !== 'object') return '';
+  const id = String(peer.user_id ?? peer.chat_id ?? peer.channel_id ?? '');
+  if (!id) return '';
+  if (peer._ === 'peerUser') return `user_${id}`;
+  if (peer._ === 'peerChat') return `chat_${id}`;
+  if (peer._ === 'peerChannel') return `channel_${id}`;
+  return '';
+}
+
+export function applyFolderPeersUpdate(s: GramState, upd: any): number {
+  if (!upd || upd._ !== 'updateFolderPeers' || !Array.isArray(upd.folder_peers)) return 0;
+  let moved = 0;
+  for (const fp of upd.folder_peers) {
+    const peerKey = rawPeerKey(fp?.peer);
+    if (!peerKey) continue;
+    const target = Number(fp?.folder_id) === ARCHIVE_FOLDER_ID ? ARCHIVE_FOLDER_ID : 0;
+    const res = moveDialogFolderLocal(s, peerKey, target);
+    if (res?.changed) {
+      addOrphanedDialog(s, peerKey, res.dialog);
+      moved++;
+    }
+  }
+  return moved;
+}
+
+export function resetDialogsState(s: GramState, opts?: { clearCache?: boolean }): void {
+  if (s.dialogsRef) s.dialogsRef.current = [];
+  if (s.archivedDialogsRef) s.archivedDialogsRef.current = [];
+  if (s.archiveFolderRef) s.archiveFolderRef.current = null;
+  if (s.archiveLoadedRef) s.archiveLoadedRef.current = false;
+  if (s.archiveNextOffsetRef) s.archiveNextOffsetRef.current = null;
+  if (s.archiveFetchRef) s.archiveFetchRef.current = null;
+  if (s.archivePendingRef) s.archivePendingRef.current.clear();
+  if (s.archiveMoveSeqRef) s.archiveMoveSeqRef.current.clear();
+  if (s.dialogsLoadedRef) s.dialogsLoadedRef.current = false;
+  if (s.orphanedDialogsRef) s.orphanedDialogsRef.current.clear();
+  const ui = s.tgui.current;
+  ui?.setDialogs?.([]);
+  ui?.setArchivedDialogs?.([]);
+  ui?.dispatch?.({ type: 'SET_ARCHIVE_FOLDER', folder: null });
+  ui?.dispatch?.({ type: 'SET_ARCHIVE_OPEN', open: false });
+  ui?.dispatch?.({ type: 'SET_ARCHIVE_LOADED', loaded: false });
+  ui?.dispatch?.({ type: 'SET_ARCHIVE_LOADING', loading: false });
+  ui?.dispatch?.({ type: 'SET_ARCHIVE_HAS_MORE', hasMore: false });
+  if (opts?.clearCache) {
+    dbDel(DIALOG_CACHE_KEY).catch(() => {});
+    dbDel(ORPHANED_KEY).catch(() => {});
+  }
+}
+
 export function dispatchAvatarDownload(peerType: string, peerId: string, photo: any) {
   if (!photo || !photo.photo_id || typeof window === 'undefined') return;
   requestPhoto(photo, `avatar_${peerType}_${peerId}`, { sizeType: 'm', tag: 'Avatar' });
 }
 
 export function setDialogsFromServer(s: GramState, raw: any) {
-  const dialogs = raw.dialogs || raw;
-  const merged = mergeOrphanedDialogs(s, dialogs);
+  const isProcessed = !!raw && !Array.isArray(raw) && typeof raw === 'object' && 'dialogs' in raw;
+  const dialogs = isProcessed ? (raw.dialogs || []) : (raw?.dialogs || raw);
+  const mainSource = (Array.isArray(dialogs) ? dialogs : []).filter((d: any) => dialogFolderOf(d) !== ARCHIVE_FOLDER_ID);
+  const merged = mergeOrphanedDialogs(s, mainSource, 0);
 
   const prevAvatars = new Map<string, { avatarUrl: string; photoId: string }>();
-  for (const d of s.dialogsRef.current) {
-    const key = `${d.peer.type}_${d.peer.id}`;
+  for (const d of [...(s.dialogsRef.current || []), ...(s.archivedDialogsRef?.current || [])]) {
+    const key = dialogPeerKeyOf(d);
     if (d.peer.avatarUrl) {
       prevAvatars.set(key, { avatarUrl: d.peer.avatarUrl, photoId: String(d.peer.photo?.photo_id ?? '') });
     }
@@ -169,7 +383,7 @@ export function setDialogsFromServer(s: GramState, raw: any) {
     if (d.peer?.photo && !d.peer.blurUrl) {
       d.peer.blurUrl = buildPeerBlurThumb(d.peer.photo) || undefined;
     }
-    const key = `${d.peer.type}_${d.peer.id}`;
+    const key = dialogPeerKeyOf(d);
     const prev = prevAvatars.get(key);
     if (prev && prev.avatarUrl && String(d.peer.photo?.photo_id ?? '') === prev.photoId) {
       d.peer.avatarUrl = prev.avatarUrl;
@@ -177,7 +391,7 @@ export function setDialogsFromServer(s: GramState, raw: any) {
   }
 
   for (const d of merged) {
-    const peerKey = `${d.peer.type}_${d.peer.id}`;
+    const peerKey = dialogPeerKeyOf(d);
     const cached = s.messagesCache.current.get(peerKey);
     if (Array.isArray(cached) && cached.length > 0 && typeof d.topMessage === 'number' && d.topMessage > 0) {
       const maxCached = Math.max(...cached.map(m => Number(m.id) || 0));
@@ -191,15 +405,120 @@ export function setDialogsFromServer(s: GramState, raw: any) {
   s.dialogsRef.current = merged;
   s.dialogsLoadedRef.current = true;
   s.tgui.current!.setDialogs(merged);
-  void fetchStories(s);
-  if (isNoDialogsCache()) {
-    log.info('[dialog-cache] disabled via gram-debug (noDialogsCache) - skip SAVE');
-  } else {
-    dbSet(DIALOG_CACHE_KEY, merged).catch((e: any) => log.error('[dialog-cache] SAVE error', e?.message));
+  if (isProcessed && Object.prototype.hasOwnProperty.call(raw, 'archiveFolder')) {
+    const folder = raw.archiveFolder || null;
+    if (folder) {
+      setArchiveFolderState(s, folder);
+    } else {
+      const pendingArchive = (s.archivedDialogsRef?.current || [])
+        .filter(d => s.archivePendingRef?.current.get(dialogPeerKeyOf(d)) === ARCHIVE_FOLDER_ID);
+      if (pendingArchive.length > 0) {
+        if (s.archivedDialogsRef) s.archivedDialogsRef.current = pendingArchive;
+        const unread = pendingArchive.reduce((sum, d) => sum + (Number(d.unreadCount) || 0), 0);
+        setArchiveFolderState(s, s.archiveFolderRef?.current ?? {
+          folderId: ARCHIVE_FOLDER_ID,
+          unreadCount: unread,
+          unreadPeers: pendingArchive.filter(d => (Number(d.unreadCount) || 0) > 0).length,
+        });
+        s.tgui.current?.setArchivedDialogs?.(pendingArchive);
+      } else {
+        s.archiveLoadedRef.current = false;
+        if (s.archiveNextOffsetRef) s.archiveNextOffsetRef.current = null;
+        setArchiveFolderState(s, null);
+        s.tgui.current?.dispatch?.({ type: 'SET_ARCHIVE_LOADED', loaded: false });
+        s.tgui.current?.dispatch?.({ type: 'SET_ARCHIVE_HAS_MORE', hasMore: false });
+        if (s.tgService?.current) void loadArchiveDialogs(s, false);
+      }
+    }
   }
+  void fetchStories(s);
+  persistDialogsCache(s);
   for (const d of merged) {
     if (d.peer?.photo?.photo_id && !d.peer.avatarUrl) dispatchAvatarDownload(d.peer.type, d.peer.id, d.peer.photo);
   }
+}
+
+export async function loadArchiveDialogs(s: GramState, more = false): Promise<void> {
+  const svc = s.tgService.current;
+  const tgui = s.tgui.current;
+  if (!svc || !tgui) return;
+  if (s.archiveFetchRef?.current) return s.archiveFetchRef.current;
+  if (!more && s.archiveLoadedRef?.current) return;
+  if (more && !s.archiveNextOffsetRef?.current) return;
+  let task: Promise<void> | null = null;
+  task = (async () => {
+    tgui.dispatch?.({ type: 'SET_ARCHIVE_LOADING', loading: true });
+    try {
+      const offset = more ? s.archiveNextOffsetRef?.current : null;
+      if (more && !offset) return;
+      const resp = await svc.fetchDialogs({
+        folderId: ARCHIVE_FOLDER_ID,
+        limit: ARCHIVE_PAGE_LIMIT,
+        offsetId: offset?.offsetId || 0,
+        offsetDate: offset?.offsetDate || 0,
+        offsetPeer: offset?.offsetPeer,
+      });
+      if (s.tgService.current !== svc) return;
+      const rawList = Array.isArray(resp) ? resp : (Array.isArray(resp?.dialogs) ? resp.dialogs : []);
+      const fetched: Dialog[] = rawList
+        .filter((d: any) => d?.peer?.type && d?.peer?.id)
+        .map((d: any) => ({ ...d, folderId: ARCHIVE_FOLDER_ID }));
+      const existing = s.archivedDialogsRef?.current || [];
+      const prevAvatars = new Map<string, { avatarUrl: string; photoId: string }>();
+      for (const d of existing) {
+        if (d.peer?.avatarUrl) prevAvatars.set(dialogPeerKeyOf(d), { avatarUrl: d.peer.avatarUrl, photoId: String(d.peer.photo?.photo_id ?? '') });
+      }
+      for (const d of fetched) {
+        if (d.peer?.photo && !d.peer.blurUrl) d.peer.blurUrl = buildPeerBlurThumb(d.peer.photo) || undefined;
+        const key = dialogPeerKeyOf(d);
+        const prev = prevAvatars.get(key);
+        if (prev && prev.avatarUrl && String(d.peer.photo?.photo_id ?? '') === prev.photoId) d.peer.avatarUrl = prev.avatarUrl;
+      }
+      let next: Dialog[];
+      if (more) {
+        const known = new Set(existing.map(dialogPeerKeyOf));
+        next = [...existing, ...fetched.filter(d => !known.has(dialogPeerKeyOf(d)))];
+      } else {
+        const fetchedKeys = new Set(fetched.map(dialogPeerKeyOf));
+        const pending = s.archivePendingRef?.current || new Map<string, number>();
+        const pendingUnarchive = new Set([...pending.entries()].filter(([, target]) => target === 0).map(([key]) => key));
+        const pendingArchive = existing.filter(d => !fetchedKeys.has(dialogPeerKeyOf(d)) && pending.get(dialogPeerKeyOf(d)) === ARCHIVE_FOLDER_ID);
+        next = [...fetched.filter(d => !pendingUnarchive.has(dialogPeerKeyOf(d))), ...pendingArchive];
+      }
+      next = sortDialogsByDate(next);
+      if (!more && resp && !Array.isArray(resp) && resp.archiveFolder) {
+        setArchiveFolderState(s, resp.archiveFolder);
+      } else if (next.length > 0 && !s.archiveFolderRef?.current) {
+        const unread = next.reduce((sum, d) => sum + (Number(d.unreadCount) || 0), 0);
+        setArchiveFolderState(s, {
+          folderId: ARCHIVE_FOLDER_ID,
+          unreadCount: unread,
+          unreadPeers: next.filter(d => (Number(d.unreadCount) || 0) > 0).length,
+        });
+      } else if (!more && next.length === 0 && !(resp && !Array.isArray(resp) && resp.archiveFolder)) {
+        setArchiveFolderState(s, null);
+      }
+      s.archivedDialogsRef.current = next;
+      s.archiveLoadedRef.current = true;
+      const nextOffset = resp && typeof resp === 'object' && !Array.isArray(resp) ? (resp.nextOffset ?? null) : null;
+      if (s.archiveNextOffsetRef) s.archiveNextOffsetRef.current = nextOffset;
+      tgui.setArchivedDialogs?.(next);
+      tgui.dispatch?.({ type: 'SET_ARCHIVE_LOADED', loaded: true });
+      tgui.dispatch?.({ type: 'SET_ARCHIVE_HAS_MORE', hasMore: !!nextOffset });
+      for (const d of fetched) {
+        if (d.peer?.photo?.photo_id && !d.peer.avatarUrl) dispatchAvatarDownload(d.peer.type, d.peer.id, d.peer.photo);
+      }
+      persistDialogsCache(s);
+    } catch (e: any) {
+      log.warn('[archive] fetch failed more=' + more + ' err=' + (e?.message || e));
+      addLog(s, tpl(S.LOG_GET_DIALOGS_ERROR, { error: String(e?.message || e) }));
+    } finally {
+      tgui.dispatch?.({ type: 'SET_ARCHIVE_LOADING', loading: false });
+      if (s.archiveFetchRef && s.archiveFetchRef.current === task) s.archiveFetchRef.current = null;
+    }
+  })();
+  if (s.archiveFetchRef) s.archiveFetchRef.current = task;
+  return task;
 }
 
 const STORIES_SNAPSHOT_MAX_PEERS = 100;
@@ -495,37 +814,52 @@ async function hydratePeerAvatarsFromCache(peers: AvatarPeerLike[]): Promise<Arr
 export async function loadCachedDialogs(s: GramState) {
   if (s.dialogsLoadedRef.current) { log.info('[cache] loadCachedDialogs skipped - already loaded'); return; }
   if (isNoDialogsCache()) { log.info('[cache] loadCachedDialogs skipped - noDialogsCache (always from Telegram)'); return; }
-  const cached = await dbGet<Dialog[]>(DIALOG_CACHE_KEY);
-  if (!cached) { log.info('[cache] loadCachedDialogs - no cached dialogs'); return; }
+  const raw = await dbGet<any>(DIALOG_CACHE_KEY);
+  const snapshot = Array.isArray(raw) ? { dialogs: raw } : raw;
+  const cachedMainRaw = Array.isArray(snapshot?.dialogs) ? snapshot.dialogs : [];
+  const cachedArchivedRaw = Array.isArray(snapshot?.archivedDialogs) ? snapshot.archivedDialogs : [];
+  if (!Array.isArray(snapshot?.dialogs) && cachedArchivedRaw.length === 0) {
+    log.info('[cache] loadCachedDialogs - no cached dialogs');
+    return;
+  }
+  if (cachedMainRaw.length === 0 && cachedArchivedRaw.length === 0) return;
   try {
-    if (cached.length > 0) {
-      const merged = mergeOrphanedDialogs(s, cached);
-      if (s.dialogsLoadedRef.current) { log.info('[cache] loadCachedDialogs skipped - race'); return; }
-      for (const d of merged) {
-        if (d.peer?.photo && !d.peer.blurUrl) {
-          d.peer.blurUrl = buildPeerBlurThumb(d.peer.photo) || undefined;
-        }
+    const cachedMain = cachedMainRaw.filter((d: any) => dialogFolderOf(d) !== ARCHIVE_FOLDER_ID);
+    const merged = mergeOrphanedDialogs(s, cachedMain, 0);
+    const archivedMerged = mergeOrphanedDialogs(s, cachedArchivedRaw.filter((d: any) => d?.peer?.type && d?.peer?.id), ARCHIVE_FOLDER_ID);
+    if (s.dialogsLoadedRef.current) { log.info('[cache] loadCachedDialogs skipped - race'); return; }
+    for (const d of [...merged, ...archivedMerged]) {
+      if (d.peer?.photo && !d.peer.blurUrl) {
+        d.peer.blurUrl = buildPeerBlurThumb(d.peer.photo) || undefined;
       }
-      let hydrated = 0;
-      try {
-        const hydratedPeers = await hydratePeerAvatarsFromCache(merged.map(d => d.peer));
-        for (const peer of hydratedPeers) {
-          hydrated++;
-          s.tgui.current?.dispatch({
-            type: 'UPDATE_DIALOG_AVATAR',
-            peerType: peer.type,
-            peerId: peer.id,
-            url: peer.avatarUrl,
-            cacheSource: 'persisted',
-          });
-        }
-      } catch (e: any) {
-        log.warn('[dialog-cache] avatar hydrate failed: ' + (e?.message || e));
-      }
-      log.info(`[cache] loadCachedDialogs: ${merged.length} dialogs, avatars hydrated=${hydrated}`);
-      s.dialogsRef.current = merged;
-      s.tgui.current?.setDialogs(merged);
     }
+    let hydrated = 0;
+    try {
+      const hydratedPeers = await hydratePeerAvatarsFromCache([...merged, ...archivedMerged].map(d => d.peer));
+      for (const peer of hydratedPeers) {
+        hydrated++;
+        s.tgui.current?.dispatch({
+          type: 'UPDATE_DIALOG_AVATAR',
+          peerType: peer.type,
+          peerId: peer.id,
+          url: peer.avatarUrl,
+          cacheSource: 'persisted',
+        });
+      }
+    } catch (e: any) {
+      log.warn('[dialog-cache] avatar hydrate failed: ' + (e?.message || e));
+    }
+    log.info(`[cache] loadCachedDialogs: ${merged.length} dialogs, archived=${archivedMerged.length}, avatars hydrated=${hydrated}`);
+    s.dialogsRef.current = merged;
+    if (s.archivedDialogsRef) s.archivedDialogsRef.current = archivedMerged;
+    s.tgui.current?.setDialogs(merged);
+    s.tgui.current?.setArchivedDialogs?.(archivedMerged);
+    setArchiveFolderState(s, snapshot?.archiveFolder ?? null);
+    if (s.archiveLoadedRef) s.archiveLoadedRef.current = snapshot?.archiveLoaded === true;
+    if (s.archiveNextOffsetRef) s.archiveNextOffsetRef.current = snapshot?.archiveNextOffset ?? null;
+    s.tgui.current?.dispatch?.({ type: 'SET_ARCHIVE_LOADED', loaded: snapshot?.archiveLoaded === true });
+    s.tgui.current?.dispatch?.({ type: 'SET_ARCHIVE_HAS_MORE', hasMore: !!snapshot?.archiveNextOffset });
+    s.tgui.current?.dispatch?.({ type: 'SET_ARCHIVE_OPEN', open: false });
   } catch (e: any) {
     log.error('[dialog-cache] LOAD error', e?.message);
     await dbDel(DIALOG_CACHE_KEY);
@@ -547,8 +881,9 @@ export function scheduleDialogsFlush(s: GramState) {
   if (s.dialogsFlushRef.current !== null) cancelAnimationFrame(s.dialogsFlushRef.current);
   s.dialogsFlushRef.current = requestAnimationFrame(() => {
     s.dialogsFlushRef.current = null;
-    s.dialogsRef.current = [...s.dialogsRef.current].sort((a, b) => (b.date || 0) - (a.date || 0));
-    s.tgui.current?.setDialogs([...s.dialogsRef.current]);
+    s.dialogsRef.current = sortDialogsByDate(s.dialogsRef.current || []);
+    if (s.archivedDialogsRef) s.archivedDialogsRef.current = sortDialogsByDate(s.archivedDialogsRef.current || []);
+    pushDialogLists(s);
   });
 }
 
@@ -680,11 +1015,10 @@ export function applyReadReceipt(s: GramState, peerKey: string, maxId: number) {
   const prevMax = s.readInboxMap.current.get(peerKey) || 0;
   if (maxId <= prevMax) return;
   s.readInboxMap.current.set(peerKey, maxId);
-  const d = s.dialogsRef.current.find(d => {
-    const k = `${d.peer.type}_${d.peer.id}`;
-    return k === peerKey;
-  });
-  if (d) {
+  const entry = findDialogEntry(s, peerKey);
+  if (entry) {
+    const d = entry.dialog;
+    const prevUnread = Number(d.unreadCount) || 0;
     d.readInboxMaxId = maxId;
     const cached = s.messagesCache.current.get(peerKey);
     if (Array.isArray(cached)) {
@@ -693,6 +1027,12 @@ export function applyReadReceipt(s: GramState, peerKey: string, maxId: number) {
       if (top <= 0 || maxCached <= 0 || maxCached >= top) {
         const remaining = cached.filter(m => !m.out && m.id > maxId).length;
         d.unreadCount = Math.max(0, remaining);
+      }
+    }
+    if (entry.folderId === ARCHIVE_FOLDER_ID) {
+      const nextUnread = Number(d.unreadCount) || 0;
+      if (nextUnread !== prevUnread) {
+        adjustArchiveUnread(s, nextUnread - prevUnread, (nextUnread > 0 ? 1 : 0) - (prevUnread > 0 ? 1 : 0));
       }
     }
     scheduleDialogsFlush(s);
@@ -768,8 +1108,11 @@ export function removeOrphanedDialog(s: GramState, key: string) {
   if (s.orphanedDialogsRef.current.delete(key)) persistOrphanedDialogs(s);
 }
 
-function mergeOrphanedDialogs(s: GramState, serverDialogs: Dialog[]): Dialog[] {
-  const merged = [...serverDialogs].filter(d => d?.peer?.type && d?.peer?.id);
+function mergeOrphanedDialogs(s: GramState, serverDialogs: Dialog[], folderId = 0): Dialog[] {
+  const targetFolder = folderId === ARCHIVE_FOLDER_ID ? ARCHIVE_FOLDER_ID : 0;
+  const merged = [...serverDialogs]
+    .filter(d => d?.peer?.type && d?.peer?.id)
+    .map(d => targetFolder === ARCHIVE_FOLDER_ID ? { ...d, folderId: ARCHIVE_FOLDER_ID } : d);
   const existingKeys = new Set(merged.map(d => `${d.peer.type}_${d.peer.id}`));
   let pruned = false;
   for (const [key, v] of s.orphanedDialogsRef.current.entries()) {
@@ -780,8 +1123,9 @@ function mergeOrphanedDialogs(s: GramState, serverDialogs: Dialog[]): Dialog[] {
     }
     const dialog = v?.dialog;
     if (!dialog) continue;
+    if (dialogFolderOf(dialog) !== targetFolder) continue;
     const peer = dialog.peer?.avatarUrl ? { ...dialog.peer, avatarUrl: undefined } : dialog.peer;
-    merged.push({ ...dialog, peer });
+    merged.push({ ...dialog, peer, ...(targetFolder === ARCHIVE_FOLDER_ID ? { folderId: ARCHIVE_FOLDER_ID } : {}) });
   }
   if (pruned) persistOrphanedDialogs(s);
   merged.sort((a, b) => (b.date || 0) - (a.date || 0));

@@ -7,13 +7,13 @@ import { dbGet, dbSet, dbDel, dbKeys, dbClearCacheKeepSession, dbDeleteAvatarByO
 import { GramMediaRouter } from '@ton-ai/gram-media';
 import type { MediaMessageLike } from '@ton-ai/gram-media';
 import type { GramState } from './gram-state';
-import { ANIM_SET_CACHE_KEY, DIALOG_CACHE_KEY, EMOJI_PACK_MAP_KEY } from './gram-constants';
+import { ANIM_SET_CACHE_KEY, EMOJI_PACK_MAP_KEY } from './gram-constants';
 import { AUTH_PRESERVE_KEYS } from './gram-auth';
 import { API_CREDS_PRESERVE_KEYS } from '@/utils/api-creds';
 import { fetchCachedCountries, fetchLangOptions } from './gram-lang';
 import type { Message } from '@ton-ai/gram-ui';
 import { requestDocument, getEmojiAlt } from '@ton-ai/gram-ui';
-import { applyUpdateMessagePoll } from './gram-utils';
+import { applyUpdateMessagePoll, persistDialogsCache, resetDialogsState } from './gram-utils';
 import { collectViewportEmoticons, extractEmoticons } from './gram-history';
 import { recoverUpdateGap } from './gram-updates';
 import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
@@ -536,6 +536,7 @@ export function setupEventListeners(s: GramState): void {
   const onAuthInvalidated = () => {
     const wasDialogs = s.tgui.current?.state?.page === 'dialogs';
     const curStep = s.tgui.current?.state?.authStep;
+    resetDialogsState(s);
     s.tgui.current?.setConnectionStatus('disconnected');
     s.tgui.current?.setPage('auth');
     if (curStep !== 'qr_login' && wasDialogs) {
@@ -850,11 +851,14 @@ export function setupEventListeners(s: GramState): void {
               ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
               : d
           );
-          if (!isNoDialogsCache()) {
-            dbSet(DIALOG_CACHE_KEY, s.dialogsRef.current.map(d =>
-              d.peer.avatarUrl ? { ...d, peer: { ...d.peer, avatarUrl: undefined } } : d
-            )).catch(() => {});
+          if (s.archivedDialogsRef) {
+            s.archivedDialogsRef.current = s.archivedDialogsRef.current.map(d =>
+              d.peer.id === peerId && d.peer.type === peerType
+                ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
+                : d
+            );
           }
+          persistDialogsCache(s, true);
         }
       }
       s.tgui.current?.dispatch(action);

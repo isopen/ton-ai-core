@@ -116,8 +116,8 @@ export class TelegramWorkerClient {
         return this.client.requestPhotoDownload(photo, sizeType, messageId, priority);
     }
 
-    async getDialogs(limit = 100): Promise<any> {
-        return this.client.getDialogs(limit);
+    async getDialogs(limitOrOpts: number | { limit?: number; folderId?: number; offsetId?: number; offsetDate?: number; offsetPeer?: any } = 100, folderId = 0): Promise<any> {
+        return this.client.getDialogs(limitOrOpts, folderId);
     }
 
     async getAllStories(params?: { next?: boolean; state?: string; hidden?: boolean }): Promise<any> {

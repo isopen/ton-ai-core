@@ -1,5 +1,11 @@
 import type { WorkerTelegramService } from '@/utils/worker-telegram-service';
-import type { TelegramUI, PeerInfo, Dialog, Message, SelectedTopic, ForumTopic } from '@ton-ai/gram-ui';
+import type { TelegramUI, PeerInfo, Dialog, ArchiveFolder, Message, SelectedTopic, ForumTopic } from '@ton-ai/gram-ui';
+
+export interface DialogNextOffset {
+  offsetId: number;
+  offsetDate: number;
+  offsetPeer: any;
+}
 
 export interface GramState {
   sessionIdRef: { current: string };
@@ -12,6 +18,13 @@ export interface GramState {
   scrollRestoreRef: { current: Map<string, number> };
   messagesCache: { current: Map<string, Message[]> };
   dialogsRef: { current: Dialog[] };
+  archivedDialogsRef: { current: Dialog[] };
+  archiveFolderRef: { current: ArchiveFolder | null };
+  archiveLoadedRef: { current: boolean };
+  archiveNextOffsetRef: { current: DialogNextOffset | null };
+  archiveFetchRef: { current: Promise<void> | null };
+  archivePendingRef: { current: Map<string, number> };
+  archiveMoveSeqRef: { current: Map<string, number> };
   storiesFetchRef: { current: { inFlight: boolean; lastAt: number; pendingForce?: boolean; pendingTimer?: ReturnType<typeof setTimeout> | null } };
   storyMediaUrlsRef: { current: Map<string, string> };
   dialogsLoadedRef: { current: boolean };
@@ -53,6 +66,13 @@ export function createGramState(): GramState {
     scrollRestoreRef: { current: new Map() },
     messagesCache: { current: new Map() },
     dialogsRef: { current: [] },
+    archivedDialogsRef: { current: [] },
+    archiveFolderRef: { current: null },
+    archiveLoadedRef: { current: false },
+    archiveNextOffsetRef: { current: null },
+    archiveFetchRef: { current: null },
+    archivePendingRef: { current: new Map() },
+    archiveMoveSeqRef: { current: new Map() },
     storiesFetchRef: { current: { inFlight: false, lastAt: 0 } },
     storyMediaUrlsRef: { current: new Map() },
     dialogsLoadedRef: { current: false },

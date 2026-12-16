@@ -25,6 +25,14 @@ export interface TelegramServiceConfig {
     onLog?: (msg: string) => void;
 }
 
+export interface FetchDialogsOptions {
+    folderId?: number;
+    limit?: number;
+    offsetId?: number;
+    offsetDate?: number;
+    offsetPeer?: any;
+}
+
 export class TelegramService {
     protected config: TelegramServiceConfig;
     authenticated = false;
@@ -108,9 +116,16 @@ export class TelegramService {
         return data;
     }
 
-    async fetchDialogs(): Promise<any> {
-        this.config.onLog?.('→ messages.getDialogs');
-        const r = await this.rpcPostRaw('/api/telegram/dialogs', {});
+    async fetchDialogs(opts: FetchDialogsOptions = {}): Promise<any> {
+        const folderId = Number(opts.folderId) || 0;
+        this.config.onLog?.('→ messages.getDialogs folder=' + folderId);
+        const body: Record<string, any> = {};
+        if (folderId > 0) body.folderId = folderId;
+        if (opts.limit != null) body.limit = opts.limit;
+        if (opts.offsetId) body.offsetId = opts.offsetId;
+        if (opts.offsetDate) body.offsetDate = opts.offsetDate;
+        if (opts.offsetPeer) body.offsetPeer = opts.offsetPeer;
+        const r = await this.rpcPostRaw('/api/telegram/dialogs', body);
         if (!r.ok) {
             this.config.onLog?.('← messages.getDialogs failed');
             return { dialogs: [] };
