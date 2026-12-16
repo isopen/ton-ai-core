@@ -1,0 +1,19 @@
+{
+  "name": "@ton-ai/dseek",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness SDK engine for TON AI Core",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "author": "TON AI Core Team",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@ton-ai/core": "*",
+    "@ton-ai/opencode": "*",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.3.3"
+  }
+}
