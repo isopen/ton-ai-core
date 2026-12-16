@@ -6,6 +6,8 @@ export interface ClaudeCodeConfig extends BasePluginConfig {
     model: string;
     permissionMode: 'acceptEdits' | 'auto' | 'bypassPermissions' | 'manual' | 'dontAsk' | 'plan';
     allowedTools: string;
+    disallowedTools?: string;
+    secretGuard?: boolean;
     timeoutMs: number;
     maxTurns: number;
     statePath: string;

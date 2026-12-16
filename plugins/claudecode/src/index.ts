@@ -27,6 +27,12 @@ export { ClaudeTranscriptWatcher, parseTranscriptChunk, flushPendingStep } from 
 
 const DEFAULT_MODEL = 'opencode-go/claude-haiku-5-5';
 const DEFAULT_ALLOWED_TOOLS = 'Read,Write,Edit,Glob,Grep,Bash,Skill';
+const SECRET_GUARD_FILES = ['.env', '.env.local', '.env.development', '.env.production', '.env.test', '.env.staging'];
+const SECRET_GUARD_DISALLOWED = SECRET_GUARD_FILES.flatMap((file) => [
+    `Read(//**/${file})`,
+    `Edit(//**/${file})`,
+    `Write(//**/${file})`,
+]);
 const EVENT_LIMIT = 5000;
 
 function expandHome(value: string): string {
@@ -81,6 +87,40 @@ export function isClaudeModel(model: ModelApiInfo): boolean {
     return /claude/i.test(model.id) || /claude/i.test(model.name || '');
 }
 
+export function claudeLivePart(key: string, event: SessionEvent['event']): Record<string, unknown> {
+    switch (event.kind) {
+        case 'text':
+            return { type: 'text', text: event.text, key, time: event.time };
+        case 'reasoning':
+            return { type: 'reasoning', text: event.text, key, time: event.time };
+        case 'tool':
+            return {
+                type: 'tool',
+                tool: event.tool,
+                status: event.status,
+                summary: event.summary,
+                output: event.output,
+                key,
+                time: event.time,
+            };
+        case 'files':
+            return { type: 'files', files: event.files, key, time: event.time };
+        case 'user':
+            return { type: 'user', text: event.text, key, time: event.time };
+        case 'step':
+            return {
+                type: 'step',
+                tokens: event.tokens,
+                tokensIn: event.tokensIn ?? 0,
+                tokensOut: event.tokensOut ?? 0,
+                cost: event.cost,
+                finish: event.finish,
+                key,
+                time: event.time,
+            };
+    }
+}
+
 const IGNORED_LIMIT = 200;
 const TRANSCRIPT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -116,6 +156,8 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             model: process.env.DUREVCODE_CLAUDECODE_MODEL || DEFAULT_MODEL,
             permissionMode: normalizePermissionMode(process.env.DUREVCODE_CLAUDECODE_PERMISSION_MODE),
             allowedTools: process.env.DUREVCODE_CLAUDECODE_ALLOWED_TOOLS || DEFAULT_ALLOWED_TOOLS,
+            disallowedTools: process.env.DUREVCODE_CLAUDECODE_DISALLOWED_TOOLS || undefined,
+            secretGuard: process.env.DUREVCODE_CLAUDECODE_SECRET_GUARD !== '0',
             timeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_TIMEOUT_MS) || 300000,
             maxTurns: Number(process.env.DUREVCODE_CLAUDECODE_MAX_TURNS) || 30,
             statePath: process.env.DUREVCODE_CLAUDECODE_STATE_PATH || join(root, 'claudecode.json'),
@@ -141,6 +183,10 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             projectsDir: expandHome(this.config.projectsDir || join(homedir(), '.claude', 'projects')),
             watchRoot: expandHome(this.config.watchRoot || process.cwd()),
             permissionMode: normalizePermissionMode(this.config.permissionMode),
+            disallowedTools: typeof this.config.disallowedTools === 'string' && this.config.disallowedTools.trim()
+                ? this.config.disallowedTools.trim()
+                : undefined,
+            secretGuard: this.config.secretGuard !== false,
             watchExternal: this.config.watchExternal !== false,
             watchPollMs: Math.max(250, Number(this.config.watchPollMs) || 1000),
             watchAll: this.config.watchAll === true,
@@ -189,6 +235,11 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             projectsDir: expandHome(String(newConfig.projectsDir ?? this.config.projectsDir)),
             watchRoot: expandHome(String(newConfig.watchRoot ?? this.config.watchRoot)),
             permissionMode: normalizePermissionMode(newConfig.permissionMode ?? this.config.permissionMode),
+            disallowedTools: typeof (newConfig.disallowedTools ?? this.config.disallowedTools) === 'string'
+                && String(newConfig.disallowedTools ?? this.config.disallowedTools).trim()
+                ? String(newConfig.disallowedTools ?? this.config.disallowedTools).trim()
+                : undefined,
+            secretGuard: newConfig.secretGuard !== undefined ? newConfig.secretGuard !== false : this.config.secretGuard !== false,
             watchExternal: newConfig.watchExternal !== false,
             watchPollMs: Math.max(250, Number(newConfig.watchPollMs ?? this.config.watchPollMs) || 1000),
             watchAll: newConfig.watchAll === true,
@@ -226,6 +277,10 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
 
     lastActivityAt(sessionId: string): number | null {
         return this.state.sessions[sessionId]?.lastActivity ?? null;
+    }
+
+    watcherStatus(): { mode: 'watch' | 'poll'; lastTickAt: number; lastWatchAt: number } | null {
+        return this.watcher ? this.watcher.status() : null;
     }
 
     async listSessions(directory?: string, limit?: number): Promise<SessionRow[]> {
@@ -442,6 +497,11 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         const permissionMode = state.agent.toLowerCase().includes('plan') ? 'plan' : this.config.permissionMode;
         if (permissionMode) args.push('--permission-mode', permissionMode);
         if (this.config.allowedTools) args.push('--allowed-tools', this.config.allowedTools);
+        const disallowed = [
+            this.config.disallowedTools,
+            ...(this.config.secretGuard !== false ? SECRET_GUARD_DISALLOWED : []),
+        ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+        if (disallowed.length > 0) args.push('--disallowed-tools', disallowed.join(','));
         if (this.config.settings) args.push('--settings', this.config.settings);
         if (state.started) args.push('--resume', state.claudeSessionId);
         else args.push('--session-id', state.claudeSessionId);
@@ -816,23 +876,31 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         appendFileSync(this.eventPath(sessionId), `${JSON.stringify({ key, event })}\n`, 'utf-8');
         const state = this.state.sessions[sessionId];
         if (state) state.lastActivity = Date.now();
+        this.emitEvent({
+            type: 'message.part.updated',
+            properties: { sessionID: sessionId, part: claudeLivePart(key, event) },
+            sessionID: sessionId,
+        });
     }
 
-    private emitError(sessionId: string, message: string): void {
-        this.lastError = message;
-        const event: OpencodeServerEvent = {
-            type: 'session.error',
-            properties: {
-                sessionID: sessionId,
-                error: { message },
-            },
-        };
+    private emitEvent(event: OpencodeServerEvent): void {
         for (const handler of this.handlers) {
             try {
                 handler(event);
             } catch {
             }
         }
+    }
+
+    private emitError(sessionId: string, message: string): void {
+        this.lastError = message;
+        this.emitEvent({
+            type: 'session.error',
+            properties: {
+                sessionID: sessionId,
+                error: { message },
+            },
+        });
     }
 
     private checkBinary(): boolean {

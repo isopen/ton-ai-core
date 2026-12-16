@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, openSync, readSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import type { ContextSnapshot, SessionEvent } from '@ton-ai/opencode';
 import type { ClaudeTranscriptState } from './types.js';
@@ -7,6 +7,7 @@ import { clip, jsonText } from './text.js';
 const READ_CAP = 256 * 1024;
 const BACKFILL_BYTES = 256 * 1024;
 const FILES_PER_TICK = 8;
+const WATCH_DEBOUNCE_MS = 75;
 const TOOL_MAP_LIMIT = 200;
 const PROMPT_TEXT_CAP = 4000;
 const TOOL_OUTPUT_CAP = 1200;
@@ -374,13 +375,29 @@ export class ClaudeTranscriptWatcher {
     private timer: NodeJS.Timeout | null = null;
     private ticking = false;
     private stopped = true;
+    private rootWatcher: FSWatcher | null = null;
+    private recursiveWatcher = false;
+    private dirWatchers = new Map<string, FSWatcher>();
+    private debounceTimer: NodeJS.Timeout | null = null;
+    private watchPending = false;
+    private lastTickAt = 0;
+    private lastWatchAt = 0;
 
     constructor(private readonly options: ClaudeTranscriptWatcherOptions) {}
+
+    status(): { mode: 'watch' | 'poll'; lastTickAt: number; lastWatchAt: number } {
+        return {
+            mode: this.rootWatcher || this.dirWatchers.size > 0 ? 'watch' : 'poll',
+            lastTickAt: this.lastTickAt,
+            lastWatchAt: this.lastWatchAt,
+        };
+    }
 
     start(): void {
         if (this.timer) return;
         this.stopped = false;
         this.prime();
+        this.startWatchers();
         this.timer = setInterval(() => {
             void this.tick();
         }, Math.max(250, this.options.pollMs));
@@ -391,6 +408,113 @@ export class ClaudeTranscriptWatcher {
         this.stopped = true;
         if (this.timer) clearInterval(this.timer);
         this.timer = null;
+        if (this.debounceTimer) clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+        this.watchPending = false;
+        this.stopWatchers();
+    }
+
+    private startWatchers(): void {
+        this.recursiveWatcher = false;
+        try {
+            const watcher = watch(this.options.projectsDir, { recursive: true }, () => this.scheduleWatchTick());
+            watcher.on('error', () => this.closeRootWatcher());
+            watcher.unref?.();
+            this.rootWatcher = watcher;
+            this.recursiveWatcher = true;
+            return;
+        } catch {
+        }
+        try {
+            const watcher = watch(this.options.projectsDir, () => {
+                this.refreshDirWatchers();
+                this.scheduleWatchTick();
+            });
+            watcher.on('error', () => this.closeRootWatcher());
+            watcher.unref?.();
+            this.rootWatcher = watcher;
+        } catch {
+        }
+        this.refreshDirWatchers();
+    }
+
+    private closeRootWatcher(): void {
+        if (!this.rootWatcher) return;
+        try {
+            this.rootWatcher.close();
+        } catch {
+        }
+        this.rootWatcher = null;
+    }
+
+    private stopWatchers(): void {
+        this.closeRootWatcher();
+        for (const watcher of this.dirWatchers.values()) {
+            try {
+                watcher.close();
+            } catch {
+            }
+        }
+        this.dirWatchers.clear();
+    }
+
+    private refreshDirWatchers(): void {
+        if (this.recursiveWatcher || this.stopped) return;
+        let entries: import('node:fs').Dirent[];
+        try {
+            entries = readdirSync(this.options.projectsDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        const present = new Set<string>();
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            const dir = join(this.options.projectsDir, entry.name);
+            present.add(dir);
+            if (this.dirWatchers.has(dir)) continue;
+            try {
+                const watcher = watch(dir, () => this.scheduleWatchTick());
+                watcher.on('error', () => {
+                    try {
+                        watcher.close();
+                    } catch {
+                    }
+                    this.dirWatchers.delete(dir);
+                    this.scheduleWatchTick();
+                });
+                watcher.unref?.();
+                this.dirWatchers.set(dir, watcher);
+            } catch {
+            }
+        }
+        for (const [dir, watcher] of [...this.dirWatchers]) {
+            if (present.has(dir)) continue;
+            try {
+                watcher.close();
+            } catch {
+            }
+            this.dirWatchers.delete(dir);
+        }
+    }
+
+    private scheduleWatchTick(): void {
+        if (this.stopped) return;
+        this.lastWatchAt = Date.now();
+        if (this.ticking) {
+            this.watchPending = true;
+            return;
+        }
+        if (this.debounceTimer) return;
+        this.debounceTimer = setTimeout(() => {
+            this.debounceTimer = null;
+            if (this.stopped) return;
+            if (this.ticking) {
+                this.watchPending = true;
+                return;
+            }
+            void this.tick();
+        }, WATCH_DEBOUNCE_MS);
+        this.debounceTimer.unref?.();
     }
 
     private prime(): void {
@@ -455,6 +579,11 @@ export class ClaudeTranscriptWatcher {
             }
         } finally {
             this.ticking = false;
+            this.lastTickAt = Date.now();
+            if (this.watchPending && !this.stopped) {
+                this.watchPending = false;
+                this.scheduleWatchTick();
+            }
         }
     }
 

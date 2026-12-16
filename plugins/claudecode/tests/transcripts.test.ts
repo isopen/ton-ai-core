@@ -344,6 +344,47 @@ describe('Claude transcript watcher', () => {
         expect((await plugin.listSessions()).filter((row) => row.external === true)).toHaveLength(1);
     });
 
+    test('fs.watch delivers transcript appends without waiting for the poll interval', async () => {
+        const fresh = mkdtempSync(join(tmpdir(), 'claudecode-watch-fast-'));
+        const freshProjects = join(fresh, 'projects');
+        const freshRoot = join(fresh, 'repo');
+        mkdirSync(join(freshProjects, '-repo'), { recursive: true });
+        mkdirSync(freshRoot, { recursive: true });
+        const fastPlugin = new ClaudeCodePlugin(fakeControl().control);
+        try {
+            await fastPlugin.initialize(fakeContext({
+                binPath: '/bin/true',
+                model: 'opencode-go/claude-haiku-5-5',
+                permissionMode: 'acceptEdits',
+                allowedTools: 'Read',
+                timeoutMs: 10000,
+                maxTurns: 5,
+                statePath: join(fresh, 'state.json'),
+                eventDir: join(fresh, 'events'),
+                watchExternal: true,
+                watchRoot: freshRoot,
+                projectsDir: freshProjects,
+                watchPollMs: 60000,
+                watchAll: false,
+                watchBackfillMinutes: 0,
+                continueExternal: true,
+                externalIdleMs: 60000,
+            }));
+            await fastPlugin.onActivate();
+            const file = join(freshProjects, '-repo', 'claude-fast.jsonl');
+            writeFileSync(file, '', 'utf-8');
+            appendFileSync(file, `${userPrompt('Watch this', 'u1', freshRoot)}\n`, 'utf-8');
+            await waitFor(async () => (await fastPlugin.listSessions()).some((row) => row.external === true), 1500);
+            const external = (await fastPlugin.listSessions()).find((row) => row.external === true)!;
+            appendFileSync(file, `${assistant('r1', 'a1', [{ type: 'text', text: 'Arrived fast' }], 'end_turn')}\n`, 'utf-8');
+            await waitFor(async () => (await fastPlugin.readEvents(external.id))
+                .some((entry) => entry.event.kind === 'text' && entry.event.text.includes('Arrived fast')), 1500);
+        } finally {
+            await fastPlugin.shutdown();
+            rmSync(fresh, { recursive: true, force: true });
+        }
+    });
+
     test('stops mirroring a deleted session', async () => {
         const file = join(projects, '-repo', 'claude-live.jsonl');
         writeFileSync(file, '', 'utf-8');

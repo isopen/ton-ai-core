@@ -110,6 +110,7 @@ describe('ClaudeCode plugin', () => {
                 model: 'opencode-go/claude-haiku-5-5',
                 permissionMode: 'acceptEdits',
                 allowedTools: 'Read,Write,Edit',
+                disallowedTools: 'Bash(rm *)',
                 timeoutMs: 10000,
                 maxTurns: 5,
                 statePath: join(dir, 'state.json'),
@@ -129,15 +130,25 @@ describe('ClaudeCode plugin', () => {
                 providerID: 'opencode-go',
                 variant: 'low',
             })).toBe(true);
+            const live: any[] = [];
+            const unsubscribe = plugin.subscribeEvents((event) => live.push(event));
             const receipt = await plugin.sendPrompt(session.id, 'hello');
             expect(receipt.admitted).toBe(true);
             await waitFor(async () => (await plugin.readEvents(session.id)).some((entry) => entry.event.kind === 'step'));
+            unsubscribe();
 
             const events = await plugin.readEvents(session.id);
             expect(events.some((entry) => entry.event.kind === 'text' && entry.event.text.includes('Hello'))).toBe(true);
             expect(events.some((entry) => entry.event.kind === 'tool' && entry.event.status === 'running')).toBe(true);
             expect(events.some((entry) => entry.event.kind === 'tool' && entry.event.status === 'ok')).toBe(true);
             expect(events.some((entry) => entry.event.kind === 'step' && entry.event.finish === 'stop')).toBe(true);
+            const parts = live.filter((event) => event.type === 'message.part.updated');
+            expect(parts.some((event) => event.properties?.part?.type === 'text'
+                && event.properties?.part?.key?.startsWith('claude:'))).toBe(true);
+            expect(parts.some((event) => event.properties?.part?.type === 'tool'
+                && event.properties?.part?.status === 'running')).toBe(true);
+            expect(parts.some((event) => event.properties?.part?.type === 'step'
+                && event.properties?.part?.finish === 'stop')).toBe(true);
             const snapshot = await plugin.readContextSnapshot(session.id);
             expect(snapshot).toEqual({ input: 10, output: 5, reasoning: 0, cacheRead: 2, cacheWrite: 1 });
             expect(await plugin.hasMessage(session.id, receipt.messageId!)).toBe(true);
@@ -147,6 +158,11 @@ describe('ClaudeCode plugin', () => {
             expect(firstArgs).toContain('opencode-go/claude-haiku-5-5');
             expect(firstArgs).toContain('--effort');
             expect(firstArgs).toContain('low');
+            expect(firstArgs).toContain('--disallowed-tools');
+            expect(firstArgs).toContain('Bash(rm *)');
+            expect(firstArgs).toContain('Read(//**/.env)');
+            expect(firstArgs).toContain('Edit(//**/.env)');
+            expect(firstArgs).not.toContain('.env.example');
 
             await plugin.sendPrompt(session.id, 'again');
             await waitFor(async () => (await plugin.readEvents(session.id)).filter((entry) => entry.event.kind === 'step').length >= 2);
