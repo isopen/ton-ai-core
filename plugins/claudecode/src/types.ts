@@ -8,6 +8,8 @@ export interface ClaudeCodeConfig extends BasePluginConfig {
     allowedTools: string;
     disallowedTools?: string;
     secretGuard?: boolean;
+    permissionBridge?: boolean;
+    permissionTimeoutMs?: number;
     timeoutMs: number;
     maxTurns: number;
     statePath: string;
@@ -48,6 +50,9 @@ export interface ClaudeSessionState {
     lastError?: string;
     external?: boolean;
     muted?: boolean;
+    parentId?: string;
+    subagent?: boolean;
+    agentType?: string;
     transcriptPath?: string;
     lastTranscriptAt?: number;
     title?: string;
@@ -75,6 +80,11 @@ export interface ClaudeTranscriptState {
     parsedAt: number;
     lastSeenAt: number;
     ignored?: boolean;
+    parentId?: string;
+    subagent?: boolean;
+    agentType?: string;
+    inode?: number;
+    dev?: number;
 }
 
 export interface ClaudePluginState {

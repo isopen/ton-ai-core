@@ -35,6 +35,19 @@ export interface ClaudeTranscriptDelivery {
     usage?: ContextSnapshot;
     cost?: number;
     at: number;
+    parentId?: string;
+    subagent?: boolean;
+    agentType?: string;
+}
+
+export interface ClaudeTranscriptWatcherStatus {
+    mode: 'watch' | 'poll';
+    lastTickAt: number;
+    lastWatchAt: number;
+    watchError: string | null;
+    files: number;
+    pendingFiles: number;
+    deliveryLagMs: number;
 }
 
 export interface ClaudeTranscriptStore {
@@ -71,6 +84,11 @@ interface TranscriptFile {
     sessionId: string;
     size: number;
     mtimeMs: number;
+    ino: number;
+    dev: number;
+    parentId?: string;
+    subagent?: boolean;
+    agentType?: string;
 }
 
 function objectValue(value: unknown): Record<string, unknown> {
@@ -158,7 +176,7 @@ export function flushPendingStep(cursor: ClaudeTranscriptState): SessionEvent[] 
 export function parseTranscriptChunk(
     lines: string[],
     cursor: ClaudeTranscriptState,
-    options: { root: string; watchAll: boolean },
+    options: { root: string; watchAll: boolean; subagent?: boolean; parentSessionId?: string; agentType?: string },
 ): ParsedTranscriptChunk {
     const events: SessionEvent[] = [];
     let prompt = false;
@@ -169,6 +187,7 @@ export function parseTranscriptChunk(
     let at = 0;
     let ignored = false;
     const prefix = `claude-ext:${cursor.claudeSessionId}`;
+    const subagentMode = options.subagent === true || cursor.subagent === true;
 
     for (const raw of lines) {
         let line: Record<string, unknown>;
@@ -199,10 +218,32 @@ export function parseTranscriptChunk(
             }
             continue;
         }
-        if (line.isSidechain === true) continue;
+        if (subagentMode) {
+            if (!cursor.subagent) cursor.subagent = true;
+            if (!cursor.agentType && options.agentType) cursor.agentType = options.agentType;
+            if (!cursor.agentType) {
+                const agentType = stringValue(line.agentType) || stringValue(line.agent_type) || stringValue(line.subagent_type);
+                if (agentType) cursor.agentType = agentType;
+            }
+            if (!cursor.parentId) {
+                const candidates = [
+                    options.parentSessionId,
+                    stringValue(line.parentSessionId),
+                    stringValue(line.parent_session_id),
+                    stringValue(line.sessionId),
+                ];
+                for (const candidate of candidates) {
+                    if (candidate && candidate !== cursor.claudeSessionId) {
+                        cursor.parentId = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!subagentMode && line.isSidechain === true) continue;
         const entrypoint = stringValue(line.entrypoint);
-        if (entrypoint === 'sdk-cli' || entrypoint === 'sdk') continue;
-        if (stringValue(line.promptSource) === 'sdk') continue;
+        if (!subagentMode && (entrypoint === 'sdk-cli' || entrypoint === 'sdk')) continue;
+        if (!subagentMode && stringValue(line.promptSource) === 'sdk') continue;
         if (time > at) at = time;
 
         if (type === 'user') {
@@ -382,20 +423,31 @@ export class ClaudeTranscriptWatcher {
     private watchPending = false;
     private lastTickAt = 0;
     private lastWatchAt = 0;
+    private watchError: string | null = null;
+    private watchSetupError: string | null = null;
+    private filesCount = 0;
+    private pendingFiles = 0;
+    private deliveryLagMs = 0;
+    private headerCache = new Map<string, { parentId?: string; agentType?: string; checkedAt: number }>();
 
     constructor(private readonly options: ClaudeTranscriptWatcherOptions) {}
 
-    status(): { mode: 'watch' | 'poll'; lastTickAt: number; lastWatchAt: number } {
+    status(): ClaudeTranscriptWatcherStatus {
         return {
             mode: this.rootWatcher || this.dirWatchers.size > 0 ? 'watch' : 'poll',
             lastTickAt: this.lastTickAt,
             lastWatchAt: this.lastWatchAt,
+            watchError: this.watchError,
+            files: this.filesCount,
+            pendingFiles: this.pendingFiles,
+            deliveryLagMs: this.deliveryLagMs,
         };
     }
 
     start(): void {
         if (this.timer) return;
         this.stopped = false;
+        this.watchError = null;
         this.prime();
         this.startWatchers();
         this.timer = setInterval(() => {
@@ -412,30 +464,46 @@ export class ClaudeTranscriptWatcher {
         this.debounceTimer = null;
         this.watchPending = false;
         this.stopWatchers();
+        this.headerCache.clear();
     }
 
     private startWatchers(): void {
         this.recursiveWatcher = false;
+        this.watchSetupError = null;
         try {
             const watcher = watch(this.options.projectsDir, { recursive: true }, () => this.scheduleWatchTick());
-            watcher.on('error', () => this.closeRootWatcher());
+            watcher.on('error', (error) => this.handleWatchError(error));
             watcher.unref?.();
             this.rootWatcher = watcher;
             this.recursiveWatcher = true;
             return;
-        } catch {
+        } catch (error) {
+            this.watchSetupError = error instanceof Error ? error.message : String(error);
         }
         try {
             const watcher = watch(this.options.projectsDir, () => {
                 this.refreshDirWatchers();
                 this.scheduleWatchTick();
             });
-            watcher.on('error', () => this.closeRootWatcher());
+            watcher.on('error', (error) => this.handleWatchError(error));
             watcher.unref?.();
             this.rootWatcher = watcher;
-        } catch {
+        } catch (error) {
+            this.watchSetupError = error instanceof Error ? error.message : String(error);
         }
         this.refreshDirWatchers();
+        if (!this.rootWatcher && this.dirWatchers.size === 0) {
+            this.watchError = this.watchSetupError || 'filesystem watch unavailable';
+            this.options.warn?.(`claudecode watcher fallback to polling: ${this.watchError}`);
+        }
+    }
+
+    private handleWatchError(error: unknown): void {
+        const message = error instanceof Error ? error.message : String(error);
+        this.watchError = message || 'filesystem watch failed';
+        this.recursiveWatcher = false;
+        this.stopWatchers();
+        this.options.warn?.(`claudecode watcher fallback to polling: ${this.watchError}`);
     }
 
     private closeRootWatcher(): void {
@@ -463,7 +531,8 @@ export class ClaudeTranscriptWatcher {
         let entries: import('node:fs').Dirent[];
         try {
             entries = readdirSync(this.options.projectsDir, { withFileTypes: true });
-        } catch {
+        } catch (error) {
+            this.watchSetupError = error instanceof Error ? error.message : String(error);
             return;
         }
         const present = new Set<string>();
@@ -474,17 +543,11 @@ export class ClaudeTranscriptWatcher {
             if (this.dirWatchers.has(dir)) continue;
             try {
                 const watcher = watch(dir, () => this.scheduleWatchTick());
-                watcher.on('error', () => {
-                    try {
-                        watcher.close();
-                    } catch {
-                    }
-                    this.dirWatchers.delete(dir);
-                    this.scheduleWatchTick();
-                });
+                watcher.on('error', (error) => this.handleWatchError(error));
                 watcher.unref?.();
                 this.dirWatchers.set(dir, watcher);
-            } catch {
+            } catch (error) {
+                this.watchSetupError = error instanceof Error ? error.message : String(error);
             }
         }
         for (const [dir, watcher] of [...this.dirWatchers]) {
@@ -525,7 +588,7 @@ export class ClaudeTranscriptWatcher {
             const backfillMs = Math.max(0, this.options.backfillMinutes) * 60_000;
             const backfill = backfillMs > 0 && now - file.mtimeMs <= backfillMs;
             const offset = backfill ? Math.max(0, file.size - BACKFILL_BYTES) : file.size;
-            this.options.store.set(file.path, this.blankState(file.sessionId, offset));
+            this.options.store.set(file.path, this.blankState(file.sessionId, offset, file));
             created = true;
         }
         if (created) this.options.store.save();
@@ -535,22 +598,47 @@ export class ClaudeTranscriptWatcher {
         if (this.stopped || this.ticking) return;
         this.ticking = true;
         let processed = 0;
+        const files = [...this.files()];
+        this.filesCount = files.length;
         try {
-            for (const file of this.files()) {
+            for (const file of files) {
                 if (processed >= FILES_PER_TICK) break;
                 const stat = this.stat(file.path);
                 if (!stat) continue;
                 let cursor = this.options.store.get(file.path);
                 if (!cursor) {
-                    cursor = this.blankState(file.sessionId, 0);
+                    cursor = this.blankState(file.sessionId, 0, { ...file, ino: stat.ino, dev: stat.dev });
                     this.options.store.set(file.path, cursor);
                 }
                 if (cursor.ignored) continue;
                 if (this.options.isIgnored(cursor.claudeSessionId)) continue;
-                if (stat.size < cursor.offset) cursor.offset = 0;
+                if (file.parentId && !cursor.parentId) cursor.parentId = file.parentId;
+                if (file.subagent && !cursor.subagent) cursor.subagent = true;
+                if (file.agentType && !cursor.agentType) cursor.agentType = file.agentType;
+                const rotated = (cursor.inode !== undefined && cursor.inode !== stat.ino)
+                    || (cursor.dev !== undefined && cursor.dev !== stat.dev);
+                if (rotated) {
+                    const fresh = this.blankState(cursor.claudeSessionId, 0, {
+                        ino: stat.ino,
+                        dev: stat.dev,
+                        parentId: cursor.parentId ?? file.parentId,
+                        subagent: cursor.subagent ?? file.subagent,
+                        agentType: cursor.agentType ?? file.agentType,
+                    });
+                    this.options.store.set(file.path, fresh);
+                    cursor = fresh;
+                } else if (cursor.inode === undefined || cursor.dev === undefined) {
+                    cursor.inode = stat.ino;
+                    cursor.dev = stat.dev;
+                }
+                if (stat.size < cursor.offset) {
+                    cursor.offset = 0;
+                    cursor.pendingStep = undefined;
+                    cursor.tools = {};
+                }
                 if (stat.size > cursor.offset) {
                     processed += 1;
-                    await this.read(file.path, cursor, stat.size);
+                    await this.read(file.path, cursor, stat.size, file);
                     continue;
                 }
                 if (cursor.pendingStep) {
@@ -569,6 +657,9 @@ export class ClaudeTranscriptWatcher {
                             usage: next.usage,
                             cost: next.cost,
                             at: events[0].event.time,
+                            parentId: next.parentId ?? file.parentId,
+                            subagent: next.subagent === true || file.subagent === true,
+                            agentType: next.agentType ?? file.agentType,
                         });
                     } catch {
                         continue;
@@ -580,6 +671,10 @@ export class ClaudeTranscriptWatcher {
         } finally {
             this.ticking = false;
             this.lastTickAt = Date.now();
+            this.pendingFiles = files.filter((file) => {
+                const cursor = this.options.store.get(file.path);
+                return !!cursor && !cursor.ignored && file.size > cursor.offset;
+            }).length;
             if (this.watchPending && !this.stopped) {
                 this.watchPending = false;
                 this.scheduleWatchTick();
@@ -587,7 +682,7 @@ export class ClaudeTranscriptWatcher {
         }
     }
 
-    private async read(path: string, cursor: ClaudeTranscriptState, size: number): Promise<void> {
+    private async read(path: string, cursor: ClaudeTranscriptState, size: number, file?: TranscriptFile): Promise<void> {
         const start = cursor.offset;
         const length = Math.min(READ_CAP, size - start);
         if (length <= 0) return;
@@ -634,6 +729,9 @@ export class ClaudeTranscriptWatcher {
         const parsed = parseTranscriptChunk(lines, next, {
             root: this.options.root,
             watchAll: this.options.watchAll,
+            subagent: file?.subagent === true || cursor.subagent === true,
+            parentSessionId: file?.parentId || cursor.parentId,
+            agentType: file?.agentType || cursor.agentType,
         });
         next.parsedAt = Date.now();
         next.offset = start + consumed;
@@ -655,6 +753,9 @@ export class ClaudeTranscriptWatcher {
                     usage: parsed.usage || next.usage,
                     cost: parsed.cost ?? next.cost,
                     at: parsed.at || Date.now(),
+                    parentId: next.parentId ?? file?.parentId,
+                    subagent: next.subagent === true || file?.subagent === true,
+                    agentType: next.agentType ?? file?.agentType,
                 });
             } catch (error) {
                 this.options.warn?.(
@@ -662,6 +763,7 @@ export class ClaudeTranscriptWatcher {
                 );
                 return;
             }
+            this.deliveryLagMs = Math.max(0, Date.now() - (parsed.at || Date.now()));
         }
         this.options.store.set(path, next);
         this.options.store.save();
@@ -677,6 +779,7 @@ export class ClaudeTranscriptWatcher {
         for (const project of projects) {
             if (!project.isDirectory()) continue;
             const dir = join(this.options.projectsDir, project.name);
+            yield* this.scanDir(dir, undefined, false);
             let entries: import('node:fs').Dirent[];
             try {
                 entries = readdirSync(dir, { withFileTypes: true });
@@ -684,25 +787,114 @@ export class ClaudeTranscriptWatcher {
                 continue;
             }
             for (const entry of entries) {
-                if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-                if (entry.name.startsWith('agent-')) continue;
-                const path = join(dir, entry.name);
-                const stat = this.stat(path);
-                if (!stat) continue;
-                yield {
-                    path,
-                    sessionId: entry.name.slice(0, -'.jsonl'.length),
-                    size: stat.size,
-                    mtimeMs: stat.mtimeMs,
-                };
+                if (entry.isDirectory() && entry.name !== 'subagents') {
+                    const nested = join(dir, entry.name, 'subagents');
+                    yield* this.scanDir(nested, entry.name, true);
+                }
             }
+            yield* this.scanDir(join(dir, 'subagents'), undefined, true);
         }
     }
 
-    private stat(path: string): { size: number; mtimeMs: number } | null {
+    private *scanDir(dir: string, parentSessionId: string | undefined, requireAgentPrefix: boolean): Generator<TranscriptFile> {
+        let entries: import('node:fs').Dirent[];
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+            const path = join(dir, entry.name);
+            const stat = this.stat(path);
+            if (!stat) continue;
+            const stem = entry.name.slice(0, -'.jsonl'.length);
+            const isAgentFile = stem.startsWith('agent-');
+            if (requireAgentPrefix && !isAgentFile) continue;
+            if (isAgentFile) {
+                const header = this.headerInfo(path, stem);
+                const safeStem = stem.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100);
+                yield {
+                    path,
+                    sessionId: `claude-sub-${safeStem}`,
+                    size: stat.size,
+                    mtimeMs: stat.mtimeMs,
+                    ino: stat.ino,
+                    dev: stat.dev,
+                    parentId: parentSessionId || header.parentId,
+                    subagent: true,
+                    agentType: header.agentType,
+                };
+                continue;
+            }
+            yield {
+                path,
+                sessionId: stem,
+                size: stat.size,
+                mtimeMs: stat.mtimeMs,
+                ino: stat.ino,
+                dev: stat.dev,
+            };
+        }
+    }
+
+    private headerInfo(path: string, stem: string): { parentId?: string; agentType?: string } {
+        const cached = this.headerCache.get(path);
+        if (cached && (cached.parentId || cached.agentType)) return cached;
+        const now = Date.now();
+        if (cached && now - cached.checkedAt < 2000) return cached;
+        const result: { parentId?: string; agentType?: string; checkedAt: number } = { checkedAt: now };
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        let fd: number | null = null;
+        try {
+            fd = openSync(path, 'r');
+            const received = readSync(fd, buffer, 0, buffer.length, 0);
+            if (received > 0) {
+                const lines = buffer.toString('utf-8', 0, received).split('\n').slice(0, 40);
+                for (const raw of lines) {
+                    const trimmed = raw.trim();
+                    if (!trimmed) continue;
+                    try {
+                        const line = JSON.parse(trimmed) as Record<string, unknown>;
+                        if (!result.parentId) {
+                            const candidate = stringValue(line.parentSessionId)
+                                || stringValue(line.parent_session_id)
+                                || stringValue(line.sessionId);
+                            if (candidate && candidate !== stem && candidate !== `claude-sub-${stem}`) {
+                                result.parentId = candidate;
+                            }
+                        }
+                        if (!result.agentType) {
+                            const type = stringValue(line.agentType)
+                                || stringValue(line.agent_type)
+                                || stringValue(line.subagent_type);
+                            if (type) result.agentType = type;
+                        }
+                        if (result.parentId && result.agentType) break;
+                    } catch {
+                    }
+                }
+            }
+        } catch {
+        } finally {
+            if (fd !== null) {
+                try {
+                    closeSync(fd);
+                } catch {
+                }
+            }
+        }
+        this.headerCache.set(path, result);
+        if (this.headerCache.size > 512) {
+            for (const stale of [...this.headerCache.keys()].slice(0, 128)) this.headerCache.delete(stale);
+        }
+        return result;
+    }
+
+    private stat(path: string): { size: number; mtimeMs: number; ino: number; dev: number } | null {
         try {
             const stat = statSync(path);
-            return stat.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs } : null;
+            return stat.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, dev: stat.dev } : null;
         } catch {
             return null;
         }
@@ -735,7 +927,7 @@ export class ClaudeTranscriptWatcher {
         }
     }
 
-    private blankState(sessionId: string, offset: number): ClaudeTranscriptState {
+    private blankState(sessionId: string, offset: number, meta?: Partial<TranscriptFile>): ClaudeTranscriptState {
         return {
             offset,
             claudeSessionId: sessionId,
@@ -746,6 +938,11 @@ export class ClaudeTranscriptWatcher {
             tools: {},
             parsedAt: Date.now(),
             lastSeenAt: Date.now(),
+            ...(meta?.parentId ? { parentId: meta.parentId } : {}),
+            ...(meta?.subagent ? { subagent: true } : {}),
+            ...(meta?.agentType ? { agentType: meta.agentType } : {}),
+            ...(typeof meta?.ino === 'number' ? { inode: meta.ino } : {}),
+            ...(typeof meta?.dev === 'number' ? { dev: meta.dev } : {}),
         };
     }
 

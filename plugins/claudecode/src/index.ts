@@ -1,9 +1,10 @@
-import { BasePlugin } from '@ton-ai/core';
+import { BasePlugin, sanitizedChildEnv } from '@ton-ai/core';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type {
     ContextSnapshot,
     ModelApiInfo,
@@ -20,10 +21,12 @@ import type {
 import type { SpawnedProcess } from '@ton-ai/opencode';
 import type { ClaudeCodeConfig, ClaudeCodeControl, ClaudePluginState, ClaudeSessionState, ClaudeTranscriptState } from './types.js';
 import { ClaudeTranscriptWatcher, type ClaudeTranscriptDelivery } from './transcripts.js';
+import { CLAUDE_PERMISSION_BRIDGE_SCRIPT } from './permission-bridge-script.js';
 import { clip, jsonText } from './text.js';
 
 export * from './types.js';
 export { ClaudeTranscriptWatcher, parseTranscriptChunk, flushPendingStep } from './transcripts.js';
+export { CLAUDE_PERMISSION_BRIDGE_SCRIPT } from './permission-bridge-script.js';
 
 const DEFAULT_MODEL = 'opencode-go/claude-haiku-5-5';
 const DEFAULT_ALLOWED_TOOLS = 'Read,Write,Edit,Glob,Grep,Bash,Skill';
@@ -34,6 +37,43 @@ const SECRET_GUARD_DISALLOWED = SECRET_GUARD_FILES.flatMap((file) => [
     `Write(//**/${file})`,
 ]);
 const EVENT_LIMIT = 5000;
+const CLAUDE_CHILD_ENV_SECRET_ALLOW = ['ANTHROPIC_', 'CLAUDE_', 'CLAUDE_CODE_', 'AWS_', 'GOOGLE_', 'VERTEX_'];
+const PERMISSION_BRIDGE_BODY_CAP = 128 * 1024;
+
+interface PendingClaudePermission {
+    id: string;
+    sessionId: string;
+    action: string;
+    resources: string[];
+    message?: string;
+    ruleKey: string;
+    resolve: (result: Record<string, unknown>) => void;
+    timer: ReturnType<typeof setTimeout>;
+}
+
+export function claudeChildEnv(overrides?: Record<string, string | undefined>, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    return sanitizedChildEnv({
+        source,
+        allowSecretPrefixes: CLAUDE_CHILD_ENV_SECRET_ALLOW,
+        overrides,
+    });
+}
+
+function permissionResources(input: Record<string, unknown>): string[] {
+    const resources: string[] = [];
+    for (const key of ['command', 'file_path', 'path', 'pattern', 'url', 'query', 'description', 'prompt']) {
+        const value = input[key];
+        if (typeof value === 'string' && value.trim()) {
+            resources.push(clip(value.trim(), 800));
+            break;
+        }
+    }
+    if (resources.length === 0) {
+        const rendered = clip(jsonText(input), 800);
+        if (rendered) resources.push(rendered);
+    }
+    return resources;
+}
 
 function expandHome(value: string): string {
     if (value === '~') return homedir();
@@ -137,12 +177,23 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
     private state: ClaudePluginState = { sessions: {} };
     private children = new Map<string, ChildProcessWithoutNullStreams>();
     private handlers = new Set<(event: OpencodeServerEvent) => void>();
+    private eventStatusListeners = new Set<(status: Record<string, unknown>) => void>();
+    private readyAt = 0;
+    private lastStreamEventAt = 0;
+    private lastStreamEventType = '';
+    private lastStreamErrorAt = 0;
     private sentPrompts = new Map<string, string>();
     private ready = false;
     private stopped = false;
     private lastError: string | null = null;
     private binaryOk: boolean | null = null;
     private watcher: ClaudeTranscriptWatcher | null = null;
+    private permissionServer: Server | null = null;
+    private permissionBridgeUrl = '';
+    private permissionBridgeToken = '';
+    private permissionBridgeStarting: Promise<void> | null = null;
+    private pendingPermissions = new Map<string, PendingClaudePermission>();
+    private alwaysAllowed = new Map<string, Set<string>>();
 
     constructor(control: ClaudeCodeControl) {
         super();
@@ -158,6 +209,8 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             allowedTools: process.env.DUREVCODE_CLAUDECODE_ALLOWED_TOOLS || DEFAULT_ALLOWED_TOOLS,
             disallowedTools: process.env.DUREVCODE_CLAUDECODE_DISALLOWED_TOOLS || undefined,
             secretGuard: process.env.DUREVCODE_CLAUDECODE_SECRET_GUARD !== '0',
+            permissionBridge: process.env.DUREVCODE_CLAUDECODE_PERMISSION_BRIDGE !== '0',
+            permissionTimeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_PERMISSION_TIMEOUT_MS) || 300000,
             timeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_TIMEOUT_MS) || 300000,
             maxTurns: Number(process.env.DUREVCODE_CLAUDECODE_MAX_TURNS) || 30,
             statePath: process.env.DUREVCODE_CLAUDECODE_STATE_PATH || join(root, 'claudecode.json'),
@@ -187,6 +240,8 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
                 ? this.config.disallowedTools.trim()
                 : undefined,
             secretGuard: this.config.secretGuard !== false,
+            permissionBridge: this.config.permissionBridge !== false,
+            permissionTimeoutMs: Math.max(1000, Number(this.config.permissionTimeoutMs) || 300000),
             watchExternal: this.config.watchExternal !== false,
             watchPollMs: Math.max(250, Number(this.config.watchPollMs) || 1000),
             watchAll: this.config.watchAll === true,
@@ -203,8 +258,10 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
     async onActivate(): Promise<void> {
         this.stopped = false;
         this.ready = true;
+        this.readyAt = Date.now();
         this.binaryOk = this.checkBinary();
         this.startWatcher();
+        this.notifyEventStatus();
         this.events.emit('claudecode:activated', { binPath: this.config.binPath });
     }
 
@@ -213,15 +270,21 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         this.ready = false;
         this.stopWatcher();
         this.killAll();
+        this.cancelAllPermissions('ClaudeCode engine was deactivated');
+        this.stopPermissionBridge();
+        this.notifyEventStatus();
         this.events.emit('claudecode:deactivated');
     }
 
     async shutdown(): Promise<void> {
         this.stopWatcher();
         this.killAll();
+        this.cancelAllPermissions('ClaudeCode engine stopped');
+        this.stopPermissionBridge();
         this.saveState();
         this.ready = false;
         this.initialized = false;
+        this.notifyEventStatus();
     }
 
     async onConfigChange(newConfig: Record<string, unknown>): Promise<void> {
@@ -240,6 +303,8 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
                 ? String(newConfig.disallowedTools ?? this.config.disallowedTools).trim()
                 : undefined,
             secretGuard: newConfig.secretGuard !== undefined ? newConfig.secretGuard !== false : this.config.secretGuard !== false,
+            permissionBridge: newConfig.permissionBridge !== undefined ? newConfig.permissionBridge !== false : this.config.permissionBridge !== false,
+            permissionTimeoutMs: Math.max(1000, Number(newConfig.permissionTimeoutMs ?? this.config.permissionTimeoutMs) || 300000),
             watchExternal: newConfig.watchExternal !== false,
             watchPollMs: Math.max(250, Number(newConfig.watchPollMs ?? this.config.watchPollMs) || 1000),
             watchAll: newConfig.watchAll === true,
@@ -249,6 +314,10 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         };
         mkdirSync(dirname(this.config.statePath), { recursive: true });
         mkdirSync(this.config.eventDir, { recursive: true });
+        if (!this.config.permissionBridge) {
+            this.cancelAllPermissions('ClaudeCode permission bridge was disabled');
+            this.stopPermissionBridge();
+        }
         this.binaryOk = null;
         this.startWatcher();
         this.events.emit('claudecode:config:updated');
@@ -279,7 +348,15 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         return this.state.sessions[sessionId]?.lastActivity ?? null;
     }
 
-    watcherStatus(): { mode: 'watch' | 'poll'; lastTickAt: number; lastWatchAt: number } | null {
+    watcherStatus(): {
+        mode: 'watch' | 'poll';
+        lastTickAt: number;
+        lastWatchAt: number;
+        watchError: string | null;
+        files: number;
+        pendingFiles: number;
+        deliveryLagMs: number;
+    } | null {
         return this.watcher ? this.watcher.status() : null;
     }
 
@@ -429,11 +506,180 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
     }
 
     async listPermissions(): Promise<PermissionRequest[]> {
-        return [];
+        return [...this.pendingPermissions.values()].map((pending) => ({
+            id: pending.id,
+            sessionID: pending.sessionId,
+            action: pending.action,
+            resources: pending.resources.slice(),
+            ...(pending.message ? { message: pending.message } : {}),
+        }));
     }
 
-    async replyPermission(_sessionId: string, _requestId: string, _decision: PermissionDecision): Promise<boolean> {
-        return false;
+    async replyPermission(sessionId: string, requestId: string, decision: PermissionDecision): Promise<boolean> {
+        const pending = this.pendingPermissions.get(requestId);
+        if (!pending || pending.sessionId !== sessionId) return false;
+        if (decision === 'always') {
+            const rules = this.alwaysAllowed.get(sessionId) ?? new Set<string>();
+            rules.add(pending.ruleKey);
+            this.alwaysAllowed.set(sessionId, rules);
+        }
+        this.settlePermission(pending, decision === 'reject'
+            ? { behavior: 'deny', message: 'Denied by user in Telegram' }
+            : { behavior: 'allow' });
+        return true;
+    }
+
+    private settlePermission(pending: PendingClaudePermission, result: Record<string, unknown>): void {
+        if (this.pendingPermissions.get(pending.id) === pending) this.pendingPermissions.delete(pending.id);
+        clearTimeout(pending.timer);
+        pending.resolve(result);
+    }
+
+    private cancelSessionPermissions(sessionId: string, message: string): void {
+        for (const pending of [...this.pendingPermissions.values()]) {
+            if (pending.sessionId !== sessionId) continue;
+            this.settlePermission(pending, { behavior: 'deny', message });
+        }
+    }
+
+    private cancelAllPermissions(message: string): void {
+        for (const pending of [...this.pendingPermissions.values()]) {
+            this.settlePermission(pending, { behavior: 'deny', message });
+        }
+    }
+
+    private stopPermissionBridge(): void {
+        if (this.permissionServer) {
+            try {
+                this.permissionServer.close();
+            } catch {
+            }
+            this.permissionServer = null;
+        }
+        this.permissionBridgeUrl = '';
+        this.permissionBridgeToken = '';
+        this.permissionBridgeStarting = null;
+    }
+
+    private async ensurePermissionBridge(): Promise<boolean> {
+        if (this.config.permissionBridge === false) return false;
+        if (this.config.permissionMode === 'bypassPermissions' || this.config.permissionMode === 'dontAsk') return false;
+        if (this.permissionServer && this.permissionBridgeUrl) return true;
+        if (this.permissionBridgeStarting) {
+            await this.permissionBridgeStarting;
+            return Boolean(this.permissionServer && this.permissionBridgeUrl);
+        }
+        const starting = new Promise<void>((resolve) => {
+            const token = randomBytes(24).toString('hex');
+            const server = createServer((req, res) => {
+                void this.handlePermissionHttp(req, res, token);
+            });
+            server.requestTimeout = Math.max(60_000, (this.config.permissionTimeoutMs ?? 300000) + 10_000);
+            server.headersTimeout = 60_000;
+            server.keepAliveTimeout = 5000;
+            server.on('error', () => {
+                resolve();
+            });
+            server.listen(0, '127.0.0.1', () => {
+                const address = server.address();
+                if (!address || typeof address === 'string') {
+                    try {
+                        server.close();
+                    } catch {
+                    }
+                    resolve();
+                    return;
+                }
+                this.permissionServer = server;
+                this.permissionBridgeToken = token;
+                this.permissionBridgeUrl = `http://127.0.0.1:${address.port}`;
+                resolve();
+            });
+        });
+        this.permissionBridgeStarting = starting;
+        try {
+            await starting;
+        } finally {
+            this.permissionBridgeStarting = null;
+        }
+        return Boolean(this.permissionServer && this.permissionBridgeUrl);
+    }
+
+    private async handlePermissionHttp(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
+        const sendJson = (status: number, body: Record<string, unknown>): void => {
+            if (res.writableEnded) return;
+            const text = JSON.stringify(body);
+            res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
+            res.end(text);
+        };
+        if (req.method !== 'POST' || (req.url || '').split('?')[0] !== '/permission') {
+            sendJson(404, { error: 'not found' });
+            return;
+        }
+        const provided = Buffer.from(String(req.headers['x-durevcode-token'] || ''));
+        const expected = Buffer.from(this.permissionBridgeToken || token);
+        if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+            sendJson(401, { error: 'unauthorized' });
+            return;
+        }
+        const sessionId = String(req.headers['x-durevcode-session'] || '');
+        if (!sessionId || !this.children.has(sessionId)) {
+            sendJson(409, { behavior: 'deny', message: 'No active ClaudeCode run for this session' });
+            return;
+        }
+        let size = 0;
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > PERMISSION_BRIDGE_BODY_CAP) {
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            if (res.writableEnded) return;
+            let body: Record<string, unknown>;
+            try {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+                body = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+            } catch {
+                sendJson(400, { behavior: 'deny', message: 'Permission request body is invalid JSON' });
+                return;
+            }
+            const action = clip(String(body.tool_name || body.toolName || 'tool').trim() || 'tool', 80);
+            const input = body.input && typeof body.input === 'object' && !Array.isArray(body.input)
+                ? body.input as Record<string, unknown>
+                : {};
+            const resources = permissionResources(input);
+            const ruleKey = `${action}\u0000${resources[0] ?? ''}`;
+            const allowed = this.alwaysAllowed.get(sessionId);
+            if (allowed && allowed.has(ruleKey)) {
+                sendJson(200, { behavior: 'allow' });
+                return;
+            }
+            const id = `per_${randomBytes(12).toString('hex')}`;
+            const timeoutMs = Math.max(1000, Number(this.config.permissionTimeoutMs) || 300000);
+            const pending: PendingClaudePermission = {
+                id,
+                sessionId,
+                action,
+                resources,
+                ...(typeof body.message === 'string' && body.message ? { message: clip(body.message, 300) } : {}),
+                ruleKey,
+                resolve: (result) => {
+                    sendJson(200, result);
+                },
+                timer: setTimeout(() => {
+                    this.settlePermission(pending, { behavior: 'deny', message: 'Permission request timed out' });
+                }, timeoutMs),
+            };
+            pending.timer.unref?.();
+            this.pendingPermissions.set(id, pending);
+        });
+        req.on('error', () => {
+            if (!res.writableEnded) sendJson(400, { behavior: 'deny', message: 'Permission request failed' });
+        });
     }
 
     async listQuestions(): Promise<QuestionRequest[]> {
@@ -452,9 +698,57 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         throw new Error('ClaudeCode engine does not support CLI run handles');
     }
 
-    subscribeEvents(handler: (event: OpencodeServerEvent) => void): () => void {
+    eventStreamStatus(): {
+        transport: 'push';
+        state: 'connected' | 'disabled' | 'stopped';
+        reconnects: number;
+        replayedEvents: number;
+        resyncs: number;
+        serverEpoch: string;
+        connectedAt: number;
+        lastEventAt: number;
+        lastEventType: string;
+        lastError: string | null;
+        lastErrorAt: number;
+    } {
+        return {
+            transport: 'push',
+            state: this.stopped ? 'stopped' : this.ready ? 'connected' : 'disabled',
+            reconnects: 0,
+            replayedEvents: 0,
+            resyncs: 0,
+            serverEpoch: '',
+            connectedAt: this.ready ? this.readyAt : 0,
+            lastEventAt: this.lastStreamEventAt,
+            lastEventType: this.lastStreamEventType,
+            lastError: this.lastError,
+            lastErrorAt: this.lastStreamErrorAt,
+        };
+    }
+
+    private notifyEventStatus(): void {
+        const status = this.eventStreamStatus();
+        for (const listener of this.eventStatusListeners) {
+            try {
+                listener(status);
+            } catch {
+            }
+        }
+    }
+
+    subscribeEvents(handler: (event: OpencodeServerEvent) => void, onState?: (status: Record<string, unknown>) => void): () => void {
         this.handlers.add(handler);
-        return () => this.handlers.delete(handler);
+        if (onState) {
+            this.eventStatusListeners.add(onState);
+            try {
+                onState(this.eventStreamStatus());
+            } catch {
+            }
+        }
+        return () => {
+            this.handlers.delete(handler);
+            if (onState) this.eventStatusListeners.delete(onState);
+        };
     }
 
     async sendPrompt(sessionId: string, text: string): Promise<PromptReceipt> {
@@ -503,12 +797,29 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
         if (disallowed.length > 0) args.push('--disallowed-tools', disallowed.join(','));
         if (this.config.settings) args.push('--settings', this.config.settings);
+        if (await this.ensurePermissionBridge()) {
+            const mcpConfig = {
+                mcpServers: {
+                    durevcode: {
+                        command: process.execPath,
+                        args: ['-e', CLAUDE_PERMISSION_BRIDGE_SCRIPT],
+                        env: {
+                            DUREVCODE_PERMISSION_BRIDGE_URL: this.permissionBridgeUrl,
+                            DUREVCODE_PERMISSION_BRIDGE_TOKEN: this.permissionBridgeToken,
+                            DUREVCODE_PERMISSION_BRIDGE_SESSION: sessionId,
+                        },
+                    },
+                },
+            };
+            args.push('--mcp-config', JSON.stringify(mcpConfig));
+            args.push('--permission-prompt-tool', 'mcp__durevcode__approve');
+        }
         if (state.started) args.push('--resume', state.claudeSessionId);
         else args.push('--session-id', state.claudeSessionId);
 
         const child = spawn(this.config.binPath, args, {
             cwd,
-            env: { ...process.env },
+            env: claudeChildEnv(),
             stdio: ['pipe', 'pipe', 'pipe'],
         });
         this.children.set(sessionId, child);
@@ -527,6 +838,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             finished = true;
             if (timer) clearTimeout(timer);
             this.children.delete(sessionId);
+            this.cancelSessionPermissions(sessionId, 'ClaudeCode run finished before approval');
             if (error) {
                 state.lastError = error;
                 this.appendEvent(sessionId, `claude:${promptId}:step`, {
@@ -584,6 +896,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             child.kill('SIGTERM');
             this.children.delete(sessionId);
         }
+        this.cancelSessionPermissions(sessionId, 'ClaudeCode run was interrupted');
         const state = this.state.sessions[sessionId];
         if (state?.external) {
             state.muted = true;
@@ -734,12 +1047,16 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
 
     private externalSessionRow(sessionId: string, state: ClaudeSessionState): SessionRow {
         const created = state.createdAt || state.lastActivity || Date.now();
+        const fallbackTitle = state.subagent
+            ? `Subagent ${state.agentType || state.claudeSessionId.slice(-8)}`
+            : `Claude ${state.claudeSessionId.slice(0, 8)}`;
         return {
             id: sessionId,
-            title: state.title || `Claude ${state.claudeSessionId.slice(0, 8)}`,
+            title: state.title || fallbackTitle,
             directory: state.directory,
             agent: state.agent,
             model: /claude/i.test(state.model) ? state.model : this.config.model,
+            parent_id: state.parentId ?? null,
             time_created: created,
             time_updated: Math.max(created + 1, state.lastActivity || 0),
             cost: state.cost ?? 0,
@@ -809,6 +1126,9 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         state.claudeSessionId = input.claudeSessionId;
         state.started = true;
         state.external = true;
+        if (input.parentId) state.parentId = input.parentId;
+        if (input.subagent) state.subagent = true;
+        if (input.agentType && !state.agentType) state.agentType = input.agentType;
         state.transcriptPath = input.path;
         state.directory = input.directory || state.directory;
         state.lastActivity = Date.now();
@@ -826,7 +1146,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         if (input.usage) state.usage = { ...input.usage };
         if (input.cost !== undefined) state.cost = input.cost;
         if (input.prompt) state.muted = false;
-        if (input.title && !state.title) state.title = input.title;
+        if (input.title && (!state.title || state.subagent)) state.title = input.title;
         if (!state.muted) {
             for (const entry of input.events) this.appendEvent(sessionId, entry.key, entry.event);
         }
@@ -884,6 +1204,8 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
     }
 
     private emitEvent(event: OpencodeServerEvent): void {
+        this.lastStreamEventAt = Date.now();
+        this.lastStreamEventType = typeof event.type === 'string' ? event.type : '';
         for (const handler of this.handlers) {
             try {
                 handler(event);
@@ -894,6 +1216,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
 
     private emitError(sessionId: string, message: string): void {
         this.lastError = message;
+        this.lastStreamErrorAt = Date.now();
         this.emitEvent({
             type: 'session.error',
             properties: {
@@ -909,6 +1232,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         const result = spawnSync(this.config.binPath, ['--version'], {
             stdio: 'ignore',
             timeout: 5000,
+            env: claudeChildEnv(),
         });
         return result.status === 0;
     }

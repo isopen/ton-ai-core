@@ -1,8 +1,9 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     ClaudeCodePlugin,
+    ClaudeTranscriptWatcher,
     flushPendingStep,
     parseTranscriptChunk,
     type ClaudeTranscriptState,
@@ -396,5 +397,188 @@ describe('Claude transcript watcher', () => {
         appendFileSync(file, `${userPrompt('Back again', 'u2', root)}\n`, 'utf-8');
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect((await plugin.listSessions()).some((row) => row.external === true)).toBe(false);
+    });
+});
+
+
+describe('Claude transcript subagents and watcher resilience', () => {
+    let dir = '';
+    let projects = '';
+    let root = '';
+    let plugin: ClaudeCodePlugin;
+
+    beforeEach(async () => {
+        dir = mkdtempSync(join(tmpdir(), 'claudecode-subwatch-'));
+        projects = join(dir, 'projects');
+        root = join(dir, 'repo');
+        mkdirSync(root, { recursive: true });
+        mkdirSync(join(projects, '-repo'), { recursive: true });
+        plugin = new ClaudeCodePlugin(fakeControl().control);
+        await plugin.initialize(fakeContext({
+            binPath: '/bin/true',
+            model: 'opencode-go/claude-haiku-5-5',
+            permissionMode: 'acceptEdits',
+            allowedTools: 'Read',
+            timeoutMs: 10000,
+            maxTurns: 5,
+            statePath: join(dir, 'state.json'),
+            eventDir: join(dir, 'events'),
+            watchExternal: true,
+            watchRoot: root,
+            projectsDir: projects,
+            watchPollMs: 25,
+            watchAll: true,
+            watchBackfillMinutes: 0,
+            continueExternal: true,
+            externalIdleMs: 60000,
+        }));
+        await plugin.onActivate();
+    });
+
+    afterEach(async () => {
+        await plugin.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+    });
+
+    test('adopts nested subagent transcripts as child sessions with their own events', async () => {
+        const parentId = 'claude-parent';
+        const subDir = join(projects, '-repo', parentId, 'subagents');
+        mkdirSync(subDir, { recursive: true });
+        writeFileSync(join(projects, '-repo', `${parentId}.jsonl`), `${userPrompt('Parent task', 'p1', root)}\n`, 'utf-8');
+        writeFileSync(join(subDir, 'agent-sub1.jsonl'), [
+            cliLine({
+                type: 'user',
+                uuid: 'su1',
+                sessionId: parentId,
+                isSidechain: true,
+                message: { role: 'user', content: 'Inspect subfiles' },
+            }),
+            cliLine({
+                type: 'assistant',
+                uuid: 'sa1',
+                sessionId: parentId,
+                isSidechain: true,
+                requestRef: 'sr1',
+                message: {
+                    id: 'msg-sub',
+                    role: 'assistant',
+                    model: 'claude-haiku-5-5',
+                    content: [{ type: 'tool_use', id: 'subtool', name: 'Read', input: { file_path: 'x' } }],
+                    stop_reason: 'tool_use',
+                    usage: { input_tokens: 3, output_tokens: 4 },
+                },
+            }),
+            cliLine({
+                type: 'user',
+                uuid: 'su2',
+                sessionId: parentId,
+                isSidechain: true,
+                message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'subtool', content: 'file body' }] },
+                toolUseResult: { stdout: 'file body' },
+            }),
+            cliLine({
+                type: 'assistant',
+                uuid: 'sa2',
+                sessionId: parentId,
+                isSidechain: true,
+                requestRef: 'sr2',
+                message: {
+                    id: 'msg-sub-2',
+                    role: 'assistant',
+                    model: 'claude-haiku-5-5',
+                    content: [{ type: 'text', text: 'Subagent done' }],
+                    stop_reason: 'end_turn',
+                    usage: { input_tokens: 3, output_tokens: 4 },
+                },
+            }),
+            '',
+        ].join('\n'), 'utf-8');
+
+        const childId = 'claude-sub-agent-sub1';
+        await waitFor(async () => Boolean(await plugin.getSession(childId)));
+        const row = await plugin.getSession(childId);
+        expect(row?.external).toBe(true);
+        expect(row?.parent_id).toBe(parentId);
+        expect(row?.title).toBe('Inspect subfiles');
+        await waitFor(async () => (await plugin.readEvents(childId)).some((entry) => entry.event.kind === 'step'));
+        const events = await plugin.readEvents(childId);
+        expect(events.some((entry) => entry.event.kind === 'user' && entry.event.text.includes('Inspect subfiles'))).toBe(true);
+        expect(events.some((entry) => entry.event.kind === 'tool' && entry.event.tool === 'Read')).toBe(true);
+        expect(events.some((entry) => entry.event.kind === 'step' && entry.event.finish === 'stop')).toBe(true);
+        expect((await plugin.getSession(parentId))?.parent_id ?? null).toBeNull();
+        expect(plugin.watcherStatus()).toMatchObject({ files: 2 });
+    });
+
+    test('adopts root agent-*.jsonl transcripts and resolves their parent session', async () => {
+        writeFileSync(join(projects, '-repo', 'claude-root.jsonl'), `${userPrompt('Root task', 'r1', root)}\n`, 'utf-8');
+        writeFileSync(join(projects, '-repo', 'agent-root1.jsonl'), `${JSON.stringify({
+            type: 'user',
+            uuid: 'au1',
+            sessionId: 'claude-root',
+            cwd: root,
+            timestamp: TIMESTAMP,
+            isSidechain: true,
+            message: { role: 'user', content: 'Root subagent work' },
+        })}\n`, 'utf-8');
+        const childId = 'claude-sub-agent-root1';
+        await waitFor(async () => Boolean(await plugin.getSession(childId)));
+        const row = await plugin.getSession(childId);
+        expect(row?.parent_id).toBe('claude-root');
+        await waitFor(async () => (await plugin.readEvents(childId)).some((entry) => entry.event.kind === 'user'));
+        const events = await plugin.readEvents(childId);
+        expect(events.some((entry) => entry.event.kind === 'user' && entry.event.text.includes('Root subagent work'))).toBe(true);
+    });
+
+    test('handles partial lines and rotated transcript files without losing events', async () => {
+        const file = join(projects, '-repo', 'claude-rotate.jsonl');
+        writeFileSync(file, '', 'utf-8');
+        const firstLine = userPrompt('Partial line task', 'rot1', root);
+        appendFileSync(file, firstLine.slice(0, 24), 'utf-8');
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect((await plugin.readEvents('claude-rotate')).length).toBe(0);
+        appendFileSync(file, `${firstLine.slice(24)}\n`, 'utf-8');
+        await waitFor(async () => (await plugin.readEvents('claude-rotate'))
+            .some((entry) => entry.event.kind === 'user' && entry.event.text.includes('Partial line task')));
+
+        const rotated = `${file}.old`;
+        writeFileSync(rotated, readFileSync(file));
+        rmSync(file);
+        appendFileSync(file, `${userPrompt('Rotated task', 'rot2', root)}\n`, 'utf-8');
+        await waitFor(async () => (await plugin.readEvents('claude-rotate'))
+            .some((entry) => entry.event.kind === 'user' && entry.event.text.includes('Rotated task')));
+        const afterRotation = await plugin.readEvents('claude-rotate');
+        expect(afterRotation.filter((entry) => entry.event.kind === 'user').map((entry) => entry.event.kind === 'user' ? entry.event.text : '')).toEqual([
+            'Partial line task',
+            'Rotated task',
+        ]);
+    });
+
+    test('switches to polling fallback and reports watcher error when fs.watch is unavailable', async () => {
+        const missing = join(dir, 'missing-projects');
+        const store = new Map<string, ClaudeTranscriptState>();
+        const watcher = new ClaudeTranscriptWatcher({
+            projectsDir: missing,
+            root,
+            pollMs: 1000,
+            watchAll: true,
+            backfillMinutes: 0,
+            store: {
+                get: (path) => store.get(path),
+                set: (path, state) => store.set(path, state),
+                save: () => undefined,
+            },
+            isIgnored: () => false,
+            deliver: async () => undefined,
+            warn: () => undefined,
+        });
+        watcher.start();
+        try {
+            const status = watcher.status();
+            expect(status.mode).toBe('poll');
+            expect(status.watchError).toBeTruthy();
+            expect(status.files).toBe(0);
+        } finally {
+            watcher.stop();
+        }
     });
 });
