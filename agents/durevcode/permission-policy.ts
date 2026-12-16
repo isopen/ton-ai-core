@@ -1,6 +1,6 @@
 import type { SessionPermissionRule } from '@ton-ai/opencode';
 
-export type SecurityEngineKind = 'durevengine' | 'opencode' | 'claudecode';
+export type SecurityEngineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek';
 
 export const GATED_PERMISSION_RULES: ReadonlyArray<SessionPermissionRule> = [
     { permission: 'edit', pattern: '*', action: 'ask' },
@@ -52,6 +52,16 @@ export function engineSecurityCapabilities(kind: SecurityEngineKind): EngineSecu
             sessionPermissionRules: false,
             cliPermissionMode: true,
             toolAllowDeny: true,
+        };
+    }
+    if (kind === 'dseek') {
+        return {
+            nativeSecretGuard: false,
+            shellControl: false,
+            trustedRoots: false,
+            sessionPermissionRules: false,
+            cliPermissionMode: true,
+            toolAllowDeny: false,
         };
     }
     return {

@@ -14,6 +14,8 @@ import {
 } from '../formatter';
 import {
     EngineKind,
+    DoctorReportInput,
+    HandoffShowInput,
     StatusCardInput,
     ENGINE_LABELS,
     engineErrorName,
@@ -49,6 +51,7 @@ export const ENGINE_CURRENT = '当前引擎';
 export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -70,6 +73,8 @@ export const OPENCODE_ACCESS_TITLE = 'OpenCode 访问权限';
 export const OPENCODE_ACCESS_HINT = 'Go — 订阅。Free — 免费模型。API — 你的 API 密钥。选择类别以筛选 /models。';
 export const CLAUDE_ACCESS_TITLE = 'ClaudeCode 访问权限';
 export const CLAUDE_ACCESS_HINT = 'Go — 订阅中的 Claude 模型。API — 使用你的 API 密钥的 Claude 模型。选择类别以筛选 /models。';
+export const DSEEK_ACCESS_TITLE = 'DeepSeek Harness 访问权限';
+export const DSEEK_ACCESS_HINT = 'Go — 订阅模型。Free — 免费模型。API — 你的 API 密钥。选择类别以筛选 /models。';
 export const PROVIDER_ALREADY_ACTIVE = '该提供商已处于激活状态。';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} 无法切换提供商，请重试。`;
 export const PROVIDER_OPENCODE_HINT = '选择 OpenCode 访问类别：Go（订阅）、Free（免费模型）或 API（你的 API 密钥）。/models 会显示该类别。';
@@ -161,7 +166,53 @@ export const CMD_DESC_LANGS = '语言设置（也可用 /lang）';
 export const CMD_DESC_SUBAGENT = '并行子代理（/subagent <任务>）';
 export const CMD_DESC_SUBAGENTS = '活跃子代理列表';
 export const CMD_DESC_SESSIONS = '已监视会话列表';
+export const CMD_DESC_HANDOFF = '查看或控制切换引擎时的上下文交接';
+export const CMD_DESC_DOCTOR = '运行配置与存储自检';
 export const CMD_DESC_HELP = '机器人的功能';
+export const HANDOFF_ENABLED = `${checkIcon()} 已启用引擎切换上下文交接。`;
+export const HANDOFF_DISABLED = `${icon('warn')} 已关闭引擎切换上下文交接。`;
+export const HANDOFF_CLEARED = `${checkIcon()} 已清除待交接的上下文。`;
+export const HANDOFF_NOTHING_PENDING = `${icon('warn')} 没有待交接的上下文。`;
+export const HANDOFF_USAGE = '用法：/handoff [show|clear|off|on]';
+export function handoffShowText(input: HandoffShowInput): string {
+    const lines = [`${icon('bot')} <b>上下文交接</b> · ${input.enabled ? '开' : '关'}`];
+    if (input.pendingFrom && input.pendingChars) {
+        lines.push(`待交接：来自 ${escapeHtml(input.pendingFrom)} · ${input.pendingChars} 字符 — 随下一条提示发送。`);
+    } else {
+        lines.push('待交接：无。');
+    }
+    if (input.applied) {
+        lines.push(`上次已交接：来自 ${escapeHtml(input.applied.from)} · ${input.applied.chars} 字符 · ${shortAgo(input.now, input.applied.at)}`);
+    } else {
+        lines.push('上次已交接：无。');
+    }
+    return lines.join('\n');
+}
+
+export function doctorReportText(input: DoctorReportInput): string {
+    const labels: Record<string, string> = {
+        locks: '锁文件',
+        state: '状态文件',
+        engineStorage: '引擎存储',
+        permissions: '权限存储',
+        bridge: '工具桥接',
+        binaries: '可执行文件',
+        eventServer: '事件 SSE',
+        eventStream: '事件源',
+        watcher: '监视器',
+        health: '引擎健康',
+        queues: '队列',
+        env: '环境变量',
+        recovery: '存储恢复',
+    };
+    const summary = input.failCount > 0 ? `${input.failCount} 项失败` : input.warningCount > 0 ? `${input.warningCount} 项警告` : '全部正常';
+    const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
+    const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
+    for (const check of input.checks) {
+        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    }
+    return lines.join('\n');
+}
 
 export function helpCardText(): string {
     return [
@@ -178,6 +229,8 @@ export function helpCardText(): string {
         `/subagent — ${CMD_DESC_SUBAGENT}`,
         `/subagents — ${CMD_DESC_SUBAGENTS}`,
         `/sessions — ${CMD_DESC_SESSIONS}`,
+        `/handoff — ${CMD_DESC_HANDOFF}`,
+        `/doctor — ${CMD_DESC_DOCTOR}`,
         `/help — ${CMD_DESC_HELP}`,
         '',
         '其余输入都会作为提示词发送给代理。回复消息可保留引用，@用户名可指定答复对象。',
@@ -458,11 +511,21 @@ export function statusCardText(input: StatusCardInput): string {
     }
     if (input.watcher) {
         const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : '仅轮询';
-        lines.push(`${icon('timer')} 监视器：${escapeHtml(input.watcher.mode)} · watch ${watch} · 周期 ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+        lines.push(`${icon('timer')} 监视器：${escapeHtml(input.watcher.mode)} · watch ${watch} · 周期 ${shortAgo(input.now, input.watcher.lastTickAt)} · 文件 ${input.watcher.files ?? 0}/${input.watcher.pendingFiles ?? 0} 待处理 · 延迟 ${input.watcher.deliveryLagMs ?? 0}ms${input.watcher.watchError ? ` · 错误：${escapeHtml(input.watcher.watchError)}` : ''}`);
     }
     if (input.health) {
         const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
         lines.push(`${icon('active')} 健康：${input.health.ok ? '正常' : '失败'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (input.handoff) {
+        const parts = [`交接：${input.handoff.enabled ? '开启' : '关闭'}`];
+        if (input.handoff.pendingFrom && input.handoff.pendingChars) {
+            parts.push(`待处理 ${input.handoff.pendingFrom} ${input.handoff.pendingChars} 字符`);
+        }
+        if (input.handoff.appliedFrom && input.handoff.appliedChars !== undefined) {
+            parts.push(`已应用 ${input.handoff.appliedFrom} ${input.handoff.appliedChars} 字符 ${shortAgo(input.now, input.handoff.appliedAt ?? 0)}`);
+        }
+        lines.push(`${icon('bot')} ${escapeHtml(parts.join(' · '))}`);
     }
     if (typeof input.watchedCount === 'number') {
         lines.push(`${icon('queued')} 会话 ${input.activeCount ?? 0}/${input.watchedCount} 活跃 · 待处理 ${input.pendingEvents ?? 0} · 处理中 ${input.inFlightEvents ?? 0}`);

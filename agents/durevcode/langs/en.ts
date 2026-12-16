@@ -12,7 +12,7 @@ import {
     rocketIcon,
     truncate,
 } from '../formatter';
-import { ENGINE_LABELS, EngineKind, StatusCardInput, engineErrorName, formatTokenShort, langSectionLine, opencodeSourceDisplay, settingRow, shortUptime } from './index';
+import { ENGINE_LABELS, EngineKind, DoctorReportInput, HandoffShowInput, StatusCardInput, engineErrorName, formatTokenShort, langSectionLine, opencodeSourceDisplay, settingRow, shortUptime } from './index';
 
 export * from './index';
 
@@ -39,6 +39,7 @@ export const ENGINE_CURRENT = 'Active engine';
 export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -60,6 +61,8 @@ export const OPENCODE_ACCESS_TITLE = 'OpenCode access';
 export const OPENCODE_ACCESS_HINT = 'Go — subscription plan. Free — free models. API — your API key. Pick a category to filter /models.';
 export const CLAUDE_ACCESS_TITLE = 'ClaudeCode access';
 export const CLAUDE_ACCESS_HINT = 'Go — Claude models in the subscription. API — Claude models on your API key. Pick a category to filter /models.';
+export const DSEEK_ACCESS_TITLE = 'DeepSeek Harness access';
+export const DSEEK_ACCESS_HINT = 'Go — subscription models. Free — free models. API — your API key. Pick a category to filter /models.';
 export const PROVIDER_ALREADY_ACTIVE = 'This provider is already active.';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} Could not switch provider, try again.`;
 export const PROVIDER_OPENCODE_HINT = 'Pick an OpenCode access category: Go (subscription), Free (free models) or API (your API key). /models shows that category.';
@@ -151,7 +154,53 @@ export const CMD_DESC_LANGS = 'Language settings (also /lang)';
 export const CMD_DESC_SUBAGENT = 'Run a parallel subagent (/subagent <task>)';
 export const CMD_DESC_SUBAGENTS = 'List active subagents';
 export const CMD_DESC_SESSIONS = 'List watched sessions';
+export const CMD_DESC_HANDOFF = 'Show or control engine-switch handoff';
+export const CMD_DESC_DOCTOR = 'Run configuration and storage self-check';
 export const CMD_DESC_HELP = 'What the bot can do';
+export const HANDOFF_ENABLED = `${checkIcon()} Engine handoff enabled.`;
+export const HANDOFF_DISABLED = `${icon('warn')} Engine handoff disabled.`;
+export const HANDOFF_CLEARED = `${checkIcon()} Pending handoff cleared.`;
+export const HANDOFF_NOTHING_PENDING = `${icon('warn')} No pending handoff.`;
+export const HANDOFF_USAGE = 'Usage: /handoff [show|clear|off|on]';
+export function handoffShowText(input: HandoffShowInput): string {
+    const lines = [`${icon('bot')} <b>Handoff</b> · ${input.enabled ? 'on' : 'off'}`];
+    if (input.pendingFrom && input.pendingChars) {
+        lines.push(`Pending: from ${escapeHtml(input.pendingFrom)} · ${input.pendingChars} chars — sent with the next prompt.`);
+    } else {
+        lines.push('Pending: none.');
+    }
+    if (input.applied) {
+        lines.push(`Last applied: from ${escapeHtml(input.applied.from)} · ${input.applied.chars} chars · ${shortAgo(input.now, input.applied.at)}`);
+    } else {
+        lines.push('Last applied: none.');
+    }
+    return lines.join('\n');
+}
+
+export function doctorReportText(input: DoctorReportInput): string {
+    const labels: Record<string, string> = {
+        locks: 'Locks',
+        state: 'State store',
+        engineStorage: 'Engine store',
+        permissions: 'Permissions',
+        bridge: 'Tool bridge',
+        binaries: 'Binaries',
+        eventServer: 'Event SSE',
+        eventStream: 'Event source',
+        watcher: 'Watcher',
+        health: 'Engine health',
+        queues: 'Queues',
+        env: 'Environment',
+        recovery: 'Store recovery',
+    };
+    const summary = input.failCount > 0 ? `${input.failCount} failed` : input.warningCount > 0 ? `${input.warningCount} warnings` : 'all ok';
+    const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
+    const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
+    for (const check of input.checks) {
+        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    }
+    return lines.join('\n');
+}
 
 export function helpCardText(): string {
     return [
@@ -168,6 +217,8 @@ export function helpCardText(): string {
         `/subagent — ${CMD_DESC_SUBAGENT}`,
         `/subagents — ${CMD_DESC_SUBAGENTS}`,
         `/sessions — ${CMD_DESC_SESSIONS}`,
+        `/handoff — ${CMD_DESC_HANDOFF}`,
+        `/doctor — ${CMD_DESC_DOCTOR}`,
         `/help — ${CMD_DESC_HELP}`,
         '',
         'Everything else you type goes to the agent as a prompt. Reply to a message to keep the quote, @mention to address the answer.',
@@ -440,11 +491,21 @@ export function statusCardText(input: StatusCardInput): string {
     }
     if (input.watcher) {
         const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : 'poll only';
-        lines.push(`${icon('timer')} Watcher: ${escapeHtml(input.watcher.mode)} · watch ${watch} · tick ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+        lines.push(`${icon('timer')} Watcher: ${escapeHtml(input.watcher.mode)} · watch ${watch} · tick ${shortAgo(input.now, input.watcher.lastTickAt)} · files ${input.watcher.files ?? 0}/${input.watcher.pendingFiles ?? 0} pending · lag ${input.watcher.deliveryLagMs ?? 0}ms${input.watcher.watchError ? ` · error: ${escapeHtml(input.watcher.watchError)}` : ''}`);
     }
     if (input.health) {
         const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
         lines.push(`${icon('active')} Health: ${input.health.ok ? 'ok' : 'failed'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (input.handoff) {
+        const parts = [`Handoff: ${input.handoff.enabled ? 'on' : 'off'}`];
+        if (input.handoff.pendingFrom && input.handoff.pendingChars) {
+            parts.push(`pending ${input.handoff.pendingFrom} ${input.handoff.pendingChars} chars`);
+        }
+        if (input.handoff.appliedFrom && input.handoff.appliedChars !== undefined) {
+            parts.push(`applied ${input.handoff.appliedFrom} ${input.handoff.appliedChars} chars ${shortAgo(input.now, input.handoff.appliedAt ?? 0)}`);
+        }
+        lines.push(`${icon('bot')} ${escapeHtml(parts.join(' · '))}`);
     }
     if (typeof input.watchedCount === 'number') {
         lines.push(`${icon('queued')} Sessions ${input.activeCount ?? 0}/${input.watchedCount} active · pending ${input.pendingEvents ?? 0} · in-flight ${input.inFlightEvents ?? 0}`);

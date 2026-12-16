@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Message, CallbackQuery } from '@ton-ai/telegram-bot-api';
 import { PermissionDecision, SessionRow } from '@ton-ai/opencode';
-import { DurevcodeAgent, PLUGIN_NAMES, normalizeEventSignature, eventSignature, signatureHash, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, isFileModifyingTool, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho, stripEngineHandoff } from '../agent';
+import { DurevcodeAgent, PLUGIN_NAMES, normalizeEventSignature, eventSignature, signatureHash, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, isFileModifyingTool, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho, stripEngineHandoff, parseHandoffMessages } from '../agent';
 import { DUREVENGINE_PROVIDERS } from '@ton-ai/durevengine';
 import * as enPack from '../langs/en';
 import * as ruPack from '../langs/ru';
@@ -1812,7 +1812,8 @@ describe('durevcode forum control', () => {
         });
         await agent.applyGatedPermissions('ses_test01', 'claudecode');
         await agent.applyGatedPermissions('ses_test01', 'durevengine');
-        assert.equal(calls, 0, 'ClaudeCode uses CLI permissions and DurevEngine uses its native guard');
+        await agent.applyGatedPermissions('ses_test01', 'dseek');
+        assert.equal(calls, 0, 'ClaudeCode uses CLI permissions, DeepSeek Harness uses its approval bridge and DurevEngine uses its native guard');
     });
 
     test('gated permissions are not patched twice when the server already reports them', async () => {
@@ -10625,8 +10626,9 @@ const MODE_AGENTS = [
         assert.deepEqual(rows[0][0].callback_data, 'engine:durevengine');
         assert.deepEqual(rows[1][0].callback_data, 'engine:opencode');
         assert.deepEqual(rows[2][0].callback_data, 'engine:claudecode');
-        assert.deepEqual(rows[3].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
-        assert.equal(rows[3][2].text, '✅ API');
+        assert.deepEqual(rows[3][0].callback_data, 'engine:dseek');
+        assert.deepEqual(rows[4].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.equal(rows[4][2].text, '✅ API');
     });
 
     test('the engine card offers ClaudeCode access categories', () => {
@@ -10646,8 +10648,31 @@ const MODE_AGENTS = [
         assert.match(card, /claude-sonnet-5-5/);
         const rows = internals.engineMarkup(enPack, state).inline_keyboard;
         assert.deepEqual(rows[2][0].callback_data, 'engine:claudecode');
-        assert.deepEqual(rows[3].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
-        assert.equal(rows[3][1].text, '✅ API');
+        assert.deepEqual(rows[3][0].callback_data, 'engine:dseek');
+        assert.deepEqual(rows[4].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
+        assert.equal(rows[4][1].text, '✅ API');
+    });
+
+    test('the engine card offers DeepSeek Harness access categories', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            activeEngine: string;
+            engineCardText: (pack: unknown, state?: unknown) => string;
+            engineMarkup: (pack: unknown, state?: unknown) => { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+        };
+        internals.activeEngine = 'dseek';
+        const state = {
+            modelProviderFilter: 'free',
+            session: { model: JSON.stringify({ id: 'deepseek-v4.1-flash-free', providerID: 'opencode' }) },
+        };
+        const card = internals.engineCardText(enPack, state);
+        assert.match(card, /DeepSeek Harness \(Free\)/);
+        assert.match(card, /deepseek-v4\.1-flash-free/);
+        const rows = internals.engineMarkup(enPack, state).inline_keyboard;
+        assert.match(rows[3][0].text, /✅ DeepSeek Harness/);
+        assert.equal(rows[3][0].callback_data, 'engine:dseek');
+        assert.deepEqual(rows[4].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.equal(rows[4][1].text, '✅ Free');
     });
 
     test('DurevEngine model card selects the first model when the inherited model is unavailable', async () => {
@@ -14546,6 +14571,31 @@ describe('durevcode engine selection', () => {
         };
         claudeInternals.getPlugin = internals.getPlugin;
         assert.equal(claudeInternals.engine(), claudecode, 'an explicit ClaudeCode engine routes prompts to the ClaudeCode plugin');
+
+        const dseek = { kind: 'dseek' };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE
+                ? opencode
+                : name === PLUGIN_NAMES.DUREVENGINE
+                    ? durevengine
+                    : name === PLUGIN_NAMES.CLAUDECODE
+                        ? claudecode
+                        : name === PLUGIN_NAMES.DSEEK
+                            ? dseek
+                            : null;
+        await internals.handleCallback(
+            {},
+            {},
+            { id: 'cb-engine-port-3', from: { id: 1 }, chat_instance: 'test', data: 'engine:dseek' },
+        );
+        assert.deepEqual(switched, ['durevengine', 'claudecode', 'dseek'], 'the engine callback selects DeepSeek Harness explicitly');
+        const dseekAgent = new DurevcodeAgent({ ...agent.config, engine: 'dseek' });
+        const dseekInternals = dseekAgent as unknown as {
+            getPlugin: (name: string) => unknown;
+            engine: () => unknown;
+        };
+        dseekInternals.getPlugin = internals.getPlugin;
+        assert.equal(dseekInternals.engine(), dseek, 'an explicit DeepSeek Harness engine routes prompts to the dseek plugin');
     });
 
     test('an engine card switches back after the first switch clears watched sessions', async () => {
@@ -14958,6 +15008,38 @@ describe('durevcode engine selection', () => {
         assert.equal(rows.length, 1);
         assert.deepEqual(rows[0].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
         assert.deepEqual(rows[0].map((button) => button.text), ['✅ Go (1)', 'API (2)']);
+    });
+
+    test('DeepSeek Harness provider card lists Go, Free and API categories', async () => {
+        const agent = makeAgent();
+        const replies: Array<{ text: string; markup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined }> = [];
+        const internals = agent as unknown as {
+            activeEngine: string;
+            engineOrNull: () => unknown;
+            lp: (scope: string) => unknown;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            sendProviderCard: (...args: unknown[]) => Promise<void>;
+        };
+        internals.activeEngine = 'dseek';
+        internals.engineOrNull = () => ({
+            listModels: async () => [
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek Go', cost: [{ input: 1, output: 1 }] },
+                { id: 'deepseek-v4.1-flash-free', providerID: 'opencode', name: 'DeepSeek Free', cost: [{ input: 0, output: 0 }] },
+                { id: 'api-model', providerID: 'opencode', name: 'API Model', cost: [{ input: 1, output: 1 }] },
+            ],
+        });
+        internals.lp = () => enPack;
+        internals.safePriorityReply = async (_telegram, _state, text, markup) => {
+            replies.push({ text: String(text), markup: markup as typeof replies[number]['markup'] });
+        };
+        await internals.sendProviderCard({}, {});
+        assert.equal(replies.length, 1);
+        assert.match(replies[0].text, /DeepSeek Harness access/);
+        assert.match(replies[0].text, /✅ DeepSeek Harness Go · 1/);
+        const rows = replies[0].markup?.inline_keyboard ?? [];
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rows[0].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.deepEqual(rows[0].map((button) => button.text), ['✅ Go (1)', 'Free (1)', 'API (2)']);
     });
 
     test('OpenCode provider card still renders access categories when the catalog fails', async () => {
@@ -15427,6 +15509,11 @@ describe('durevcode per-topic engines', () => {
             'ClaudeCode picks the Go Haiku model at LOW effort',
         );
         assert.deepEqual(
+            internals.engineDefaultModel('dseek', 'modelsdev', models),
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+            'DeepSeek Harness picks the Go DeepSeek model at MAX effort',
+        );
+        assert.deepEqual(
             internals.engineDefaultModel('claudecode', 'modelsdev', [
                 { id: 'claude-haiku-5-5-20251001', providerID: 'opencode-go', name: 'Claude Haiku 5.5', variants: [{ id: 'low' }] },
             ]),
@@ -15625,6 +15712,70 @@ describe('durevcode per-topic engines', () => {
         assert.equal(state.session.model, JSON.stringify({ id: 'claude-haiku-5-5', providerID: 'opencode-go', variant: 'low' }));
     });
 
+    test('switching to DeepSeek Harness selects and stamps the Go DeepSeek default', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const dseek = stubEngineRows('dseek');
+        dseek.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'low' }, { id: 'max' }] },
+            { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku 5.5' },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        dseek.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string; model: string }; engine: string; threadId: number | null }>;
+            messageStamps: Map<string, { engine: string; provider: string; model: string }>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.DSEEK ? dseek : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-dseek-default',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engine:dseek',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+        ], 'the new DeepSeek Harness session receives the Go DeepSeek default');
+        const next = [...internals.watched.values()].find((entry) => entry.threadId === threadId);
+        assert.equal(next?.engine, 'dseek');
+        assert.equal(next?.session.model, JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' }));
+        const stamp = internals.messageStamps.get('1:501');
+        assert.equal(stamp?.engine, enPack.ENGINE_DSEEK_LABEL);
+        assert.match(stamp?.provider ?? '', /OpenCode Go/);
+        assert.equal(stamp?.model, 'deepseek-v4.1-flash');
+        await (agent as unknown as {
+            sendModelCard: (t: unknown, o: unknown, s: unknown, page: number | null, messageId: number | null) => Promise<void>;
+        }).sendModelCard(telegram, dseek, next as unknown as never, null, null);
+        const modelCard = [...calls].reverse().find((call) =>
+            call.op === 'send' && JSON.stringify((call.params as Record<string, unknown>).reply_markup ?? '').includes('modelp:'));
+        const rows = (modelCard?.params as {
+            reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data: string }>> };
+        } | undefined)?.reply_markup?.inline_keyboard ?? [];
+        const checked = rows.flat().find((button) =>
+            button.callback_data === `modelp:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`);
+        assert.ok(checked?.text.startsWith(EMOJI.check), 'the model card marks the Go DeepSeek default');
+        const maxEffort = rows.flat().find((button) => button.callback_data === 'modelvariant:max');
+        assert.ok(maxEffort?.text.startsWith(EMOJI.check), 'the model card marks MAX effort');
+    });
+
     test('switching to ClaudeCode selects and stamps the Go Haiku default', async () => {
         const agent = makeAgent({ perTopicEngine: true });
         const { telegram, calls } = stubTelegram();
@@ -15776,6 +15927,7 @@ describe('durevcode per-topic engines', () => {
         assert.ok(keys.includes('eng:durevengine'));
         assert.ok(keys.includes('eng:opencode'));
         assert.ok(keys.includes('eng:claudecode'));
+        assert.ok(keys.includes('eng:dseek'));
         assert.ok(keys.includes('engp:a:go'));
         assert.ok(keys.includes('engp:a:free'));
         assert.ok(keys.includes(`engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`));
@@ -16314,7 +16466,7 @@ describe('durevcode per-topic engines', () => {
         assert.match(card, /ClaudeCode \(API\)/);
         const rows = internals.engineMarkup(enPack, state).inline_keyboard;
         assert.match(rows[2][0].text, /✅ ClaudeCode/);
-        assert.equal(rows[3][1].callback_data, 'ocp:personal');
+        assert.equal(rows[4][1].callback_data, 'ocp:personal');
     });
 
     test('creates a fresh topic directly on the engine named by its first message', async () => {
@@ -16361,6 +16513,9 @@ describe('durevcode per-topic engines', () => {
         assert.equal(internals.requestedEngineFromText('/engine claudecode'), 'claudecode');
         assert.equal(internals.requestedEngineFromText('/engine@bot durevcode'), 'durevengine');
         assert.equal(internals.requestedEngineFromText('/engine opencode'), 'opencode');
+        assert.equal(internals.requestedEngineFromText('/engine dseek'), 'dseek');
+        assert.equal(internals.requestedEngineFromText('/engine dsh'), 'dseek');
+        assert.equal(internals.requestedEngineFromText('/engine deepseek-harness'), 'dseek');
         assert.equal(internals.requestedEngineFromText('/engine'), null);
         assert.equal(internals.requestedEngineFromText('hello'), null);
     });
@@ -16476,6 +16631,221 @@ describe('durevcode engine handoff', () => {
     test('stripEngineHandoff removes the carried context from echoed user prompts', () => {
         const prompt = '[durevcode-handoff from=opencode]\nUser: old\n[/durevcode-handoff]\n\nnew task';
         assert.equal(stripEngineHandoff(prompt), 'new task');
+    });
+
+    test('parseHandoffMessages converts compact entries into provider history messages', () => {
+        const messages = parseHandoffMessages([
+            'User: fix the build',
+            'Assistant: working on it',
+            'Tool: bash [ok]: make',
+            'Files: src/a.ts, src/b.ts',
+            'User: next task',
+        ].join('\n'));
+        assert.deepEqual(messages, [
+            { role: 'user', content: 'fix the build' },
+            { role: 'assistant', content: 'working on it\nTool: bash [ok]: make\nFiles: src/a.ts, src/b.ts' },
+            { role: 'user', content: 'next task' },
+        ]);
+        assert.equal(parseHandoffMessages('')[0], undefined);
+    });
+
+    test('DurevEngine receives handoff through seeded history and records applied metadata', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            enqueuePrompt: (state: unknown, text: string, lane?: number | null, key?: string) => void;
+            pumpPrompts: (telegram: unknown, engine: unknown, state: unknown) => Promise<void>;
+        };
+        (agent as unknown as { activeEngine: string }).activeEngine = 'durevengine';
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            engine: string;
+            engineHandoff: string | null;
+            engineHandoffFrom: string | null;
+            engineHandoffApplied: { from: string; chars: number; at: number } | null;
+            promptNextAttemptAt: number;
+            confirming: unknown;
+        };
+        state.engine = 'durevengine';
+        state.engineHandoff = 'User: old task\nAssistant: earlier result';
+        state.engineHandoffFrom = 'opencode';
+        const prompts: string[] = [];
+        const seeded: Array<{ sessionId: string; messages: unknown[] }> = [];
+        const fake = {
+            sendPrompt: async (_sessionId: string, text: string) => {
+                prompts.push(text);
+                return { admitted: true, busy: false };
+            },
+            seedHistory: (sessionId: string, messages: unknown[]) => {
+                seeded.push({ sessionId, messages });
+                return true;
+            },
+            ensureServer: async () => true,
+        };
+        agent.enqueuePrompt(state, 'next task', undefined, 'handoff-seed-1');
+        state.promptNextAttemptAt = 0;
+        await agent.pumpPrompts(telegram, fake, state);
+        assert.equal(prompts.length, 1);
+        assert.equal(seeded.length, 1);
+        assert.equal(seeded[0].sessionId, SESSION.id);
+        assert.deepEqual(seeded[0].messages, [
+            { role: 'user', content: 'old task' },
+            { role: 'assistant', content: 'earlier result' },
+        ]);
+        assert.ok(!prompts[0].includes('[durevcode-handoff'));
+        assert.ok(prompts[0].includes('next task'));
+        assert.equal(state.engineHandoff, null);
+        assert.ok(state.engineHandoffApplied);
+        assert.equal(state.engineHandoffApplied!.from, 'opencode');
+        assert.equal(state.engineHandoffApplied!.chars, 'User: old task\nAssistant: earlier result'.length);
+        assert.ok(state.engineHandoffApplied!.at > 0);
+    });
+
+    test('DurevEngine handoff falls back to prompt prefix when history seeding is unavailable', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            enqueuePrompt: (state: unknown, text: string, lane?: number | null, key?: string) => void;
+            pumpPrompts: (telegram: unknown, engine: unknown, state: unknown) => Promise<void>;
+        };
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            engine: string;
+            engineHandoff: string | null;
+            engineHandoffFrom: string | null;
+            promptNextAttemptAt: number;
+            confirming: unknown;
+        };
+        state.engine = 'durevengine';
+        state.engineHandoff = 'User: old task';
+        state.engineHandoffFrom = 'claudecode';
+        const prompts: string[] = [];
+        const fake = {
+            sendPrompt: async (_sessionId: string, text: string) => {
+                prompts.push(text);
+                return { admitted: true, busy: false };
+            },
+            seedHistory: () => false,
+            ensureServer: async () => true,
+        };
+        agent.enqueuePrompt(state, 'next task', undefined, 'handoff-seed-2');
+        state.promptNextAttemptAt = 0;
+        await agent.pumpPrompts(telegram, fake, state);
+        assert.ok(prompts[0].includes('[durevcode-handoff from=claudecode]'));
+        assert.ok(prompts[0].includes('User: old task'));
+    });
+
+    test('doctor checks cover storage, binaries, event streams and environment', () => {
+        const agent = makeAgent() as unknown as {
+            doctorChecks: () => Array<{ id: string; status: string; detail: string }>;
+            reportStartupDoctor: () => void;
+        };
+        const checks = agent.doctorChecks();
+        const ids = checks.map((check) => check.id);
+        for (const id of ['locks', 'state', 'engineStorage', 'permissions', 'bridge', 'binaries', 'eventServer', 'eventStream', 'watcher', 'health', 'queues', 'env']) {
+            assert.ok(ids.includes(id), `missing doctor check ${id}`);
+        }
+        assert.ok(checks.every((check) => check.detail.length > 0));
+        agent.reportStartupDoctor();
+        for (const pack of [enPack, ruPack, zhPack, hiPack]) {
+            const text = pack.doctorReportText({ now: Date.now(), checks, warningCount: 1, failCount: 0 });
+            assert.ok(text.includes('Doctor'));
+            assert.ok(text.includes(checks[0].detail.slice(0, 10)));
+            const handoff = pack.handoffShowText({
+                enabled: true,
+                pendingFrom: 'opencode',
+                pendingChars: 42,
+                applied: { from: 'claudecode', chars: 17, at: Date.now() - 5000 },
+                now: Date.now(),
+            });
+            assert.ok(handoff.includes('42'));
+            assert.ok(handoff.includes('17'));
+        }
+    });
+
+    test('native ClaudeCode subagent transcript events stream through a subagent lane', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            activeEngine: string;
+            engineKindOf: () => string;
+            engineOrNull: () => unknown;
+            contendedRuns: Array<{ sessionId: string; nativeTranscript?: boolean; finished: boolean }>;
+        };
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            laneChatId: number | null;
+            threadId: number | null;
+        };
+        state.threadId = 7;
+        agent.activeEngine = 'claudecode';
+        agent.engineKindOf = () => 'claudecode';
+        const childId = 'claude-sub-agent-lane';
+        const fakePlugin = {
+            getSession: async (id: string) => id === childId ? {
+                id: childId,
+                title: 'Subagent task',
+                directory: '/repo',
+                agent: '',
+                model: 'claude-haiku-5-5',
+                parent_id: SESSION.id,
+                time_created: 1,
+                time_updated: 2,
+                cost: 0,
+                tokens_input: 0,
+                tokens_output: 0,
+                tokens_reasoning: 0,
+                external: true,
+            } : null,
+            readEvents: async () => [
+                { key: 'sub:t1', event: { kind: 'text', text: 'Subagent output', time: 10 } },
+                { key: 'sub:s1', event: { kind: 'step', tokens: 2, tokensIn: 1, tokensOut: 1, cost: 0, finish: 'stop', time: 11 } },
+            ],
+        };
+        agent.engineOrNull = () => fakePlugin;
+        await (agent as unknown as {
+            handleNativeTranscriptEvent: (
+                t: unknown,
+                childId: string,
+                key: string,
+                event: unknown,
+                kind?: string,
+            ) => Promise<boolean>;
+        }).handleNativeTranscriptEvent(telegram, childId, 'sub:t1', { kind: 'text', text: 'Subagent output', time: 10 }, 'claudecode');
+        const run = agent.contendedRuns.find((entry) => entry.sessionId === childId);
+        assert.ok(run);
+        assert.equal(run.nativeTranscript, true);
+        assert.equal(run.finished, true);
+        const sentTexts = calls.filter((call) => call.op === 'send').map((call) => String((call.params as Record<string, unknown>).text ?? ''));
+        assert.ok(sentTexts.some((text) => text.includes('Subagent output') && text.includes('#subagent')));
+    });
+
+    test('adaptive reconciliation treats connected push streams as healthy for every engine', () => {
+        const agent = makeAgent({ perTopicEngine: true }) as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            eventSources: Map<string, { status: () => Record<string, unknown> }>;
+            eventStreamHealthyFor: (state: unknown) => boolean;
+            sessionPollDelay: (state: unknown) => number;
+        };
+        agent.eventSources.set('opencode', { status: () => ({ transport: 'sse', state: 'connected' }) });
+        agent.eventSources.set('claudecode', { status: () => ({ transport: 'push', state: 'connected' }) });
+        agent.eventSources.set('durevengine', { status: () => ({ transport: 'sse', state: 'reconnecting' }) });
+        assert.equal(agent.eventStreamHealthyFor({ engine: 'opencode' }), true);
+        assert.equal(agent.eventStreamHealthyFor({ engine: 'claudecode' }), true);
+        assert.equal(agent.eventStreamHealthyFor({ engine: 'durevengine' }), false);
+        const busy = {
+            finalized: false,
+            stopMessageId: null,
+            stopButtonOn: false,
+            promptQueue: [] as string[],
+            cliRun: null,
+            confirming: null,
+            thinkingActive: false,
+            pending: [] as unknown[],
+            pendingTodos: false,
+            knownQuestions: [] as string[],
+            knownPerms: [] as string[],
+            turnPending: false,
+            liveTool: null,
+            liveCandidates: new Map<string, unknown>(),
+            priorityReplies: [] as unknown[],
+        };
+        assert.equal(agent.sessionPollDelay({ ...busy, engine: 'opencode' }), 3000);
+        assert.equal(agent.sessionPollDelay({ ...busy, engine: 'claudecode' }), 3000);
+        assert.equal(agent.sessionPollDelay({ ...busy, engine: 'durevengine' }), 1000);
     });
 });
 

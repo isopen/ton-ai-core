@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, promises as fsPromises, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { accessSync, closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, promises as fsPromises, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { ChatMutationClass, ChatPacerOptions, ChatPacerPriority, TelegramChatPacer, TelegramRateGovernor } from './governor';
 import { SSE_RECONCILE_MULTIPLIER, WAKE_DEBOUNCE_MS, pendingWakeDelayMs, sessionPollDelayMs } from './poll-scheduler';
@@ -64,6 +64,8 @@ import { DurevcodePlugin, DUREVENGINE_PROVIDERS } from '@ton-ai/durevengine';
 import type { ChatProvider } from '@ton-ai/durevengine';
 import { ClaudeCodePlugin } from '@ton-ai/claudecode';
 import type { ClaudeCodeConfig } from '@ton-ai/claudecode';
+import { DseekPlugin } from '@ton-ai/dseek';
+import type { DseekConfig } from '@ton-ai/dseek';
 import { GigaChatPlugin, GIGACHAT_DEFAULT_MODEL } from '@ton-ai/gigachat';
 import type { GigaChatConfig } from '@ton-ai/gigachat';
 import { CloudRuPlugin, CLOUDRU_DEFAULT_MODEL } from '@ton-ai/cloudru';
@@ -133,6 +135,8 @@ import * as ruPack from './langs/ru';
 import * as zhPack from './langs/zh';
 import * as hiPack from './langs/hi';
 import { opencodeSourceDisplay } from './langs';
+import type { DoctorCheckId, DoctorCheckView } from './langs';
+import { isPidAlive, lockPathFor, sharedChatLockPath } from './lock';
 
 export type BotLangPack = {
     [K in keyof typeof enPack]: typeof enPack[K] extends string ? string : typeof enPack[K];
@@ -160,6 +164,34 @@ const HANDOFF_ENTRY_CHARS = 500;
 
 export function stripEngineHandoff(text: string): string {
     return text.replace(HANDOFF_BLOCK_RE, '').trim();
+}
+
+export interface EngineHandoffApplied {
+    from: DurevengineKind;
+    chars: number;
+    at: number;
+}
+
+export function parseHandoffMessages(text: string): Array<{ role: 'user' | 'assistant'; content: string }> {
+    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const rawLine of String(text || '').split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const separator = line.indexOf(': ');
+        const label = separator > 0 ? line.slice(0, separator) : '';
+        const body = separator > 0 ? line.slice(separator + 2).trim() : line;
+        if (!body) continue;
+        if (label === 'User') {
+            messages.push({ role: 'user', content: body });
+        } else if (label === 'Assistant') {
+            messages.push({ role: 'assistant', content: body });
+        } else if (label === 'Tool' || label === 'Files') {
+            const last = messages[messages.length - 1];
+            if (last && last.role === 'assistant') last.content = `${last.content}\n${label}: ${body}`.slice(0, 4000);
+            else messages.push({ role: 'assistant', content: `${label}: ${body}` });
+        }
+    }
+    return messages.slice(-HANDOFF_MAX_ENTRIES);
 }
 
 export function stripPromptDirectiveEcho(text: string): string {
@@ -199,6 +231,7 @@ export const PLUGIN_NAMES = {
     TELEGRAM: 'telegram-bot-api',
     OPENCODE: 'opencode',
     CLAUDECODE: 'claudecode',
+    DSEEK: 'dseek',
     DUREVENGINE: 'durevcode',
     MODELSDEV: 'modelsdev',
     GIGACHAT: 'gigachat',
@@ -207,18 +240,19 @@ export const PLUGIN_NAMES = {
     WHISPER: 'whisper',
 } as const;
 
-export type DurevengineKind = 'durevengine' | 'opencode' | 'claudecode';
+export type DurevengineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek';
 
 export type DurevengineProvider = 'cloudru' | 'gigachat' | 'huggingface' | 'modelsdev';
 
 function isEngineKind(value: unknown): value is DurevengineKind {
-    return value === 'durevengine' || value === 'opencode' || value === 'claudecode';
+    return value === 'durevengine' || value === 'opencode' || value === 'claudecode' || value === 'dseek';
 }
 
 function normalizeEngineKind(value: unknown): DurevengineKind | undefined {
     if (isEngineKind(value)) return value;
     if (value === 'durevcode') return 'durevengine';
     if (value === 'claude' || value === 'claude-code') return 'claudecode';
+    if (value === 'dseek' || value === 'dsh' || value === 'deepseek' || value === 'deepseek-harness' || value === 'deepseekharness') return 'dseek';
     return undefined;
 }
 
@@ -587,6 +621,7 @@ export interface PersistedSession {
     questMsgs?: Array<{ msgId: number; reqId: string; questions?: string[]; pollId?: string; pollLabels?: string[]; finToken?: string; pollMultiple?: boolean; authorUid?: number; votersTracked?: boolean; voters?: Array<[number, number[]]>; votes?: number[] }>;
     handoff?: string;
     handoffFrom?: DurevengineKind;
+    handoffApplied?: EngineHandoffApplied;
 }
 
 const PERSISTED_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -671,6 +706,7 @@ export interface DurevcodeConfig extends AgentConfig {
     telegram: TelegramBotConfig;
     opencode: OpencodeConfig;
     claudecode?: ClaudeCodeConfig;
+    dseek?: DseekConfig;
     durevcode: DurevcodeWatchConfig;
     whisper?: DurevcodeWhisperConfig;
     engine?: DurevengineKind;
@@ -745,6 +781,7 @@ interface ContendedRun {
     pendingText: string;
     finished: boolean;
     finishedAt: number;
+    nativeTranscript?: boolean;
 }
 
 interface WatchedSession {
@@ -798,6 +835,7 @@ interface WatchedSession {
     pendingKeys: Map<string, number>;
     engineHandoff: string | null;
     engineHandoffFrom: DurevengineKind | null;
+    engineHandoffApplied: EngineHandoffApplied | null;
     liveTool: { key: string; messageId: number | null; event: RadarEvent; done: boolean; lastText: string; lastEditAt: number; startedAt: number; failCount: number; progressText?: string; progressKey?: string; progressAt?: number; progressDirty?: boolean; contentDirty?: boolean; lastContentSig?: string; posting?: boolean } | null;
     liveCandidates: Map<string, { event: Extract<RadarEvent, { kind: 'tool' }>; at: number }>;
     pendingTodos: boolean;
@@ -1073,6 +1111,7 @@ export class DurevcodeAgent extends BaseAgent {
     private lastVoiceStats = new Map<string, { audioSec: number; processingMs: number; model: string; at: number }>();
     private settingsOverrides: Record<string, boolean | number | string> = {};
     private settingsScopes: Record<string, Record<string, boolean | number | string>> = {};
+    private engineHandoffEnabled = true;
     private settingsBaseline: Record<string, boolean | number | string> = {};
     private plainChatMode = false;
     private plainLanes = new Map<number, string>();
@@ -1106,6 +1145,7 @@ export class DurevcodeAgent extends BaseAgent {
         const configuredEngine = normalizeEngineKind(config.engine);
         this.activeEngine = configuredEngine && config.engine !== undefined ? configuredEngine : 'opencode';
         this.activeProvider = normalizeEngineProvider(config.engineProvider) ?? this.autoEngineProvider();
+        this.engineHandoffEnabled = config.durevcode.engineHandoff !== false;
         this.applyChatModeConfig();
         setBotLang(this.config.durevcode.lang ?? 'en');
         for (const def of SETTINGS_DEFS) {
@@ -1146,6 +1186,8 @@ export class DurevcodeAgent extends BaseAgent {
         console.log('opencode plugin registered');
         await this.registerPlugin(new ClaudeCodePlugin(opencode));
         console.log('claudecode plugin registered');
+        await this.registerPlugin(new DseekPlugin(opencode));
+        console.log('dseek plugin registered');
         await this.registerPlugin(new ModelsDevPlugin());
         console.log('modelsdev plugin registered');
         if (this.cloudruConfig().apiKey) {
@@ -1273,6 +1315,9 @@ export class DurevcodeAgent extends BaseAgent {
                 || process.env.DUREVCODE_CLAUDECODE_DISALLOWED_TOOLS
                 || undefined,
             secretGuard: configured.secretGuard ?? (process.env.DUREVCODE_CLAUDECODE_SECRET_GUARD !== '0'),
+            permissionBridge: configured.permissionBridge ?? (process.env.DUREVCODE_CLAUDECODE_PERMISSION_BRIDGE !== '0'),
+            permissionTimeoutMs: configured.permissionTimeoutMs
+                ?? this.numericEnv('DUREVCODE_CLAUDECODE_PERMISSION_TIMEOUT_MS', 300000, 1000, 1800000),
             timeoutMs: configured.timeoutMs
                 ?? this.config.engineTimeoutMs
                 ?? this.numericEnv('DUREVCODE_CLAUDECODE_TIMEOUT_MS', 300000, 1000, 1800000),
@@ -1295,6 +1340,37 @@ export class DurevcodeAgent extends BaseAgent {
             watchBackfillMinutes: configured.watchBackfillMinutes ?? 0,
             continueExternal: configured.continueExternal ?? true,
             externalIdleMs: configured.externalIdleMs ?? 15000,
+        };
+    }
+
+    private dseekConfig(): DseekConfig {
+        const configured: Partial<DseekConfig> = this.config.dseek || {};
+        const rawMaxTokens = configured.maxTokens ?? Number(process.env.DUREVCODE_DSEEK_MAX_TOKENS);
+        return {
+            ...configured,
+            binPath: configured.binPath || process.env.DUREVCODE_DSEEK_BIN || process.env.DUREVCODE_DSH_BIN || 'dsh',
+            profile: configured.profile || process.env.DUREVCODE_DSEEK_PROFILE || 'sdk',
+            model: configured.model || process.env.DUREVCODE_DSEEK_MODEL || 'opencode-go/deepseek-v4.1-flash',
+            permissionMode: configured.permissionMode
+                || (process.env.DUREVCODE_DSEEK_PERMISSION_MODE as DseekConfig['permissionMode'])
+                || 'workspace-write',
+            timeoutMs: configured.timeoutMs
+                ?? this.config.engineTimeoutMs
+                ?? this.numericEnv('DUREVCODE_DSEEK_TIMEOUT_MS', 300000, 100, 1800000),
+            permissionTimeoutMs: configured.permissionTimeoutMs
+                ?? this.numericEnv('DUREVCODE_DSEEK_PERMISSION_TIMEOUT_MS', 300000, 100, 1800000),
+            ...(Number.isFinite(Number(rawMaxTokens)) && Number(rawMaxTokens) > 0
+                ? { maxTokens: Math.floor(Number(rawMaxTokens)) }
+                : {}),
+            statePath: configured.statePath
+                || process.env.DUREVCODE_DSEEK_STATE_PATH
+                || join(homedir(), '.local', 'share', 'durevcode', 'dseek.json'),
+            eventDir: configured.eventDir
+                || process.env.DUREVCODE_DSEEK_EVENT_DIR
+                || join(homedir(), '.local', 'share', 'durevcode', 'dseek-events'),
+            ...(configured.dshHome || process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME
+                ? { dshHome: configured.dshHome || process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME }
+                : {}),
         };
     }
 
@@ -1326,7 +1402,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private perTopicEngineKinds(): DurevengineKind[] {
-        return ['durevengine', 'opencode', 'claudecode'];
+        return ['durevengine', 'opencode', 'claudecode', 'dseek'];
     }
 
     private engineKindOf(state?: Pick<WatchedSession, 'engine'> | null): DurevengineKind {
@@ -1345,7 +1421,9 @@ export class DurevcodeAgent extends BaseAgent {
             ? PLUGIN_NAMES.DUREVENGINE
             : kind === 'claudecode'
                 ? PLUGIN_NAMES.CLAUDECODE
-                : PLUGIN_NAMES.OPENCODE;
+                : kind === 'dseek'
+                    ? PLUGIN_NAMES.DSEEK
+                    : PLUGIN_NAMES.OPENCODE;
         const plugin = this.getPlugin<OpencodePlugin>(name);
         if (!plugin) throw new Error(`${kind} engine plugin is not available`);
         this.enginePluginKeys.set(plugin as object, this.engineKeyOf(kind, this.activeProvider));
@@ -1381,7 +1459,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private isAccessEngine(kind: DurevengineKind = this.activeEngine): boolean {
-        return kind === 'opencode' || kind === 'claudecode';
+        return kind === 'opencode' || kind === 'claudecode' || kind === 'dseek';
     }
 
     private isEngineActive(kind: DurevengineKind = this.activeEngine): boolean {
@@ -1389,7 +1467,9 @@ export class DurevcodeAgent extends BaseAgent {
             ? PLUGIN_NAMES.DUREVENGINE
             : kind === 'claudecode'
                 ? PLUGIN_NAMES.CLAUDECODE
-                : PLUGIN_NAMES.OPENCODE;
+                : kind === 'dseek'
+                    ? PLUGIN_NAMES.DSEEK
+                    : PLUGIN_NAMES.OPENCODE;
         return this.isPluginActive(name);
     }
 
@@ -1616,6 +1696,18 @@ export class DurevcodeAgent extends BaseAgent {
                 ?? usable.find((model) => text(model).includes('claude'));
             return ref(exact ?? haiku ?? claude ?? go[0] ?? usable[0]);
         }
+        if (kind === 'dseek') {
+            const flash1017 = go.find((model) => {
+                const label = text(model);
+                return label.includes('deepseek') && label.includes('v4.1') && label.includes('flash') && label.includes('1017');
+            });
+            const exact = flash1017
+                ?? find(go, 'deepseek-v4.1-flash')
+                ?? find(usable, 'deepseek-v4.1-flash');
+            const deepseek = go.find((model) => text(model).includes('deepseek'))
+                ?? usable.find((model) => text(model).includes('deepseek'));
+            return ref(exact ?? deepseek ?? go[0] ?? usable[0]);
+        }
         if (kind === 'opencode' || (kind === 'durevengine' && provider === 'modelsdev')) {
             const flash1017 = go.find((model) => {
                 const label = text(model);
@@ -1735,6 +1827,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (raw === 'durevengine' || raw === 'durevcode') return 'durevengine';
         if (raw === 'opencode') return 'opencode';
         if (raw === 'claudecode' || raw === 'claude' || raw === 'claude-code') return 'claudecode';
+        if (raw === 'dseek' || raw === 'dsh' || raw === 'deepseek' || raw === 'deepseek-harness' || raw === 'deepseekharness') return 'dseek';
         return null;
     }
 
@@ -2076,6 +2169,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.enginesInitialized) return;
         await this.activatePlugin(PLUGIN_NAMES.OPENCODE, this.config.opencode);
         await this.activatePlugin(PLUGIN_NAMES.CLAUDECODE, this.claudeCodeConfig());
+        await this.activatePlugin(PLUGIN_NAMES.DSEEK, this.dseekConfig());
         for (const kind of this.readyProviderKinds()) {
             try {
                 const provider = await this.buildEngineProvider(kind);
@@ -2095,7 +2189,7 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async prefetchEngineSessionLists(): Promise<void> {
         const window = Math.max(AUTO_PICK_WINDOW_MIN, (this.config.durevcode.maxSessions ?? 0) * AUTO_PICK_WINDOW_MULT);
-        for (const name of [PLUGIN_NAMES.OPENCODE, PLUGIN_NAMES.CLAUDECODE, PLUGIN_NAMES.DUREVENGINE]) {
+        for (const name of [PLUGIN_NAMES.OPENCODE, PLUGIN_NAMES.CLAUDECODE, PLUGIN_NAMES.DSEEK, PLUGIN_NAMES.DUREVENGINE]) {
             const plugin = this.getPlugin<OpencodePlugin>(name);
             if (!plugin) continue;
             try {
@@ -2234,7 +2328,7 @@ export class DurevcodeAgent extends BaseAgent {
 
     private eventStreamHealthyFor(state: WatchedSession): boolean {
         const status = this.eventSources.get(this.engineKindOf(state))?.status();
-        return status?.transport === 'sse' && status.state === 'connected';
+        return Boolean(status && status.transport !== 'none' && status.state === 'connected');
     }
 
     private sessionPollDelay(state: WatchedSession): number {
@@ -2282,7 +2376,7 @@ export class DurevcodeAgent extends BaseAgent {
                 }
                 const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
                 if (!telegram) return;
-                this.queueServerEvent(telegram, epoch, event);
+                this.queueServerEvent(telegram, epoch, event, kind);
                 this.wakeSessionForEvent(event);
             };
             let reportedAt = 0;
@@ -2310,11 +2404,16 @@ export class DurevcodeAgent extends BaseAgent {
         }
     }
 
-    private queueServerEvent(telegram: TelegramBotPlugin, epoch: number, event: OpencodeServerEvent): void {
+    private queueServerEvent(
+        telegram: TelegramBotPlugin,
+        epoch: number,
+        event: OpencodeServerEvent,
+        kind?: DurevengineKind,
+    ): void {
         const sessionId = serverEventSessionId(event);
         const deliver = (): Promise<void> => {
             if (this.engineEpoch !== epoch || this.agentStopping) return Promise.resolve();
-            return this.handleServerEvent(telegram, event);
+            return this.handleServerEvent(telegram, event, kind);
         };
         let task: Promise<void>;
         if (sessionId) {
@@ -2676,7 +2775,7 @@ export class DurevcodeAgent extends BaseAgent {
         const oldId = state.session.id;
         const oldEngine = state.engine;
         let handoff: { from: DurevengineKind; text: string } | null = null;
-        if (this.config.durevcode.engineHandoff !== false) {
+        if (this.engineHandoffEnabled) {
             const oldPlugin = this.engineOrNull({ engine: oldEngine });
             const handoffText = await this.collectEngineHandoff(oldPlugin, oldId, oldEngine);
             if (handoffText) handoff = { from: oldEngine, text: handoffText };
@@ -2826,6 +2925,7 @@ export class DurevcodeAgent extends BaseAgent {
     private engineStampLabel(kind: DurevengineKind = this.activeEngine): string {
         if (kind === 'durevengine') return enPack.ENGINE_DUREVENGINE_LABEL;
         if (kind === 'claudecode') return enPack.ENGINE_CLAUDECODE_LABEL;
+        if (kind === 'dseek') return enPack.ENGINE_DSEEK_LABEL;
         return enPack.ENGINE_OPENCODE_LABEL;
     }
 
@@ -2857,7 +2957,8 @@ export class DurevcodeAgent extends BaseAgent {
         modelID: string,
         state?: Pick<WatchedSession, 'engine' | 'engineProvider'> | null,
     ): ModelAccessCategory | undefined {
-        if (this.engineKindOf(state) !== 'opencode') return undefined;
+        const stateKind = this.engineKindOf(state);
+        if (stateKind !== 'opencode' && stateKind !== 'dseek') return undefined;
         const catalog = this.cachedModelCatalog(state);
         if (!catalog || catalog.length === 0) return undefined;
         const bare = (id: string): string => (id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id);
@@ -2878,7 +2979,7 @@ export class DurevcodeAgent extends BaseAgent {
         const kind = this.engineKindOf(state);
         const source = modelID || this.stampModelByEngine.get(kind) || this.lastStampModel || '';
         const model = this.cleanStampPart(displayModel(source));
-        const category = kind === 'opencode'
+        const category = kind === 'opencode' || kind === 'dseek'
             ? this.stampAccessCategory(providerID, model, state)
             : undefined;
         const provider = this.stampProviderLabel(
@@ -2963,7 +3064,7 @@ export class DurevcodeAgent extends BaseAgent {
         }
         return this.stampInfo(
             this.cleanStampPart(this.lastStampProvider),
-            this.stampModelByEngine.get('opencode') || '',
+            this.stampModelByEngine.get(this.activeEngine) || this.stampModelByEngine.get('opencode') || '',
         );
     }
 
@@ -2991,7 +3092,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private stripRuntimeStamp(text: string, html: boolean): string {
-        const label = `(?:${enPack.ENGINE_DUREVENGINE_LABEL}|${enPack.ENGINE_OPENCODE_LABEL}|${enPack.ENGINE_CLAUDECODE_LABEL})`;
+        const label = `(?:${enPack.ENGINE_DUREVENGINE_LABEL}|${enPack.ENGINE_OPENCODE_LABEL}|${enPack.ENGINE_CLAUDECODE_LABEL}|${enPack.ENGINE_DSEEK_LABEL})`;
         if (html) {
             return text.replace(new RegExp(`\\n{0,2}<i>${label}(?:, [^\\n<]*)?<\\/i>\\s*$`), '').trimEnd();
         }
@@ -3200,7 +3301,9 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private accessEngineLabel(pack: BotLangPack, kind: DurevengineKind = this.activeEngine): string {
-        return kind === 'claudecode' ? pack.ENGINE_CLAUDECODE_LABEL : pack.ENGINE_OPENCODE_LABEL;
+        if (kind === 'claudecode') return pack.ENGINE_CLAUDECODE_LABEL;
+        if (kind === 'dseek') return pack.ENGINE_DSEEK_LABEL;
+        return pack.ENGINE_OPENCODE_LABEL;
     }
 
     private accessEngineKind(kind: DurevengineKind = this.activeEngine): ModelAccessEngine {
@@ -3228,7 +3331,9 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private accessHint(pack: BotLangPack, kind: DurevengineKind = this.activeEngine): string {
-        return kind === 'claudecode' ? pack.CLAUDE_ACCESS_HINT : pack.OPENCODE_ACCESS_HINT;
+        if (kind === 'claudecode') return pack.CLAUDE_ACCESS_HINT;
+        if (kind === 'dseek') return pack.DSEEK_ACCESS_HINT;
+        return pack.OPENCODE_ACCESS_HINT;
     }
 
     private engineMarkup(pack: BotLangPack, state?: WatchedSession): InlineKeyboardMarkup {
@@ -3237,10 +3342,12 @@ export class DurevcodeAgent extends BaseAgent {
         const own = kind === 'durevengine' ? `✅ ${pack.ENGINE_DUREVENGINE_LABEL}` : pack.ENGINE_DUREVENGINE_LABEL;
         const open = kind === 'opencode' ? `✅ ${pack.ENGINE_OPENCODE_LABEL}` : pack.ENGINE_OPENCODE_LABEL;
         const claude = kind === 'claudecode' ? `✅ ${pack.ENGINE_CLAUDECODE_LABEL}` : pack.ENGINE_CLAUDECODE_LABEL;
+        const dseek = kind === 'dseek' ? `✅ ${pack.ENGINE_DSEEK_LABEL}` : pack.ENGINE_DSEEK_LABEL;
         const rows: InlineKeyboardMarkup['inline_keyboard'] = [
             [{ text: own, callback_data: 'engine:durevengine' }],
             [{ text: open, callback_data: 'engine:opencode' }],
             [{ text: claude, callback_data: 'engine:claudecode' }],
+            [{ text: dseek, callback_data: 'engine:dseek' }],
         ];
         const categoryEngine = this.accessCategoryKind(target);
         if (categoryEngine) {
@@ -3258,6 +3365,7 @@ export class DurevcodeAgent extends BaseAgent {
             { kind: 'durevengine', label: pack.ENGINE_DUREVENGINE_LABEL },
             { kind: 'opencode', label: pack.ENGINE_OPENCODE_LABEL },
             { kind: 'claudecode', label: pack.ENGINE_CLAUDECODE_LABEL },
+            { kind: 'dseek', label: pack.ENGINE_DSEEK_LABEL },
         ];
         return engines.map((item) => ([{
             text: `${item.kind === kind ? `${EMOJI.check} ` : ''}${item.label}`,
@@ -3774,7 +3882,11 @@ export class DurevcodeAgent extends BaseAgent {
         }
         const counts = failed ? null : countModelsByAccess(models, this.accessEngineKind(kind));
         const current = this.openCodeModelCategory(state, models);
-        const title = kind === 'claudecode' ? pack.CLAUDE_ACCESS_TITLE : pack.OPENCODE_ACCESS_TITLE;
+        const title = kind === 'claudecode'
+            ? pack.CLAUDE_ACCESS_TITLE
+            : kind === 'dseek'
+                ? pack.DSEEK_ACCESS_TITLE
+                : pack.OPENCODE_ACCESS_TITLE;
         const lines = [
             `<b>${escapeHtml(title)}</b>`,
             `${EMOJI.check} ${escapeHtml(this.openCodeAccessLabel(pack, current, kind))}${counts ? ` · ${counts[current]}` : ''}`,
@@ -4088,6 +4200,8 @@ export class DurevcodeAgent extends BaseAgent {
             { command: 'subagent', description: pack.CMD_DESC_SUBAGENT },
             { command: 'subagents', description: pack.CMD_DESC_SUBAGENTS },
             { command: 'sessions', description: pack.CMD_DESC_SESSIONS },
+            { command: 'handoff', description: pack.CMD_DESC_HANDOFF },
+            { command: 'doctor', description: pack.CMD_DESC_DOCTOR },
             { command: 'help', description: pack.CMD_DESC_HELP },
         ];
         try {
@@ -4122,6 +4236,9 @@ export class DurevcodeAgent extends BaseAgent {
             console.log(`Durevcode opencode source: ${opencodeSourceDisplay(this.config.opencode.baseUrl)}`);
         } else if (this.activeEngine === 'claudecode') {
             console.log(`Durevcode engine: claudecode; bin: ${this.claudeCodeConfig().binPath}`);
+        } else if (this.activeEngine === 'dseek') {
+            const plugin = this.engineOrNull({ engine: 'dseek' }) as unknown as { resolvedBinPath?: () => string } | null;
+            console.log(`Durevcode engine: dseek; bin: ${plugin?.resolvedBinPath?.() ?? this.dseekConfig().binPath}`);
         } else {
             console.log(`Durevcode engine: durevengine; provider: ${this.engineProviderKind()}`);
         }
@@ -4188,6 +4305,7 @@ export class DurevcodeAgent extends BaseAgent {
             void this.typingTick().catch((error) => console.error('Durevcode typing tick failed:', error));
         }, TYPING_TICK_MS);
         await this.pollTick();
+        this.reportStartupDoctor();
 
         const maxSessions = this.config.durevcode.maxSessions;
         console.log(
@@ -4378,6 +4496,9 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.isPluginActive(PLUGIN_NAMES.DUREVENGINE)) {
             await this.deactivatePlugin(PLUGIN_NAMES.DUREVENGINE);
         }
+        if (this.isPluginActive(PLUGIN_NAMES.DSEEK)) {
+            await this.deactivatePlugin(PLUGIN_NAMES.DSEEK);
+        }
         console.log('durevcode stopped');
     }
 
@@ -4447,6 +4568,10 @@ export class DurevcodeAgent extends BaseAgent {
             if (!existsSync(this.config.durevcode.statePath)) return;
             const parsed: unknown = JSON.parse(readFileSync(this.config.durevcode.statePath, 'utf8'));
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+            const rawHandoffEnabled = (parsed as Record<string, unknown>).engineHandoffEnabled;
+            if (typeof rawHandoffEnabled === 'boolean' && this.config.durevcode.engineHandoff !== false) {
+                this.engineHandoffEnabled = rawHandoffEnabled;
+            }
             const rawPickFloor = (parsed as Record<string, unknown>).enginePickFloorAt;
             const storedPickFloor =
                 typeof rawPickFloor === 'number' && Number.isFinite(rawPickFloor) && rawPickFloor > 0
@@ -4456,7 +4581,7 @@ export class DurevcodeAgent extends BaseAgent {
             const rawStampModels = (parsed as Record<string, unknown>).stampModels;
             if (rawStampModels && typeof rawStampModels === 'object' && !Array.isArray(rawStampModels)) {
                 for (const [kind, model] of Object.entries(rawStampModels as Record<string, unknown>)) {
-                    if (kind !== 'opencode' && kind !== 'durevengine' && kind !== 'claudecode') continue;
+                    if (kind !== 'opencode' && kind !== 'durevengine' && kind !== 'claudecode' && kind !== 'dseek') continue;
                     if (typeof model !== 'string' || model.length === 0) continue;
                     this.stampModelByEngine.set(kind, model.slice(0, 120));
                 }
@@ -4738,9 +4863,21 @@ export class DurevcodeAgent extends BaseAgent {
                     }
                     if (validQuests.length > 0) questRefs = validQuests;
                 }
-                const handoffFrom = record.handoffFrom === 'durevengine' || record.handoffFrom === 'opencode' || record.handoffFrom === 'claudecode'
+                const handoffFrom = record.handoffFrom === 'durevengine' || record.handoffFrom === 'opencode' || record.handoffFrom === 'claudecode' || record.handoffFrom === 'dseek'
                     ? record.handoffFrom
                     : undefined;
+                let handoffApplied: EngineHandoffApplied | undefined;
+                if (record.handoffApplied && typeof record.handoffApplied === 'object' && !Array.isArray(record.handoffApplied)) {
+                    const applied = record.handoffApplied as Record<string, unknown>;
+                    const from = applied.from === 'durevengine' || applied.from === 'opencode' || applied.from === 'claudecode' || applied.from === 'dseek'
+                        ? applied.from
+                        : undefined;
+                    const chars = typeof applied.chars === 'number' && Number.isFinite(applied.chars) && applied.chars >= 0
+                        ? Math.floor(applied.chars)
+                        : null;
+                    const at = typeof applied.at === 'number' && Number.isFinite(applied.at) && applied.at > 0 ? applied.at : null;
+                    if (from && chars !== null && at !== null) handoffApplied = { from, chars, at };
+                }
                 this.persisted[id] = {
                     ...(typeof record.engineKey === 'string' && record.engineKey.length > 0
                         ? { engineKey: record.engineKey.slice(0, 80) }
@@ -4748,6 +4885,7 @@ export class DurevcodeAgent extends BaseAgent {
                     ...(typeof record.handoff === 'string' && record.handoff.trim()
                         ? { handoff: record.handoff.slice(0, HANDOFF_MAX_CHARS), ...(handoffFrom ? { handoffFrom } : {}) }
                         : {}),
+                    ...(handoffApplied ? { handoffApplied } : {}),
                     threadId,
                     contextMessageId,
                     pinnedThreadId,
@@ -4959,6 +5097,7 @@ export class DurevcodeAgent extends BaseAgent {
                     ...(state.engineHandoffFrom ? { handoffFrom: state.engineHandoffFrom } : {}),
                 }
                 : {}),
+            ...(state.engineHandoffApplied ? { handoffApplied: { ...state.engineHandoffApplied } } : {}),
             ...(state.stopMessageId !== null ? { stopMessageId: state.stopMessageId } : {}),
             ...(state.lastPromptAt > 0 ? { promptAt: state.lastPromptAt } : {}),
             ...(pendingPairs.length > 0 ? { pending: pendingPairs.slice(-PENDING_PERSIST_CAP) } : {}),
@@ -5033,6 +5172,7 @@ export class DurevcodeAgent extends BaseAgent {
             stampModels: Object.fromEntries(this.stampModelByEngine),
             settings: this.settingsOverrides,
             settingsScopes: this.settingsScopes,
+            engineHandoffEnabled: this.engineHandoffEnabled,
             plainLanes: Object.fromEntries([...this.plainLanes.entries()].map(([chatId, sessionId]) => [String(chatId), sessionId])),
         });
     }
@@ -5815,9 +5955,10 @@ export class DurevcodeAgent extends BaseAgent {
             pending: [],
             pendingKeys: new Map(),
             engineHandoff: typeof stored?.handoff === 'string' && stored.handoff.trim() ? stored.handoff : null,
-            engineHandoffFrom: stored?.handoffFrom === 'durevengine' || stored?.handoffFrom === 'opencode' || stored?.handoffFrom === 'claudecode'
+            engineHandoffFrom: stored?.handoffFrom === 'durevengine' || stored?.handoffFrom === 'opencode' || stored?.handoffFrom === 'claudecode' || stored?.handoffFrom === 'dseek'
                 ? stored.handoffFrom
                 : null,
+            engineHandoffApplied: stored?.handoffApplied ? { ...stored.handoffApplied } : null,
             liveTool: null,
             liveCandidates: new Map(),
             pendingTodos: false,
@@ -7914,6 +8055,22 @@ export class DurevcodeAgent extends BaseAgent {
             await this.sendStatusCard(telegram, state);
             return true;
         }
+        if (command === '/handoff') {
+            await this.handleHandoffCommand(telegram, state, text);
+            return true;
+        }
+        if (command === '/doctor') {
+            if (!(await this.adminCardGate(telegram, state))) return true;
+            const checks = this.doctorChecks();
+            const warningCount = checks.filter((check) => check.status === 'warn').length;
+            const failCount = checks.filter((check) => check.status === 'fail').length;
+            await this.safeReply(
+                telegram,
+                state,
+                this.lp(this.stateScope(state)).doctorReportText({ now: Date.now(), checks, warningCount, failCount }),
+            );
+            return true;
+        }
         if (command === '/engine') {
             if (!(await this.adminCardGate(telegram, state))) return true;
             const target = text.trim().split(/\s+/)[1]?.toLowerCase().split('@')[0] ?? '';
@@ -7927,6 +8084,10 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (target === 'claudecode' || target === 'claude' || target === 'claude-code') {
                 await this.switchEngineByCommand(telegram, state, 'claudecode');
+                return true;
+            }
+            if (target === 'dseek' || target === 'dsh' || target === 'deepseek' || target === 'deepseek-harness' || target === 'deepseekharness') {
+                await this.switchEngineByCommand(telegram, state, 'dseek');
                 return true;
             }
             await this.sendEngineCard(telegram, state);
@@ -9318,7 +9479,21 @@ export class DurevcodeAgent extends BaseAgent {
             }
         }
         const headKey = this.promptKeys(state)[0] ?? '';
-        const handoffText = this.handoffPrefix(state);
+        let handoffText = this.handoffPrefix(state);
+        if (state.engineHandoff && this.engineKindOf(state) === 'durevengine') {
+            const seedHistory = (opencode as unknown as {
+                seedHistory?: (sessionId: string, messages: ReturnType<typeof parseHandoffMessages>) => boolean;
+            }).seedHistory;
+            if (typeof seedHistory === 'function') {
+                try {
+                    if (seedHistory.call(opencode, state.session.id, parseHandoffMessages(state.engineHandoff))) {
+                        handoffText = '';
+                    }
+                } catch (error) {
+                    console.debug('Durevcode handoff history seed failed:', errorText(error));
+                }
+            }
+        }
         const headPrompt = this.promptWithLang(
             this.stateScope(state),
             handoffText ? `${handoffText}\n\n${head}` : head,
@@ -9329,7 +9504,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.promptPumping = true;
             try {
                 if (await this.startCliRun(telegram, opencode, state, head, false, null, headKey, headPrompt)) {
-                    this.clearEngineHandoff(state);
+                    this.applyEngineHandoff(state);
                     const attached = this.completeQueueHead(state, head, laneBefore);
                     state.promptHeld = false;
                     state.turnReplyTo = attached.replyTo;
@@ -9369,7 +9544,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.safeReply(telegram, state, en.promptFailed('the session is not available'));
                 return;
             }
-            this.clearEngineHandoff(state);
+            this.applyEngineHandoff(state);
             const attached = this.completeQueueHead(state, head, laneBefore);
             state.promptHeld = false;
             state.turnComplete = false;
@@ -9796,7 +9971,7 @@ export class DurevcodeAgent extends BaseAgent {
     private subagentReplyTarget(chatId: number, replyTo: number): ContendedRun | null {
         const sessionId = this.subagentMessages.get(`${chatId}:${replyTo}`);
         if (sessionId === undefined) return null;
-        return this.contendedRuns.find((run) => run.sessionId === sessionId) ?? null;
+        return this.contendedRuns.find((run) => run.sessionId === sessionId && !run.nativeTranscript) ?? null;
     }
 
     private async continueSubagent(
@@ -9875,8 +10050,10 @@ export class DurevcodeAgent extends BaseAgent {
     ): Promise<void> {
         const pack = this.lp(this.stateScope(state));
         const runs = this.contendedRuns.filter((run) => run.ownerId === state.session.id && !run.finished);
+        const runIds = new Set(runs.map((run) => run.sessionId));
         const natives: SessionRow[] = [];
         for (const row of await this.nativeSubagents(opencode, state)) {
+            if (runIds.has(row.id)) continue;
             if (await this.nativeSubagentRunning(opencode, row)) natives.push(row);
         }
         if (runs.length === 0 && natives.length === 0) {
@@ -9899,7 +10076,7 @@ export class DurevcodeAgent extends BaseAgent {
             })),
         ];
         const markup = {
-            inline_keyboard: runs.map((run) => {
+            inline_keyboard: runs.filter((run) => !run.nativeTranscript).map((run) => {
                 const tag = pack.sessionTagOf(run.sessionId);
                 return [
                     { text: `${pack.SUBAGENT_CONTINUE_BUTTON} · ${tag}`, callback_data: `subgo:${run.sessionId}` },
@@ -10082,7 +10259,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (run.finished) return;
         const owner = this.watched.get(run.ownerId);
         const opencode = owner ? this.engineOrNull(owner) : this.engineOrNull({ engine: run.engine });
-        if (opencode?.interruptSession) {
+        if (!run.nativeTranscript && opencode?.interruptSession) {
             try {
                 await opencode.interruptSession(run.sessionId);
             } catch (error) {
@@ -10139,7 +10316,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (run.seenPartKeys.size > 2000) {
                 for (const stale of [...run.seenPartKeys.keys()].slice(0, 500)) run.seenPartKeys.delete(stale);
             }
-            if (event.time <= run.createdAt) continue;
+            if (!run.nativeTranscript && event.time <= run.createdAt) continue;
             run.lastEventAt = Date.now();
             if (event.kind === 'reasoning') {
                 if (run.thinkingSince === null) run.thinkingSince = Date.now();
@@ -10376,6 +10553,333 @@ export class DurevcodeAgent extends BaseAgent {
         await this.safePriorityReply(telegram, state, text, markup);
     }
 
+    private doctorBinaryPresent(value: string): boolean {
+        const bin = String(value || '').trim();
+        if (!bin) return false;
+        if (bin.includes('/')) {
+            try {
+                accessSync(bin, fsConstants.X_OK);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+        for (const dir of (process.env.PATH || '').split(':')) {
+            if (!dir) continue;
+            try {
+                accessSync(join(dir, bin), fsConstants.X_OK);
+                return true;
+            } catch {
+            }
+        }
+        return false;
+    }
+
+    private doctorChecks(): DoctorCheckView[] {
+        const checks: DoctorCheckView[] = [];
+        const add = (id: DoctorCheckId, status: 'ok' | 'warn' | 'fail', detail: string): void => {
+            checks.push({ id, status, detail });
+        };
+
+        const lockPaths = [
+            lockPathFor(this.config.durevcode.statePath),
+            sharedChatLockPath(this.config.durevcode.chatId),
+        ];
+        let lockStatus: 'ok' | 'warn' | 'fail' = 'ok';
+        const lockParts: string[] = [];
+        for (const lockPath of lockPaths) {
+            if (!existsSync(lockPath)) {
+                lockParts.push(`${basename(lockPath)}:missing`);
+                if (lockStatus === 'ok') lockStatus = 'warn';
+                continue;
+            }
+            try {
+                const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
+                const pid = typeof parsed.pid === 'number' && Number.isFinite(parsed.pid) ? Math.floor(parsed.pid) : 0;
+                const own = pid === process.pid;
+                const alive = pid > 0 && isPidAlive(pid);
+                lockParts.push(`${basename(lockPath)}:pid ${pid}${own ? ' (current)' : alive ? ' (alive)' : ' (stale)'}`);
+                if (!own && alive) lockStatus = 'fail';
+                else if (!alive && lockStatus === 'ok') lockStatus = 'warn';
+            } catch {
+                lockParts.push(`${basename(lockPath)}:unreadable`);
+                if (lockStatus === 'ok') lockStatus = 'warn';
+            }
+        }
+        add('locks', lockStatus, lockParts.join(' · '));
+
+        const statePath = this.config.durevcode.statePath;
+        try {
+            accessSync(dirname(statePath), fsConstants.W_OK);
+            if (existsSync(statePath)) {
+                const stat = statSync(statePath);
+                const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as unknown;
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('state root is not an object');
+                add('state', 'ok', `${statePath} · ${stat.size}B · writable`);
+            } else {
+                add('state', 'ok', `${statePath} · new · dir writable`);
+            }
+        } catch (error) {
+            add('state', 'fail', `${statePath} · ${errorText(error)}`);
+        }
+
+        let engineInfo: {
+            path: string;
+            recovery?: {
+                migratedFrom: string | null;
+                recoveredFrom: string | null;
+                corruptFiles: string[];
+                skippedJournalLines: number;
+                lastWriteError: string | null;
+            };
+        } | null = null;
+        try {
+            const plugin = this.engineOrNull({ engine: 'durevengine' }) as unknown as {
+                storeInfo?: () => {
+                    path: string;
+                    recovery: {
+                        migratedFrom: string | null;
+                        recoveredFrom: string | null;
+                        corruptFiles: string[];
+                        skippedJournalLines: number;
+                        lastWriteError: string | null;
+                    };
+                };
+            } | null;
+            if (plugin && typeof plugin.storeInfo === 'function') engineInfo = plugin.storeInfo();
+        } catch {
+            engineInfo = null;
+        }
+        const engineStorePath = engineInfo?.path
+            || this.config.engineStatePath
+            || process.env.DUREVCODE_ENGINE_STATE_PATH
+            || join(homedir(), '.local', 'share', 'durevcode', 'engine.json');
+        try {
+            accessSync(dirname(engineStorePath), fsConstants.W_OK);
+            let detail = `path=${engineStorePath}`;
+            let engineStatus: 'ok' | 'warn' | 'fail' = 'ok';
+            if (existsSync(engineStorePath)) {
+                const stat = statSync(engineStorePath);
+                const head = readFileSync(engineStorePath).subarray(0, 15).toString('latin1');
+                const sqlite = head === 'SQLite format 3';
+                detail += ` · ${stat.size}B · ${sqlite ? 'sqlite-wal' : 'legacy-json'}`;
+                if (!sqlite) engineStatus = 'warn';
+            } else {
+                detail += ' · new';
+            }
+            if (engineInfo?.recovery?.lastWriteError) engineStatus = 'fail';
+            else if (
+                engineStatus === 'ok'
+                && engineInfo?.recovery
+                && ((engineInfo.recovery.corruptFiles?.length ?? 0) > 0 || engineInfo.recovery.skippedJournalLines > 0)
+            ) engineStatus = 'warn';
+            add('engineStorage', engineStatus, detail);
+            if (engineInfo?.recovery) {
+                const recovery = engineInfo.recovery;
+                const recoveryDetail = [
+                    `migrated=${recovery.migratedFrom === null ? 'no' : 'yes'}`,
+                    `recovered=${recovery.recoveredFrom === null ? 'no' : 'yes'}`,
+                    `corrupt=${recovery.corruptFiles?.length ?? 0}`,
+                    `skippedJournal=${recovery.skippedJournalLines}`,
+                    `lastError=${recovery.lastWriteError ?? 'none'}`,
+                ].join(' · ');
+                const recoveryStatus: 'ok' | 'warn' | 'fail' = recovery.lastWriteError
+                    ? 'fail'
+                    : (recovery.recoveredFrom !== null || (recovery.corruptFiles?.length ?? 0) > 0 || recovery.skippedJournalLines > 0)
+                        ? 'warn'
+                        : 'ok';
+                add('recovery', recoveryStatus, recoveryDetail);
+            }
+        } catch (error) {
+            add('engineStorage', 'fail', `path=${engineStorePath} · ${errorText(error)}`);
+        }
+
+        const permissionsPath = this.config.permissionsPath
+            || process.env.DUREVCODE_PERMISSIONS_PATH
+            || join(homedir(), '.local', 'share', 'durevcode', 'permissions.db');
+        try {
+            accessSync(dirname(permissionsPath), fsConstants.W_OK);
+            if (existsSync(permissionsPath)) {
+                const stat = statSync(permissionsPath);
+                add('permissions', 'ok', `${permissionsPath} · ${stat.size}B`);
+            } else {
+                add('permissions', 'ok', `${permissionsPath} · new · dir writable`);
+            }
+        } catch (error) {
+            add('permissions', 'fail', `${permissionsPath} · ${errorText(error)}`);
+        }
+
+        const bridgePath = process.env.DUREVCODE_TOOL_BRIDGE_DIR || join(tmpdir(), 'durevcode-tool-bridge');
+        try {
+            if (existsSync(bridgePath)) {
+                const lstat = lstatSync(bridgePath);
+                if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+                    add('bridge', 'fail', `${bridgePath} · not a real directory`);
+                } else if (typeof process.getuid === 'function' && lstat.uid !== process.getuid()) {
+                    add('bridge', 'fail', `${bridgePath} · owned by another user`);
+                } else {
+                    accessSync(bridgePath, fsConstants.W_OK);
+                    add('bridge', 'ok', `${bridgePath} · writable`);
+                }
+            } else {
+                accessSync(dirname(bridgePath), fsConstants.W_OK);
+                add('bridge', 'ok', `${bridgePath} · new · parent writable`);
+            }
+        } catch (error) {
+            add('bridge', 'fail', `${bridgePath} · ${errorText(error)}`);
+        }
+
+        const dseekPlugin = this.engineOrNull({ engine: 'dseek' }) as unknown as { resolvedBinPath?: () => string } | null;
+        const binaryChecks = [
+            { name: 'opencode', bin: this.config.opencode.binPath || process.env.OPENCODE_BIN || 'opencode', active: this.activeEngine === 'opencode' },
+            { name: 'claude', bin: this.claudeCodeConfig().binPath, active: this.activeEngine === 'claudecode' },
+            { name: 'dseek', bin: dseekPlugin?.resolvedBinPath?.() ?? this.dseekConfig().binPath, active: this.activeEngine === 'dseek' },
+        ];
+        let binaryStatus: 'ok' | 'warn' | 'fail' = 'ok';
+        const binaryParts: string[] = [];
+        for (const item of binaryChecks) {
+            const present = this.doctorBinaryPresent(item.bin);
+            binaryParts.push(`${item.name}=${present ? 'ok' : 'missing'} (${item.bin})`);
+            if (!present) {
+                if (item.active) binaryStatus = 'fail';
+                else if (binaryStatus === 'ok') binaryStatus = 'warn';
+            }
+        }
+        add('binaries', binaryStatus, binaryParts.join(' · '));
+
+        const eventServerEnabled = !['0', 'false', 'no', 'off'].includes((process.env.DUREVENGINE_EVENT_SERVER || '').trim().toLowerCase());
+        const eventHost = (process.env.DUREVENGINE_EVENT_HOST || '127.0.0.1').trim();
+        const eventPort = (process.env.DUREVENGINE_EVENT_PORT || '0').trim();
+        const eventToken = (process.env.DUREVENGINE_EVENT_TOKEN || '').trim();
+        const loopback = eventHost === '127.0.0.1' || eventHost === '::1' || eventHost === 'localhost';
+        if (!eventServerEnabled) {
+            add('eventServer', 'warn', 'disabled · polling only');
+        } else if (!loopback && !eventToken) {
+            add('eventServer', 'fail', `host=${eventHost} port=${eventPort} · token=missing`);
+        } else {
+            add('eventServer', 'ok', `host=${eventHost} port=${eventPort} · token=${eventToken ? 'set' : 'loopback-only'}`);
+        }
+
+        const usedKinds = new Set<DurevengineKind>([this.activeEngine]);
+        for (const state of this.watched.values()) usedKinds.add(this.engineKindOf(state));
+        let streamStatus: 'ok' | 'warn' | 'fail' = 'ok';
+        const streamParts: string[] = [];
+        for (const kind of usedKinds) {
+            const status = this.eventSources.get(kind)?.status();
+            if (!status) {
+                streamParts.push(`${kind}=none`);
+                if (kind === this.activeEngine && streamStatus === 'ok') streamStatus = 'warn';
+                continue;
+            }
+            streamParts.push(
+                `${kind}=${status.transport}/${status.state} reconnects=${status.reconnects} resync=${status.resyncs}`
+                + (status.lastError ? ` error=${status.lastError}` : ''),
+            );
+            if (status.state === 'reconnecting' || status.state === 'disabled' || status.state === 'stopped') {
+                if (streamStatus === 'ok') streamStatus = 'warn';
+            }
+        }
+        add('eventStream', streamStatus, streamParts.join(' · '));
+
+        let watcherDetail = 'not running';
+        let watcherStatus: 'ok' | 'warn' | 'fail' = 'ok';
+        try {
+            const claude = this.engineOrNull({ engine: 'claudecode' }) as unknown as {
+                watcherStatus?: () => {
+                    mode: string;
+                    lastTickAt: number;
+                    lastWatchAt: number;
+                    watchError?: string | null;
+                    files?: number;
+                    pendingFiles?: number;
+                    deliveryLagMs?: number;
+                } | null;
+            } | null;
+            const watcher = claude?.watcherStatus?.() ?? null;
+            if (watcher) {
+                watcherDetail = `${watcher.mode} · files=${watcher.files ?? 0} pending=${watcher.pendingFiles ?? 0} lag=${watcher.deliveryLagMs ?? 0}ms`
+                    + ` · lastWatch=${watcher.lastWatchAt || 0} lastTick=${watcher.lastTickAt || 0}`
+                    + (watcher.watchError ? ` · error=${watcher.watchError}` : '');
+                if (watcher.watchError) watcherStatus = 'warn';
+            } else if (this.activeEngine === 'claudecode') {
+                watcherStatus = 'warn';
+                watcherDetail = 'watcher unavailable';
+            }
+        } catch (error) {
+            watcherStatus = 'warn';
+            watcherDetail = error instanceof Error ? error.message : String(error);
+        }
+        add('watcher', watcherStatus, watcherDetail);
+
+        const healthEntries = [...this.engineHealth.entries()];
+        if (healthEntries.length === 0) {
+            add('health', 'warn', 'no health samples yet');
+        } else {
+            const now = Date.now();
+            const parts: string[] = [];
+            let healthStatus: 'ok' | 'warn' | 'fail' = 'ok';
+            for (const [kind, health] of healthEntries) {
+                parts.push(`${kind}=${health.ok ? 'ok' : 'failed'} ${Math.max(0, Math.round((now - health.at) / 1000))}s ago${health.error ? ` (${health.error})` : ''}`);
+                if (!health.ok && healthStatus === 'ok') healthStatus = 'warn';
+            }
+            add('health', healthStatus, parts.join(' · '));
+        }
+
+        let queued = 0;
+        let pendingEvents = 0;
+        let activeSessions = 0;
+        for (const state of this.watched.values()) {
+            queued += state.promptQueue.length;
+            pendingEvents += state.pending.length;
+            if (!state.turnComplete) activeSessions += 1;
+        }
+        const activeRuns = this.contendedRuns.filter((run) => !run.finished).length;
+        const backoffActive = this.chatBackoffMs(this.config.durevcode.chatId) > 0 || Date.now() < this.upstreamBackoffUntil;
+        add(
+            'queues',
+            backoffActive ? 'warn' : 'ok',
+            `watched=${this.watched.size} active=${activeSessions} queued=${queued} pending=${pendingEvents}`
+            + ` inFlight=${this.serverEventInFlight.size} subagents=${activeRuns} timers=${this.wakeTimers.size + this.liveWakeTimers.size}`
+            + (backoffActive ? ' · backoff active' : ''),
+        );
+
+        const deprecated = ['DUREVCODE_POLL_FANOUT', 'DUREVCODE_PLAIN_MODE']
+            .filter((name) => process.env[name] !== undefined && process.env[name] !== '');
+        const missingEnv: string[] = [];
+        if (!process.env.TELEGRAM_BOT_API_TOKEN) missingEnv.push('TELEGRAM_BOT_API_TOKEN');
+        if (!process.env.DUREVCODE_CHAT_ID) missingEnv.push('DUREVCODE_CHAT_ID');
+        const envWarnings: string[] = [];
+        if (deprecated.length > 0) envWarnings.push(`deprecated=${deprecated.join(',')}`);
+        if (this.config.durevcode.allowedUsers.length === 0 && this.config.durevcode.chatId < 0) {
+            envWarnings.push('DUREVCODE_ALLOWED_USERS=empty');
+        }
+        if (missingEnv.length > 0) {
+            add('env', 'fail', `missing=${missingEnv.join(',')}${envWarnings.length > 0 ? ` · ${envWarnings.join(' · ')}` : ''}`);
+        } else if (envWarnings.length > 0) {
+            add('env', 'warn', envWarnings.join(' · '));
+        } else {
+            add('env', 'ok', 'required variables set');
+        }
+        return checks;
+    }
+
+    private reportStartupDoctor(): void {
+        try {
+            const checks = this.doctorChecks();
+            const problems = checks.filter((check) => check.status !== 'ok');
+            if (problems.length === 0) {
+                console.log('Durevcode doctor: all checks passed.');
+                return;
+            }
+            console.warn(
+                `Durevcode doctor: ${problems.length} warning(s)/failure(s): `
+                + problems.map((check) => `${check.id}=${check.status} (${check.detail})`).join('; '),
+            );
+        } catch (error) {
+            console.warn('Durevcode doctor startup check failed:', errorText(error));
+        }
+    }
+
     private statusCardText(state: WatchedSession): string {
         const en = this.lp(this.stateScope(state));
         const session = state.session;
@@ -10395,10 +10899,28 @@ export class DurevcodeAgent extends BaseAgent {
                 lastErrorAt: source.lastErrorAt,
             }
             : null;
-        let watcher: { mode: string; lastTickAt: number; lastWatchAt: number } | null = null;
+        let watcher: {
+            mode: string;
+            lastTickAt: number;
+            lastWatchAt: number;
+            watchError?: string | null;
+            files?: number;
+            pendingFiles?: number;
+            deliveryLagMs?: number;
+        } | null = null;
         try {
             const engine = this.engineOrNull({ engine: kind }) as
-                | { watcherStatus?: () => { mode: string; lastTickAt: number; lastWatchAt: number } | null }
+                | {
+                    watcherStatus?: () => {
+                        mode: string;
+                        lastTickAt: number;
+                        lastWatchAt: number;
+                        watchError?: string | null;
+                        files?: number;
+                        pendingFiles?: number;
+                        deliveryLagMs?: number;
+                    } | null;
+                }
                 | null;
             watcher = engine?.watcherStatus?.() ?? null;
         } catch {
@@ -10442,6 +10964,19 @@ export class DurevcodeAgent extends BaseAgent {
             inFlightEvents: this.serverEventInFlight.size,
             watcher,
             health: health ? { ok: health.ok, at: health.at, error: health.error } : null,
+            handoff: {
+                enabled: this.engineHandoffEnabled,
+                ...(state.engineHandoff
+                    ? { pendingFrom: state.engineHandoffFrom ?? state.engine, pendingChars: state.engineHandoff.length }
+                    : {}),
+                ...(state.engineHandoffApplied
+                    ? {
+                        appliedFrom: state.engineHandoffApplied.from,
+                        appliedChars: state.engineHandoffApplied.chars,
+                        appliedAt: state.engineHandoffApplied.at,
+                    }
+                    : {}),
+            },
         });
     }
 
@@ -10655,12 +11190,67 @@ export class DurevcodeAgent extends BaseAgent {
         this.savePersistedCoalesced();
     }
 
+    private applyEngineHandoff(state: WatchedSession): EngineHandoffApplied | null {
+        if (!state.engineHandoff) return null;
+        const applied: EngineHandoffApplied = {
+            from: state.engineHandoffFrom ?? state.engine,
+            chars: state.engineHandoff.length,
+            at: Date.now(),
+        };
+        state.engineHandoff = null;
+        state.engineHandoffFrom = null;
+        state.engineHandoffApplied = applied;
+        const entry = this.persisted[state.session.id];
+        if (entry) {
+            delete entry.handoff;
+            delete entry.handoffFrom;
+            entry.handoffApplied = applied;
+        }
+        this.savePersistedCoalesced();
+        return applied;
+    }
+
+    private async handleHandoffCommand(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        text: string,
+    ): Promise<void> {
+        const pack = this.lp(this.stateScope(state));
+        const arg = text.trim().split(/\s+/)[1]?.toLowerCase().split('@')[0] ?? '';
+        if (arg === 'off' || arg === 'on') {
+            if (!(await this.adminCardGate(telegram, state))) return;
+            this.engineHandoffEnabled = arg === 'on';
+            this.savePersisted();
+            await this.safeReply(telegram, state, this.engineHandoffEnabled ? pack.HANDOFF_ENABLED : pack.HANDOFF_DISABLED);
+            return;
+        }
+        if (arg === 'clear') {
+            if (!(await this.adminCardGate(telegram, state))) return;
+            const hadPending = Boolean(state.engineHandoff);
+            this.clearEngineHandoff(state);
+            await this.safeReply(telegram, state, hadPending ? pack.HANDOFF_CLEARED : pack.HANDOFF_NOTHING_PENDING);
+            return;
+        }
+        if (arg && arg !== 'show') {
+            await this.safeReply(telegram, state, pack.HANDOFF_USAGE);
+            return;
+        }
+        await this.safeReply(telegram, state, pack.handoffShowText({
+            enabled: this.engineHandoffEnabled,
+            ...(state.engineHandoff
+                ? { pendingFrom: state.engineHandoffFrom ?? state.engine, pendingChars: state.engineHandoff.length }
+                : {}),
+            applied: state.engineHandoffApplied,
+            now: Date.now(),
+        }));
+    }
+
     private async collectEngineHandoff(
         plugin: Pick<OpencodePlugin, 'readEvents'> | null,
         sessionId: string,
         from: DurevengineKind,
     ): Promise<string | null> {
-        if (this.config.durevcode.engineHandoff === false) return null;
+        if (!this.engineHandoffEnabled) return null;
         if (!plugin || typeof plugin.readEvents !== 'function') return null;
         let pairs: SessionEvent[];
         try {
@@ -10716,7 +11306,7 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async collectEngineHandoffs(previousKind: DurevengineKind): Promise<Map<string, { from: DurevengineKind; text: string }>> {
         const result = new Map<string, { from: DurevengineKind; text: string }>();
-        if (this.config.durevcode.engineHandoff === false) return result;
+        if (!this.engineHandoffEnabled) return result;
         const states = [...this.watched.values()];
         for (const state of states) {
             const from = state.engine ?? previousKind;
@@ -11876,8 +12466,7 @@ export class DurevcodeAgent extends BaseAgent {
         state: WatchedSession,
     ): Promise<void> {
         const en = this.lp(this.stateScope(state));
-        state.permTick = (state.permTick + 1) % 3;
-        if (state.permTick !== 0) return;
+        state.permTick = 0;
         let current: PermissionRequest[];
         try {
             current = await opencode.listPermissions(state.session.id);
@@ -12882,7 +13471,11 @@ export class DurevcodeAgent extends BaseAgent {
         }
     }
 
-    private async handleServerEvent(telegram: TelegramBotPlugin, event: OpencodeServerEvent): Promise<void> {
+    private async handleServerEvent(
+        telegram: TelegramBotPlugin,
+        event: OpencodeServerEvent,
+        kind?: DurevengineKind,
+    ): Promise<void> {
         if (!event) return;
         if (event.type === SERVER_PART_UPDATED_EVENT || event.type === SERVER_PART_UPDATED_SYNC_EVENT || event.type === 'sync'
             || event.type === SERVER_REASONING_DELTA_EVENT || event.type === SERVER_REASONING_STARTED_EVENT) {
@@ -12894,6 +13487,11 @@ export class DurevcodeAgent extends BaseAgent {
                     const applied = await this.processSessionEvent(telegram, state, pair.key, pair.event);
                     this.syncLiveReasoning(event);
                     if (applied) this.scheduleLiveSessionTick(state);
+                    return;
+                }
+                if (payload && pair
+                    && await this.handleNativeTranscriptEvent(telegram, payload.sessionID, pair.key, pair.event, kind)) {
+                    this.syncLiveReasoning(event);
                     return;
                 }
             }
@@ -12942,6 +13540,66 @@ export class DurevcodeAgent extends BaseAgent {
             );
         }
         await this.finalizeSession(telegram, state);
+    }
+
+    private async handleNativeTranscriptEvent(
+        telegram: TelegramBotPlugin,
+        childId: string,
+        _key: string,
+        _event: RadarEvent,
+        kind?: DurevengineKind,
+    ): Promise<boolean> {
+        let run = this.contendedRuns.find((entry) => entry.sessionId === childId);
+        let owner = run ? this.watched.get(run.ownerId) : undefined;
+        if (!run) {
+            const engineKind = kind ?? this.activeEngine;
+            if (engineKind !== 'claudecode') return false;
+            const plugin = this.engineOrNull({ engine: engineKind }) ?? this.engineOrNull();
+            if (!plugin || typeof plugin.getSession !== 'function') return false;
+            let row: SessionRow | null = null;
+            try {
+                row = await plugin.getSession(childId);
+            } catch {
+                return false;
+            }
+            if (!row || !row.parent_id) return false;
+            owner = this.watched.get(row.parent_id);
+            if (!owner || this.engineKindOf(owner) !== 'claudecode') return false;
+            const pack = this.lp(this.stateScope(owner));
+            run = {
+                ownerId: owner.session.id,
+                sessionId: childId,
+                task: row.title || pack.sessionTagOf(childId),
+                laneChatId: owner.laneChatId,
+                threadId: owner.threadId,
+                replyTo: owner.laneReplyTo ?? null,
+                uid: owner.turnUserId || owner.laneUserId || 0,
+                thinkingMessageId: null,
+                thinkingSince: null,
+                thinkingText: '',
+                thinkingPaintedAt: 0,
+                createdAt: Date.now(),
+                lastEventAt: Date.now(),
+                lastText: '',
+                toolCalls: 0,
+                turnComplete: false,
+                seenPartKeys: new Map(),
+                engine: engineKind,
+                receiptId: null,
+                landed: true,
+                dispatchMessageId: null,
+                pendingText: '',
+                finished: false,
+                finishedAt: 0,
+                nativeTranscript: true,
+            };
+            this.contendedRuns.push(run);
+        }
+        if (!owner) return false;
+        const plugin = this.engineOrNull(owner);
+        if (!plugin || typeof plugin.readEvents !== 'function') return false;
+        await this.flushContendedRun(telegram, plugin, owner, run);
+        return true;
     }
 
     private async handleServerRetry(telegram: TelegramBotPlugin, event: OpencodeServerEvent): Promise<void> {
@@ -13335,7 +13993,7 @@ export class DurevcodeAgent extends BaseAgent {
             await this.finishPoll(telegram, opencode, query, pollFinMatch[1], dismiss);
             return;
         }
-        const engineMenuMatch = data.match(/^eng:(durevengine|opencode|claudecode)$/);
+        const engineMenuMatch = data.match(/^eng:(durevengine|opencode|claudecode|dseek)$/);
         if (engineMenuMatch) {
             if (!(await this.gateCallback(query, 'engine', dismiss))) return;
             if (!(await this.isForumAdmin(telegram, query.from?.id))) {
@@ -13419,7 +14077,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (typeof messageId === 'number') await this.renderEngineSwitchCard(telegram, state, messageId);
             return;
         }
-        const engineMatch = data.match(/^engine:(durevengine|durevcode|opencode|claudecode)$/);
+        const engineMatch = data.match(/^engine:(durevengine|durevcode|opencode|claudecode|dseek)$/);
         if (engineMatch) {
             if (!(await this.gateCallback(query, 'engine', dismiss))) return;
             if (!(await this.isForumAdmin(telegram, query.from?.id))) {
@@ -13430,7 +14088,9 @@ export class DurevcodeAgent extends BaseAgent {
                 ? 'opencode'
                 : engineMatch[1] === 'claudecode'
                     ? 'claudecode'
-                    : 'durevengine';
+                    : engineMatch[1] === 'dseek'
+                        ? 'dseek'
+                        : 'durevengine';
             await this.switchEngine(telegram, query, target);
             return;
         }

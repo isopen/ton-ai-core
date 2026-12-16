@@ -32,6 +32,14 @@ describe('engine security policy matrix', () => {
             cliPermissionMode: true,
             toolAllowDeny: true,
         });
+        expect(engineSecurityCapabilities('dseek')).toEqual({
+            nativeSecretGuard: false,
+            shellControl: false,
+            trustedRoots: false,
+            sessionPermissionRules: false,
+            cliPermissionMode: true,
+            toolAllowDeny: false,
+        });
     });
 
     test('applies session rules only where the engine supports them', () => {
@@ -49,6 +57,7 @@ describe('engine security policy matrix', () => {
         ]);
         expect(gatedPermissionRules('durevengine')).toEqual([]);
         expect(gatedPermissionRules('claudecode')).toEqual([]);
+        expect(gatedPermissionRules('dseek')).toEqual([]);
         const copy = gatedPermissionRules('opencode');
         copy.pop();
         expect(GATED_PERMISSION_RULES).toHaveLength(4);

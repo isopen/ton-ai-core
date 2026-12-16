@@ -14,6 +14,8 @@ import {
 } from '../formatter';
 import {
     EngineKind,
+    DoctorReportInput,
+    HandoffShowInput,
     StatusCardInput,
     ENGINE_LABELS,
     engineErrorName,
@@ -49,6 +51,7 @@ export const ENGINE_CURRENT = 'सक्रिय इंजन';
 export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -70,6 +73,8 @@ export const OPENCODE_ACCESS_TITLE = 'OpenCode एक्सेस';
 export const OPENCODE_ACCESS_HINT = 'Go — सब्सक्रिप्शन। Free — मुफ़्त मॉडल। API — आपकी API कुंजी। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
 export const CLAUDE_ACCESS_TITLE = 'ClaudeCode एक्सेस';
 export const CLAUDE_ACCESS_HINT = 'Go — सब्सक्रिप्शन के Claude मॉडल। API — आपकी API कुंजी के Claude मॉडल। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
+export const DSEEK_ACCESS_TITLE = 'DeepSeek Harness एक्सेस';
+export const DSEEK_ACCESS_HINT = 'Go — सब्सक्रिप्शन मॉडल। Free — मुफ़्त मॉडल। API — आपकी API कुंजी। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
 export const PROVIDER_ALREADY_ACTIVE = 'यह प्रदाता पहले से सक्रिय है।';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} प्रदाता बदल नहीं सका, फिर से कोशिश करें।`;
 export const PROVIDER_OPENCODE_HINT = 'OpenCode एक्सेस श्रेणी चुनें: Go (सब्सक्रिप्शन), Free (मुफ़्त मॉडल) या API (आपकी API कुंजी)। /models वह श्रेणी दिखाएगा।';
@@ -161,7 +166,53 @@ export const CMD_DESC_LANGS = 'भाषा सेटिंग्स (/lang भ�
 export const CMD_DESC_SUBAGENT = 'समानांतर सब-एजेंट (/subagent <कार्य>)';
 export const CMD_DESC_SUBAGENTS = 'सक्रिय सबएजेंट की सूची';
 export const CMD_DESC_SESSIONS = 'देखे जा रहे सेशन की सूची';
+export const CMD_DESC_HANDOFF = 'इंजन बदलने पर कॉन्टेक्स्ट हैंडऑफ़ देखें या नियंत्रित करें';
+export const CMD_DESC_DOCTOR = 'कॉन्फ़िगरेशन और स्टोरेज की जाँच चलाएँ';
 export const CMD_DESC_HELP = 'बॉट क्या कर सकता है';
+export const HANDOFF_ENABLED = `${checkIcon()} इंजन हैंडऑफ़ सक्षम है।`;
+export const HANDOFF_DISABLED = `${icon('warn')} इंजन हैंडऑफ़ बंद है।`;
+export const HANDOFF_CLEARED = `${checkIcon()} लंबित हैंडऑफ़ साफ़ हुआ।`;
+export const HANDOFF_NOTHING_PENDING = `${icon('warn')} कोई लंबित हैंडऑफ़ नहीं है।`;
+export const HANDOFF_USAGE = 'उपयोग: /handoff [show|clear|off|on]';
+export function handoffShowText(input: HandoffShowInput): string {
+    const lines = [`${icon('bot')} <b>हैंडऑफ़</b> · ${input.enabled ? 'चालू' : 'बंद'}`];
+    if (input.pendingFrom && input.pendingChars) {
+        lines.push(`लंबित: ${escapeHtml(input.pendingFrom)} से · ${input.pendingChars} अक्षर — अगले प्रॉम्प्ट के साथ भेजा जाएगा।`);
+    } else {
+        lines.push('लंबित: कुछ नहीं।');
+    }
+    if (input.applied) {
+        lines.push(`अंतिम बार लागू: ${escapeHtml(input.applied.from)} से · ${input.applied.chars} अक्षर · ${shortAgo(input.now, input.applied.at)}`);
+    } else {
+        lines.push('अंतिम बार लागू: नहीं।');
+    }
+    return lines.join('\n');
+}
+
+export function doctorReportText(input: DoctorReportInput): string {
+    const labels: Record<string, string> = {
+        locks: 'लॉक',
+        state: 'स्टेट स्टोर',
+        engineStorage: 'इंजन स्टोर',
+        permissions: 'परमिशन स्टोर',
+        bridge: 'टूल ब्रिज',
+        binaries: 'बाइनरी',
+        eventServer: 'इवेंट SSE',
+        eventStream: 'इवेंट स्रोत',
+        watcher: 'वॉचर',
+        health: 'इंजन हेल्थ',
+        queues: 'कतारें',
+        env: 'एनवायरनमेंट',
+        recovery: 'स्टोर रिकवरी',
+    };
+    const summary = input.failCount > 0 ? `${input.failCount} विफल` : input.warningCount > 0 ? `${input.warningCount} चेतावनियाँ` : 'सब ठीक';
+    const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
+    const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
+    for (const check of input.checks) {
+        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    }
+    return lines.join('\n');
+}
 
 export function helpCardText(): string {
     return [
@@ -178,6 +229,8 @@ export function helpCardText(): string {
         `/subagent — ${CMD_DESC_SUBAGENT}`,
         `/subagents — ${CMD_DESC_SUBAGENTS}`,
         `/sessions — ${CMD_DESC_SESSIONS}`,
+        `/handoff — ${CMD_DESC_HANDOFF}`,
+        `/doctor — ${CMD_DESC_DOCTOR}`,
         `/help — ${CMD_DESC_HELP}`,
         '',
         'बाकी सब जो आप लिखते हैं वह एजेंट को प्रॉम्प्ट के रूप में जाता है। संदेश का रिप्ली करें — कोट रहेगा, @username का जिक्र करें — जवाब उसे संबोधित होगा।',
@@ -458,11 +511,21 @@ export function statusCardText(input: StatusCardInput): string {
     }
     if (input.watcher) {
         const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : 'केवल पोल';
-        lines.push(`${icon('timer')} वॉचर: ${escapeHtml(input.watcher.mode)} · watch ${watch} · टिक ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+        lines.push(`${icon('timer')} वॉचर: ${escapeHtml(input.watcher.mode)} · watch ${watch} · टिक ${shortAgo(input.now, input.watcher.lastTickAt)} · फ़ाइलें ${input.watcher.files ?? 0}/${input.watcher.pendingFiles ?? 0} लंबित · लैग ${input.watcher.deliveryLagMs ?? 0}ms${input.watcher.watchError ? ` · त्रुटि: ${escapeHtml(input.watcher.watchError)}` : ''}`);
     }
     if (input.health) {
         const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
         lines.push(`${icon('active')} हेल्थ: ${input.health.ok ? 'ठीक' : 'विफल'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (input.handoff) {
+        const parts = [`हैंडऑफ़: ${input.handoff.enabled ? 'चालू' : 'बंद'}`];
+        if (input.handoff.pendingFrom && input.handoff.pendingChars) {
+            parts.push(`लंबित ${input.handoff.pendingFrom} ${input.handoff.pendingChars} अक्षर`);
+        }
+        if (input.handoff.appliedFrom && input.handoff.appliedChars !== undefined) {
+            parts.push(`लागू ${input.handoff.appliedFrom} ${input.handoff.appliedChars} अक्षर ${shortAgo(input.now, input.handoff.appliedAt ?? 0)}`);
+        }
+        lines.push(`${icon('bot')} ${escapeHtml(parts.join(' · '))}`);
     }
     if (typeof input.watchedCount === 'number') {
         lines.push(`${icon('queued')} सेशन ${input.activeCount ?? 0}/${input.watchedCount} सक्रिय · लंबित ${input.pendingEvents ?? 0} · प्रोसेस में ${input.inFlightEvents ?? 0}`);

@@ -149,4 +149,60 @@ describe('durevcode engine SSE client', () => {
             await closeServer(server);
         }
     });
+
+    test('push event sources forward plugin status transitions and errors', () => {
+        let emitState: ((status: Record<string, unknown>) => void) | null = null;
+        const target = {
+            eventStreamStatus: () => ({
+                transport: 'sse' as const,
+                state: 'connected' as const,
+                reconnects: 0,
+                replayedEvents: 0,
+                resyncs: 0,
+                serverEpoch: '',
+                connectedAt: 100,
+                lastEventAt: 0,
+                lastEventType: '',
+                lastError: null,
+                lastErrorAt: 0,
+            }),
+            subscribeEvents: (handler: (event: any) => void, onState?: (status: Record<string, unknown>) => void) => {
+                emitState = onState ?? null;
+                onState?.({
+                    transport: 'sse',
+                    state: 'connected',
+                    reconnects: 0,
+                    connectedAt: 100,
+                    lastEventAt: 0,
+                    lastEventType: '',
+                    lastError: null,
+                    lastErrorAt: 0,
+                });
+                return () => undefined;
+            },
+        };
+        const transitions: Array<{ state: string; previous: string; transport: string; reconnects: number }> = [];
+        const source = openEngineEventSource(target, {
+            onEvent: () => undefined,
+            onStatusChange: (status, previousState) => transitions.push({
+                state: status.state,
+                previous: previousState,
+                transport: status.transport,
+                reconnects: status.reconnects,
+            }),
+        });
+        expect(source.transport).toBe('sse');
+        expect(source.status().state).toBe('connected');
+        expect(source.status().transport).toBe('sse');
+        emitState?.({ state: 'reconnecting', reconnects: 2, lastError: 'stream dropped', lastErrorAt: 200 });
+        expect(source.status().state).toBe('reconnecting');
+        expect(source.status().reconnects).toBe(2);
+        expect(source.status().lastError).toBe('stream dropped');
+        emitState?.({ state: 'connected', reconnects: 2, lastError: null, connectedAt: 300 });
+        expect(source.status().state).toBe('connected');
+        expect(transitions.some((entry) => entry.state === 'reconnecting' && entry.previous === 'connected')).toBe(true);
+        expect(transitions.some((entry) => entry.state === 'connected' && entry.previous === 'reconnecting')).toBe(true);
+        source.close();
+        expect(source.status().state).toBe('stopped');
+    });
 });

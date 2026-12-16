@@ -14,6 +14,7 @@
     "@ton-ai/claudecode": "*",
     "@ton-ai/cloudru": "*",
     "@ton-ai/core": "*",
+    "@ton-ai/dseek": "*",
     "@ton-ai/durevengine": "*",
     "@ton-ai/gigachat": "*",
     "@ton-ai/huggingface": "*",

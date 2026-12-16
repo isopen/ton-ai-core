@@ -16,6 +16,7 @@ export const TOPIC_ICON_CUSTOM_EMOJI_ID = '5309958691854754293';
 const LEGACY_TOPIC_ICON_CUSTOM_EMOJI_ID = '5384090987024892581';
 export const OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5309832892262654231';
 export const CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5235579393115438657';
+export const DSEEK_TOPIC_ICON_CUSTOM_EMOJI_ID = OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID;
 const LEGACY_CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5899837428797020489';
 export const CLAUDE_TOPIC_EMOJI = '😒';
 const THOUGHT_ARCHIVE_CAP = 3600;
@@ -186,6 +187,7 @@ function topicNamePrefix(engine?: string): string {
 export function topicIconCustomEmojiId(engine?: string): string {
     if (engine === 'claudecode') return CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID;
     if (engine === 'opencode') return OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID;
+    if (engine === 'dseek') return DSEEK_TOPIC_ICON_CUSTOM_EMOJI_ID;
     return TOPIC_ICON_CUSTOM_EMOJI_ID;
 }
 

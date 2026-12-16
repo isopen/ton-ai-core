@@ -41,12 +41,13 @@ export function opencodeSourceDisplay(baseUrl: string): string {
     return trimmed || 'unknown';
 }
 
-export type EngineKind = 'durevengine' | 'opencode' | 'claudecode';
+export type EngineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek';
 
 export const ENGINE_LABELS: Record<EngineKind, string> = {
     durevengine: 'DurevEngine',
     opencode: 'OpenCode',
     claudecode: 'ClaudeCode',
+    dseek: 'DeepSeek Harness',
 };
 
 export function engineErrorName(engine: EngineKind): string {
@@ -150,12 +151,62 @@ export interface StatusWatcherView {
     mode: string;
     lastTickAt: number;
     lastWatchAt: number;
+    watchError?: string | null;
+    files?: number;
+    pendingFiles?: number;
+    deliveryLagMs?: number;
+    watchFailures?: number;
 }
 
 export interface StatusHealthView {
     ok: boolean;
     at: number;
     error: string | null;
+}
+
+export interface StatusHandoffView {
+    enabled: boolean;
+    pendingFrom?: string;
+    pendingChars?: number;
+    appliedFrom?: string;
+    appliedChars?: number;
+    appliedAt?: number;
+}
+
+export interface HandoffShowInput {
+    enabled: boolean;
+    pendingFrom?: string;
+    pendingChars?: number;
+    applied?: { from: string; chars: number; at: number } | null;
+    now: number;
+}
+
+export type DoctorCheckId =
+    | 'locks'
+    | 'state'
+    | 'engineStorage'
+    | 'permissions'
+    | 'bridge'
+    | 'binaries'
+    | 'eventServer'
+    | 'eventStream'
+    | 'watcher'
+    | 'health'
+    | 'queues'
+    | 'env'
+    | 'recovery';
+
+export interface DoctorCheckView {
+    id: DoctorCheckId;
+    status: 'ok' | 'warn' | 'fail';
+    detail: string;
+}
+
+export interface DoctorReportInput {
+    now: number;
+    checks: DoctorCheckView[];
+    warningCount: number;
+    failCount: number;
 }
 
 export interface StatusCardInput {
@@ -197,6 +248,7 @@ export interface StatusCardInput {
     inFlightEvents?: number;
     watcher?: StatusWatcherView | null;
     health?: StatusHealthView | null;
+    handoff?: StatusHandoffView | null;
 }
 
 export function settingRow(label: string, display: string): string {

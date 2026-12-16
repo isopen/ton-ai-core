@@ -27,7 +27,18 @@ export interface EngineEventSubscription {
 interface EngineEventTarget {
     eventStreamUrl?: () => string | null;
     eventStreamHeaders?: () => Record<string, string> | null | undefined;
-    subscribeEvents?: (handler: (event: OpencodeServerEvent) => void) => () => void;
+    eventStreamStatus?: () => Partial<EngineEventStatus> | null | undefined;
+    subscribeEvents?: (
+        handler: (event: OpencodeServerEvent) => void,
+        onState?: (status: Partial<EngineEventStatus>) => void,
+    ) => () => void;
+}
+
+const EVENT_STATES: EngineEventState[] = ['connecting', 'connected', 'reconnecting', 'disabled', 'stopped'];
+const EVENT_TRANSPORTS: EngineEventTransport[] = ['sse', 'push', 'none'];
+
+function finiteCount(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
 }
 
 function errorMessage(error: unknown): string {
@@ -186,13 +197,64 @@ export function openEngineEventSource(
     const subscribe = candidate.subscribeEvents;
     if (typeof subscribe === 'function') {
         status.transport = 'push';
-        try {
-            const unsub = subscribe.call(target, deliver);
-            if (typeof unsub === 'function') closeFns.push(unsub);
+        const applyIncoming = (incoming: Partial<EngineEventStatus> | null | undefined): boolean => {
+            if (!incoming || typeof incoming !== 'object') return false;
+            let applied = false;
             update(() => {
-                status.state = 'connected';
-                status.connectedAt = Date.now();
+                if (typeof incoming.transport === 'string' && EVENT_TRANSPORTS.includes(incoming.transport)) {
+                    status.transport = incoming.transport;
+                    applied = true;
+                }
+                if (typeof incoming.state === 'string' && EVENT_STATES.includes(incoming.state)) {
+                    status.state = incoming.state;
+                    applied = true;
+                }
+                const reconnects = finiteCount(incoming.reconnects);
+                if (reconnects !== null) status.reconnects = reconnects;
+                const replayed = finiteCount(incoming.replayedEvents);
+                if (replayed !== null) status.replayedEvents = replayed;
+                const resyncs = finiteCount(incoming.resyncs);
+                if (resyncs !== null) status.resyncs = resyncs;
+                if (typeof incoming.serverEpoch === 'string') status.serverEpoch = incoming.serverEpoch;
+                const connectedAt = finiteCount(incoming.connectedAt);
+                if (connectedAt !== null && connectedAt > 0) status.connectedAt = connectedAt;
+                const lastEventAt = finiteCount(incoming.lastEventAt);
+                if (lastEventAt !== null && lastEventAt > 0) status.lastEventAt = lastEventAt;
+                if (typeof incoming.lastEventType === 'string' && incoming.lastEventType) {
+                    status.lastEventType = incoming.lastEventType;
+                }
+                if (incoming.lastError !== undefined) {
+                    status.lastError = incoming.lastError === null ? null : String(incoming.lastError);
+                }
+                const lastErrorAt = finiteCount(incoming.lastErrorAt);
+                if (lastErrorAt !== null && lastErrorAt > 0) status.lastErrorAt = lastErrorAt;
             });
+            return applied;
+        };
+        try {
+            const statusFn = candidate.eventStreamStatus;
+            if (typeof statusFn === 'function') {
+                try {
+                    applyIncoming(statusFn.call(target));
+                } catch (error) {
+                    recordError(error);
+                }
+            }
+            let receivedStatus = false;
+            const unsub = subscribe.call(target, deliver, (incoming) => {
+                if (closed) return;
+                receivedStatus = true;
+                applyIncoming(incoming);
+            });
+            if (typeof unsub === 'function') closeFns.push(unsub);
+            if (!receivedStatus) {
+                update(() => {
+                    if (status.state === 'disabled' || status.state === 'connecting') {
+                        status.state = 'connected';
+                        if (status.connectedAt <= 0) status.connectedAt = Date.now();
+                    }
+                });
+            }
         } catch (error) {
             update(() => {
                 status.lastError = errorMessage(error);
@@ -201,7 +263,7 @@ export function openEngineEventSource(
             });
             options.onError?.(error);
         }
-        return { transport: 'push', close: finish, status: snapshot };
+        return { transport: status.transport, close: finish, status: snapshot };
     }
 
     return { transport: 'none', close: finish, status: snapshot };

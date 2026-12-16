@@ -14,6 +14,8 @@ import {
 } from '../formatter';
 import {
     EngineKind,
+    DoctorReportInput,
+    HandoffShowInput,
     StatusCardInput,
     ENGINE_LABELS,
     engineErrorName,
@@ -49,6 +51,7 @@ export const ENGINE_CURRENT = 'Активный движок';
 export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
+export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -70,6 +73,8 @@ export const OPENCODE_ACCESS_TITLE = 'Доступ OpenCode';
 export const OPENCODE_ACCESS_HINT = 'Go — подписка. Free — бесплатные модели. API — ваш API-ключ. Выберите категорию, чтобы отфильтровать /models.';
 export const CLAUDE_ACCESS_TITLE = 'Доступ ClaudeCode';
 export const CLAUDE_ACCESS_HINT = 'Go — Claude-модели по подписке. API — Claude-модели по вашему API-ключу. Выберите категорию, чтобы отфильтровать /models.';
+export const DSEEK_ACCESS_TITLE = 'Доступ DeepSeek Harness';
+export const DSEEK_ACCESS_HINT = 'Go — модели по подписке. Free — бесплатные модели. API — ваш API-ключ. Выберите категорию, чтобы отфильтровать /models.';
 export const PROVIDER_ALREADY_ACTIVE = 'Этот провайдер уже активен.';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} Не удалось сменить провайдера, попробуй ещё раз.`;
 export const PROVIDER_OPENCODE_HINT = 'Выберите категорию доступа OpenCode: Go (подписка), Free (бесплатные модели) или API (ваш API-ключ). /models покажет модели этой категории.';
@@ -161,7 +166,53 @@ export const CMD_DESC_LANGS = 'Языковые настройки (также /
 export const CMD_DESC_SUBAGENT = 'Параллельный субагент (/subagent <задача>)';
 export const CMD_DESC_SUBAGENTS = 'Список активных сабагентов';
 export const CMD_DESC_SESSIONS = 'Список отслеживаемых сессий';
+export const CMD_DESC_HANDOFF = 'Показать или настроить перенос контекста при смене движка';
+export const CMD_DESC_DOCTOR = 'Проверка конфигурации и хранилищ';
 export const CMD_DESC_HELP = 'Что умеет бот';
+export const HANDOFF_ENABLED = `${checkIcon()} Перенос контекста между движками включён.`;
+export const HANDOFF_DISABLED = `${icon('warn')} Перенос контекста между движками выключен.`;
+export const HANDOFF_CLEARED = `${checkIcon()} Ожидающий перенос контекста очищен.`;
+export const HANDOFF_NOTHING_PENDING = `${icon('warn')} Нет ожидающего переноса контекста.`;
+export const HANDOFF_USAGE = 'Использование: /handoff [show|clear|off|on]';
+export function handoffShowText(input: HandoffShowInput): string {
+    const lines = [`${icon('bot')} <b>Перенос контекста</b> · ${input.enabled ? 'вкл' : 'выкл'}`];
+    if (input.pendingFrom && input.pendingChars) {
+        lines.push(`Ожидает: из ${escapeHtml(input.pendingFrom)} · ${input.pendingChars} симв. — уйдёт с первым промптом.`);
+    } else {
+        lines.push('Ожидает: ничего.');
+    }
+    if (input.applied) {
+        lines.push(`Последний перенос: из ${escapeHtml(input.applied.from)} · ${input.applied.chars} симв. · ${shortAgo(input.now, input.applied.at)}`);
+    } else {
+        lines.push('Последний перенос: не было.');
+    }
+    return lines.join('\n');
+}
+
+export function doctorReportText(input: DoctorReportInput): string {
+    const labels: Record<string, string> = {
+        locks: 'Блокировки',
+        state: 'Файл состояния',
+        engineStorage: 'Хранилище движка',
+        permissions: 'Разрешения',
+        bridge: 'Tool bridge',
+        binaries: 'Бинарники',
+        eventServer: 'Событийный SSE',
+        eventStream: 'Источник событий',
+        watcher: 'Наблюдатель',
+        health: 'Health движков',
+        queues: 'Очереди',
+        env: 'Окружение',
+        recovery: 'Восстановление хранилища',
+    };
+    const summary = input.failCount > 0 ? `ошибок: ${input.failCount}` : input.warningCount > 0 ? `предупреждений: ${input.warningCount}` : 'всё в порядке';
+    const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
+    const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
+    for (const check of input.checks) {
+        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    }
+    return lines.join('\n');
+}
 
 export function helpCardText(): string {
     return [
@@ -178,6 +229,8 @@ export function helpCardText(): string {
         `/subagent — ${CMD_DESC_SUBAGENT}`,
         `/subagents — ${CMD_DESC_SUBAGENTS}`,
         `/sessions — ${CMD_DESC_SESSIONS}`,
+        `/handoff — ${CMD_DESC_HANDOFF}`,
+        `/doctor — ${CMD_DESC_DOCTOR}`,
         `/help — ${CMD_DESC_HELP}`,
         '',
         'Всё остальное, что вы пишете, уходит агенту как промпт. Ответьте на сообщение — сохранится цитата, упомяните @username — ответ будет адресован.',
@@ -459,11 +512,21 @@ export function statusCardText(input: StatusCardInput): string {
     }
     if (input.watcher) {
         const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : 'только опрос';
-        lines.push(`${icon('timer')} Наблюдатель: ${escapeHtml(input.watcher.mode)} · watch ${watch} · тик ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+        lines.push(`${icon('timer')} Наблюдатель: ${escapeHtml(input.watcher.mode)} · watch ${watch} · тик ${shortAgo(input.now, input.watcher.lastTickAt)} · файлы ${input.watcher.files ?? 0}/${input.watcher.pendingFiles ?? 0} в ожидании · задержка ${input.watcher.deliveryLagMs ?? 0}мс${input.watcher.watchError ? ` · ошибка: ${escapeHtml(input.watcher.watchError)}` : ''}`);
     }
     if (input.health) {
         const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
         lines.push(`${icon('active')} Health: ${input.health.ok ? 'ok' : 'ошибка'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (input.handoff) {
+        const parts = [`Перенос: ${input.handoff.enabled ? 'вкл' : 'выкл'}`];
+        if (input.handoff.pendingFrom && input.handoff.pendingChars) {
+            parts.push(`ожидает ${input.handoff.pendingFrom} ${input.handoff.pendingChars} симв.`);
+        }
+        if (input.handoff.appliedFrom && input.handoff.appliedChars !== undefined) {
+            parts.push(`применён ${input.handoff.appliedFrom} ${input.handoff.appliedChars} симв. ${shortAgo(input.now, input.handoff.appliedAt ?? 0)}`);
+        }
+        lines.push(`${icon('bot')} ${escapeHtml(parts.join(' · '))}`);
     }
     if (typeof input.watchedCount === 'number') {
         lines.push(`${icon('queued')} Сессии ${input.activeCount ?? 0}/${input.watchedCount} активны · в очереди ${input.pendingEvents ?? 0} · в обработке ${input.inFlightEvents ?? 0}`);

@@ -78,6 +78,7 @@ function engineKind(): DurevengineKind | undefined {
     if (!raw) return undefined;
     if (raw === 'opencode') return 'opencode';
     if (raw === 'claudecode' || raw === 'claude' || raw === 'claude-code') return 'claudecode';
+    if (raw === 'dseek' || raw === 'dsh' || raw === 'deepseek' || raw === 'deepseek-harness' || raw === 'deepseekharness') return 'dseek';
     if (raw === 'durevengine' || raw === 'durevcode') return 'durevengine';
     return undefined;
 }
@@ -86,6 +87,13 @@ function claudePermissionMode(): 'acceptEdits' | 'auto' | 'bypassPermissions' | 
     const raw = (process.env.DUREVCODE_CLAUDECODE_PERMISSION_MODE || '').trim();
     return raw === 'auto' || raw === 'bypassPermissions' || raw === 'manual'
         || raw === 'dontAsk' || raw === 'plan' ? raw : 'acceptEdits';
+}
+
+function dseekPermissionMode(): 'read-only' | 'workspace-write' | 'danger-full-access' {
+    const raw = (process.env.DUREVCODE_DSEEK_PERMISSION_MODE || '').trim().toLowerCase();
+    if (raw === 'read-only' || raw === 'readonly' || raw === 'plan') return 'read-only';
+    if (raw === 'danger-full-access' || raw === 'full-access' || raw === 'full' || raw === 'bypasspermissions') return 'danger-full-access';
+    return 'workspace-write';
 }
 
 function engineProviderKind(): 'cloudru' | 'gigachat' | 'huggingface' | 'modelsdev' | undefined {
@@ -172,6 +180,8 @@ const config: DurevcodeConfig = {
         allowedTools: process.env.DUREVCODE_CLAUDECODE_ALLOWED_TOOLS || 'Read,Write,Edit,Glob,Grep,Bash,Skill',
         disallowedTools: process.env.DUREVCODE_CLAUDECODE_DISALLOWED_TOOLS || undefined,
         secretGuard: optionalFlag('DUREVCODE_CLAUDECODE_SECRET_GUARD', true),
+        permissionBridge: optionalFlag('DUREVCODE_CLAUDECODE_PERMISSION_BRIDGE', true),
+        permissionTimeoutMs: optionalInt('DUREVCODE_CLAUDECODE_PERMISSION_TIMEOUT_MS', 300000, 1000, 1800000),
         timeoutMs: optionalInt('DUREVCODE_CLAUDECODE_TIMEOUT_MS', 300000, 1000, 1800000),
         maxTurns: optionalInt('DUREVCODE_CLAUDECODE_MAX_TURNS', 30, 1, 200),
         statePath: process.env.DUREVCODE_CLAUDECODE_STATE_PATH || join(homedir(), '.local', 'share', 'durevcode', 'claudecode.json'),
@@ -185,6 +195,22 @@ const config: DurevcodeConfig = {
         watchBackfillMinutes: optionalInt('DUREVCODE_CLAUDECODE_WATCH_BACKFILL_MIN', 0, 0, 43200),
         continueExternal: optionalFlag('DUREVCODE_CLAUDECODE_CONTINUE_EXTERNAL', true),
         externalIdleMs: optionalInt('DUREVCODE_CLAUDECODE_EXTERNAL_IDLE_MS', 15000, 1000, 3600000),
+    },
+    dseek: {
+        binPath: process.env.DUREVCODE_DSEEK_BIN || process.env.DUREVCODE_DSH_BIN || 'dsh',
+        profile: process.env.DUREVCODE_DSEEK_PROFILE || 'sdk',
+        model: process.env.DUREVCODE_DSEEK_MODEL || 'opencode-go/deepseek-v4.1-flash',
+        permissionMode: dseekPermissionMode(),
+        timeoutMs: optionalInt('DUREVCODE_DSEEK_TIMEOUT_MS', 300000, 100, 1800000),
+        permissionTimeoutMs: optionalInt('DUREVCODE_DSEEK_PERMISSION_TIMEOUT_MS', 300000, 100, 1800000),
+        ...(process.env.DUREVCODE_DSEEK_MAX_TOKENS
+            ? { maxTokens: optionalInt('DUREVCODE_DSEEK_MAX_TOKENS', 0, 0, 1000000) || undefined }
+            : {}),
+        statePath: process.env.DUREVCODE_DSEEK_STATE_PATH || join(homedir(), '.local', 'share', 'durevcode', 'dseek.json'),
+        eventDir: process.env.DUREVCODE_DSEEK_EVENT_DIR || join(homedir(), '.local', 'share', 'durevcode', 'dseek-events'),
+        ...(process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME
+            ? { dshHome: process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME }
+            : {}),
     },
     durevcode: {
         chatId: Number.parseInt(process.env.DUREVCODE_CHAT_ID || '', 10),
