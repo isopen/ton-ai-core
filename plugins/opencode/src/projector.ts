@@ -255,20 +255,18 @@ export function mapSessionMessage(row: SessionMessageRow): Array<{ index: number
             });
         }
     });
-    if (events.length === 0) {
-        const finish = (asString(data.finish) || asString(data.rawFinish)).trim().toLowerCase().replace(/_/g, '-');
-        if (finish) {
-            const snapshot = snapshotFromTokens(data.tokens);
-            const tokenRecord = data.tokens && typeof data.tokens === 'object' && !Array.isArray(data.tokens)
-                ? (data.tokens as Record<string, unknown>)
-                : {};
-            const tokens = snapshot ? snapshotTotal(snapshot) : asNumber(tokenRecord.total);
-            events.push({
-                index: content.length,
-                key: `${row.id || time}:finish`,
-                event: { kind: 'step', tokens, cost: asNumber(data.cost), finish, time },
-            });
-        }
+    const finish = (asString(data.finish) || asString(data.rawFinish)).trim().toLowerCase().replace(/_/g, '-');
+    if (finish) {
+        const snapshot = snapshotFromTokens(data.tokens);
+        const tokenRecord = data.tokens && typeof data.tokens === 'object' && !Array.isArray(data.tokens)
+            ? (data.tokens as Record<string, unknown>)
+            : {};
+        const tokens = snapshot ? snapshotTotal(snapshot) : asNumber(tokenRecord.total);
+        events.push({
+            index: content.length,
+            key: `${row.id || time}:finish`,
+            event: { kind: 'step', tokens, cost: asNumber(data.cost), finish, time },
+        });
     }
     return events;
 }

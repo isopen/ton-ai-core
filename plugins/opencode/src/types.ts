@@ -344,6 +344,7 @@ export interface OpencodeServerEvent {
         sessionID?: string;
         error?: OpencodeServerError | string;
         status?: unknown;
+        part?: unknown;
     };
     sessionID?: string;
     error?: OpencodeServerError | string;
@@ -351,5 +352,6 @@ export interface OpencodeServerEvent {
         sessionID?: string;
         error?: OpencodeServerError | string;
         status?: unknown;
+        part?: unknown;
     };
 }

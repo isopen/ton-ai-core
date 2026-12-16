@@ -291,7 +291,7 @@ describe('opencode projector', () => {
         ]);
     });
 
-    test('mapSessionMessage does not duplicate a step for an assistant row with visible content', () => {
+    test('mapSessionMessage keeps the finish step on an assistant row with visible content', () => {
         const message = sessionMessage('assistant', {
             content: [{ type: 'text', id: 'msg_1', text: 'answer' }],
             finish: 'stop',
@@ -300,6 +300,11 @@ describe('opencode projector', () => {
         });
         assert.deepEqual(mapSessionMessage(message), [
             { index: 0, key: 'msg_1', event: { kind: 'text', text: 'answer', time: 1000 } },
+            {
+                index: 1,
+                key: 'm1000:finish',
+                event: { kind: 'step', tokens: 23, cost: 0.01, finish: 'stop', time: 1000 },
+            },
         ]);
     });
 
