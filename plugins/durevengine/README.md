@@ -48,6 +48,14 @@ await plugin.runGatedTool('/repo', session, permId, 'write', ['notes/a.txt', 'hi
 
 If no `ChatProvider` is injected, chat and model calls fail with `MissingChatProviderError` instead of falling back to a hardcoded HTTP client. Search endpoints are supplied by the host via `searchEndpoints`; the engine contains no search API URLs.
 
+## Events and SSE
+
+`subscribeEvents(handler)` delivers engine events in process. On activation the plugin also starts a local HTTP SSE endpoint and `eventStreamUrl()` returns its URL (`http://127.0.0.1:<port>/api/event` by default). Each frame carries a monotonic `id:` and `data: <JSON BackendServerEvent>`, matching the event shapes used by the in-process subscription; the stream sends periodic `: ping` comments and closes open connections on `onDeactivate()`/`shutdown()`.
+
+The endpoint is enabled by default on `127.0.0.1` with an ephemeral port. Configure it with `eventServerEnabled`, `eventServerHost`, `eventServerPort`, `eventServerToken` and `eventServerMaxClients` in the plugin config, or `DUREVENGINE_EVENT_SERVER=0`, `DUREVENGINE_EVENT_HOST`, `DUREVENGINE_EVENT_PORT`, `DUREVENGINE_EVENT_TOKEN` and `DUREVENGINE_EVENT_MAX_CLIENTS` in the environment. A non-loopback host is refused unless a token is configured; clients authenticate with `Authorization: Bearer <token>`, `X-DurevEngine-Token` or `?token=`, and `eventStreamHeaders()` returns the bearer header for in-process callers. `GET /api/event?sessionID=<id>` filters the stream to one session, and `Last-Event-ID` (or `?lastEventID=`) replays up to 2000 missed buffered events. Event ids carry a per-server epoch prefix (`<epoch>-<seq>`), so a client reconnecting after a server restart receives a `durevengine.resync` marker instead of a mismatched replay; the response also reports `X-DurevEngine-Epoch`, `X-DurevEngine-Replay-Count` and `X-DurevEngine-Resync` (`epoch` or `gap`). New connections start live unless they send `Last-Event-ID: 0`.
+
+The server caps concurrent clients (default 64) and drops slow clients whose write buffer exceeds 4 MB. If the server cannot listen, activation continues without SSE and callers fall back to polling. DurevCode consumes this stream with reconnect backoff and resumes from the last event id while its polling loop stays active for reconciliation as the fallback.
+
 ## Agent mode with any model
 
 `runAgent()` is the full agent loop: it sends tool schemas to the provider, executes calls, feeds results back and continues until the model finishes. Two tool transports are supported:
@@ -65,6 +73,8 @@ Two backends, same CLI output. The extension decides:
 - SQLite (`.db`, `.sqlite`, `.sqlite3`): WAL mode, indexed tables
 
 Gated permission consumption (`tool-run`) requires SQLite. When the plugin is configured with a flat-file `storePath`, permissions, questions and todos use the in-process implementation; sessions and events still use the flat store. Use `.db` if you need approvals that are consumed exactly once across processes.
+
+The TypeScript `EngineStore` keeps session metadata and history in the atomic state snapshot (`engine.json` / `engine.json.bak`) and stores events in a per-session append-only journal under `<state>.events/<session>.jsonl`. The journal is compacted to the 1200-event retention window when it grows past twice that limit, legacy inline `events` from older snapshots are migrated on the next save, and event writes stay coalesced until flush/close. `EngineStore` no longer rewrites all events into the main snapshot.
 
 ## CLI
 

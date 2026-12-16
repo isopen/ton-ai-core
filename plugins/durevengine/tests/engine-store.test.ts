@@ -136,6 +136,94 @@ describe('engine store durability', () => {
         }
     });
 
+    test('stores events in a per-session journal outside the state snapshot', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'durev-store-'));
+        try {
+            const file = path.join(dir, 'engine.json');
+            const store = new EngineStore(file);
+            const session = store.create('/repo', 'test-model');
+            store.appendEvent(session.id, { kind: 'text', text: 'journaled', time: 10 });
+            store.close();
+            const snapshot = JSON.parse(fs.readFileSync(file, 'utf8')) as { events?: unknown };
+            expect(snapshot.events).toBeUndefined();
+            const journalDir = `${file}.events`;
+            expect(fs.existsSync(journalDir)).toBe(true);
+            expect(fs.readdirSync(journalDir)).toHaveLength(1);
+            const reopened = new EngineStore(file);
+            expect(reopened.readEvents(session.id).map((pair) => pair.event)).toEqual([
+                { kind: 'text', text: 'journaled', time: 10 },
+            ]);
+            reopened.close();
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('compacts the event journal to the retention window', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'durev-store-'));
+        try {
+            const file = path.join(dir, 'engine.json');
+            const store = new EngineStore(file);
+            const session = store.create('/repo', 'test-model');
+            for (let index = 1; index <= 2500; index += 1) {
+                store.appendEvent(session.id, { kind: 'text', text: `e${index}`, time: index });
+            }
+            store.close();
+            const journal = path.join(`${file}.events`, `${encodeURIComponent(session.id)}.jsonl`);
+            const lines = fs.readFileSync(journal, 'utf8').split('\n').filter((line) => line.trim() !== '');
+            expect(lines.length).toBe(1200);
+            const reopened = new EngineStore(file);
+            const events = reopened.readEvents(session.id);
+            expect(events).toHaveLength(1200);
+            expect((events[0].event as { time: number }).time).toBe(1301);
+            expect((events[events.length - 1].event as { time: number }).time).toBe(2500);
+            reopened.close();
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('migrates legacy inline events into the journal on save', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'durev-store-'));
+        try {
+            const file = path.join(dir, 'engine.json');
+            fs.writeFileSync(file, JSON.stringify({
+                version: 1,
+                next: 10,
+                sessions: [{
+                    id: 'ses_legacy',
+                    title: 'Legacy',
+                    directory: '/repo',
+                    agent: 'build',
+                    model: 'test-model',
+                    parent_id: null,
+                    time_created: 1,
+                    time_updated: 2,
+                    cost: 0,
+                    tokens_input: 0,
+                    tokens_output: 0,
+                    tokens_reasoning: 0,
+                    history: [{ role: 'user', content: 'old' }],
+                    messages: [],
+                    agent_rules: [],
+                }],
+                events: {
+                    ses_legacy: [{ key: 'ev_1_1', event: { kind: 'text', text: 'legacy event', time: 3 } }],
+                },
+            }));
+            const store = new EngineStore(file);
+            expect(store.readEvents('ses_legacy').map((pair) => pair.event.kind)).toEqual(['text']);
+            store.close();
+            const snapshot = JSON.parse(fs.readFileSync(file, 'utf8')) as { events?: unknown };
+            expect(snapshot.events).toBeUndefined();
+            const reopened = new EngineStore(file);
+            expect(reopened.readEvents('ses_legacy').map((pair) => pair.key)).toEqual(['ev_1_1']);
+            reopened.close();
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('starts empty when neither the state file nor a backup is readable', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'durev-store-'));
         try {

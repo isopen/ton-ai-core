@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DurevcodeComponents } from './components';
 import { EngineStore } from './engine-store';
+import { DurevEventServer, normalizeEventHost, normalizeEventMaxClients, normalizeEventPort, normalizeEventToken } from './event-server';
 import { ProviderChatMessage } from './provider';
 import { AgentStepEvent, AgentToolSpec, DurevcodeSkills, AGENT_TOOLS } from './skills';
 import { DurevAnalyzeParams, DurevcodeConfig, DurevDiffStat, DurevModelRef, DurevProviderInfo, DurevReview } from './types';
@@ -14,6 +15,7 @@ import {
     BackendPermissionRequest,
     BackendPromptReceipt,
     BackendQuestionRequest,
+    BackendRadarEvent,
     BackendSessionPermissionRule,
     BackendSessionRow,
     BackendServerEvent,
@@ -45,15 +47,63 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
     private promptQueues = new Map<string, string[]>();
     private busySessions = new Set<string>();
     private handlers = new Set<(event: BackendServerEvent) => void>();
+    private eventServer = new DurevEventServer();
+    private eventServerActive = false;
     private lastError: string | null = null;
     private stopped = false;
     private inited = false;
     private pumpPromises = new Map<string, Promise<void>>();
 
+    protected defaults(): Partial<DurevcodeConfig> {
+        const raw = (process.env.DUREVENGINE_EVENT_SERVER || '').trim().toLowerCase();
+        return {
+            eventServerEnabled: !['0', 'false', 'no', 'off'].includes(raw),
+            eventServerHost: process.env.DUREVENGINE_EVENT_HOST || '127.0.0.1',
+            eventServerPort: normalizeEventPort(process.env.DUREVENGINE_EVENT_PORT),
+            eventServerToken: normalizeEventToken(process.env.DUREVENGINE_EVENT_TOKEN),
+            eventServerMaxClients: normalizeEventMaxClients(process.env.DUREVENGINE_EVENT_MAX_CLIENTS),
+        };
+    }
+
+    private normalizeEventServerConfig(): void {
+        this.config = {
+            ...this.config,
+            eventServerEnabled: this.config.eventServerEnabled !== false,
+            eventServerHost: normalizeEventHost(this.config.eventServerHost),
+            eventServerPort: normalizeEventPort(this.config.eventServerPort),
+            eventServerToken: normalizeEventToken(this.config.eventServerToken),
+            eventServerMaxClients: normalizeEventMaxClients(this.config.eventServerMaxClients),
+        };
+    }
+
+    private eventServerKey(): string {
+        return `${this.config.eventServerEnabled !== false ? '1' : '0'}:${normalizeEventHost(this.config.eventServerHost)}:${normalizeEventPort(this.config.eventServerPort)}:${normalizeEventToken(this.config.eventServerToken)}:${normalizeEventMaxClients(this.config.eventServerMaxClients)}`;
+    }
+
+    private async startEventServer(): Promise<void> {
+        if (this.config.eventServerEnabled === false) return;
+        try {
+            const url = await this.eventServer.start({
+                host: this.config.eventServerHost,
+                port: this.config.eventServerPort,
+                token: this.config.eventServerToken,
+                maxClients: this.config.eventServerMaxClients,
+            });
+            if (url) {
+                this.logger?.info(`durevcode event stream listening at ${url}`);
+                return;
+            }
+            this.logger?.warn(`durevcode event stream unavailable: ${this.eventServer.lastError() || 'listen failed'}`);
+        } catch (error) {
+            this.logger?.warn(`durevcode event stream failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+
     protected async onInit(): Promise<void> {
         if (this.inited) return;
         this.logger.info('Initializing durevcode plugin...');
         this.config = normalizePaths(this.config);
+        this.normalizeEventServerConfig();
         this.components = new DurevcodeComponents(this.context, {
             permissionsPath: this.config.permissionsPath,
         });
@@ -69,12 +119,16 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
 
     async onActivate(): Promise<void> {
         this.stopped = false;
+        this.eventServerActive = true;
+        await this.startEventServer();
         this.logger.info('durevcode plugin activated');
         this.events.emit('durevcode:ready');
     }
 
     async onDeactivate(): Promise<void> {
         this.stopped = true;
+        this.eventServerActive = false;
+        await this.eventServer.stop();
         this.logger.info('durevcode plugin deactivated');
         for (const session of this.busySessions) this.skills.interrupt(session);
         await Promise.allSettled([...this.pumpPromises.values()]);
@@ -90,6 +144,8 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
     async shutdown(): Promise<void> {
         this.logger.info('durevcode plugin shutting down...');
         this.stopped = true;
+        this.eventServerActive = false;
+        await this.eventServer.stop();
         if (this.skills) {
             for (const session of this.busySessions) this.skills.interrupt(session);
         }
@@ -108,7 +164,13 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
     }
 
     async onConfigChange(newConfig: Record<string, unknown>): Promise<void> {
+        const previousEventServerKey = this.eventServerKey();
         this.config = normalizePaths({ ...this.config, ...newConfig });
+        this.config.eventServerEnabled = this.config.eventServerEnabled !== false;
+        this.config.eventServerHost = normalizeEventHost(this.config.eventServerHost);
+        this.config.eventServerPort = normalizeEventPort(this.config.eventServerPort);
+        this.config.eventServerToken = normalizeEventToken(this.config.eventServerToken);
+        this.config.eventServerMaxClients = normalizeEventMaxClients(this.config.eventServerMaxClients);
         this.logger.info('durevcode config updated');
         if ('chatProvider' in newConfig || 'chatProviderName' in newConfig) this.skills?.clearModelCache();
         if ('permissionsPath' in newConfig && this.components) {
@@ -122,6 +184,10 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
             this.store = new EngineStore(statePath);
         }
         this.skills?.updateConfig(this.config);
+        if (this.eventServerActive && this.eventServerKey() !== previousEventServerKey) {
+            await this.eventServer.stop();
+            await this.startEventServer();
+        }
         this.events.emit('durevcode:config:updated');
     }
 
@@ -149,6 +215,15 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
         return this.health();
     }
 
+    eventStreamUrl(): string | null {
+        return this.eventServer.streamUrl;
+    }
+
+    eventStreamHeaders(): Record<string, string> {
+        const token = normalizeEventToken(this.config.eventServerToken);
+        return token ? { Authorization: `Bearer ${token}` } : {};
+    }
+
     subscribeEvents(handler: (event: BackendServerEvent) => void): () => void {
         this.handlers.add(handler);
         return () => {
@@ -157,6 +232,7 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
     }
 
     private emit(event: BackendServerEvent): void {
+        this.eventServer.publish(event);
         for (const handler of this.handlers) {
             try {
                 handler(event);
@@ -321,32 +397,65 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
 
     private reasoningBuffers = new Map<string, string>();
 
+    private partForStoredEvent(key: string, event: BackendRadarEvent): Record<string, unknown> {
+        if (event.kind === 'text') return { type: 'text', text: event.text, key, time: event.time };
+        if (event.kind === 'tool') {
+            return {
+                type: 'tool',
+                tool: event.tool,
+                status: event.status,
+                summary: event.summary,
+                output: event.output,
+                key,
+                time: event.time,
+            };
+        }
+        if (event.kind === 'step') {
+            return {
+                type: 'step',
+                tokens: event.tokens,
+                tokensIn: event.tokensIn ?? event.tokens,
+                tokensOut: event.tokensOut ?? 0,
+                cost: event.cost,
+                finish: event.finish,
+                key,
+                time: event.time,
+            };
+        }
+        if (event.kind === 'files') return { type: 'files', files: event.files, key, time: event.time };
+        if (event.kind === 'user') return { type: 'user', text: event.text, key, time: event.time };
+        if (event.kind === 'raw') return { type: 'raw', name: event.name, text: event.text, key, time: event.time };
+        return { type: 'raw', name: event.kind, text: event.text, key, time: event.time };
+    }
+
     private onAgentEvent(sessionId: string, event: AgentStepEvent): void {
         const time = Date.now();
-        if (event.kind === 'text' && event.text) {
-            this.store.appendEvent(sessionId, { kind: 'text', text: event.text, time });
-        } else if (event.kind === 'reasoning' && event.text) {
+        if (event.kind === 'reasoning' && event.text) {
             const prev = this.reasoningBuffers.get(sessionId) || '';
             const next = (prev + event.text).slice(-32768);
             this.reasoningBuffers.set(sessionId, next);
             const stored = this.store.appendEvent(sessionId, { kind: 'reasoning', text: event.text, delta: true, time });
             this.emit({
                 type: 'message.part.updated',
-                properties: { sessionID: sessionId, part: { type: 'reasoning', text: next, seq: stored.key } },
+                properties: { sessionID: sessionId, part: { type: 'reasoning', text: next, seq: stored.key, key: stored.key } },
                 sessionID: sessionId,
             });
             return;
+        }
+        let payload: BackendRadarEvent | null = null;
+        if (event.kind === 'text' && event.text) {
+            payload = { kind: 'text', text: event.text, time };
         } else if (event.kind === 'tool') {
-            this.store.appendEvent(sessionId, {
+            payload = {
                 kind: 'tool',
                 tool: event.tool || 'tool',
                 status: event.status || 'completed',
                 summary: event.summary ?? '',
                 output: event.output || '',
                 time,
-            });
+            };
         } else if (event.kind === 'step') {
-            this.store.appendEvent(sessionId, {
+            payload = {
                 kind: 'step',
                 tokens: (event.tokensIn || 0) + (event.tokensOut || 0),
                 tokensIn: event.tokensIn || 0,
@@ -354,16 +463,22 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
                 cost: event.cost || 0,
                 finish: event.finish || 'stop',
                 time,
-            });
+            };
             if ((event.finish || '').trim().toLowerCase() === 'stop') {
                 this.reasoningBuffers.delete(sessionId);
             }
         } else if (event.kind === 'files' && event.files) {
-            this.store.appendEvent(sessionId, { kind: 'files', files: event.files, time });
+            payload = { kind: 'files', files: event.files, time };
         } else if (event.kind === 'user' && event.text) {
-            this.store.appendEvent(sessionId, { kind: 'user', text: event.text, time });
+            payload = { kind: 'user', text: event.text, time };
         }
-        this.emit({ type: 'message.part.updated', properties: { sessionID: sessionId }, sessionID: sessionId });
+        if (!payload) return;
+        const stored = this.store.appendEvent(sessionId, payload);
+        this.emit({
+            type: 'message.part.updated',
+            properties: { sessionID: sessionId, part: this.partForStoredEvent(stored.key, payload) },
+            sessionID: sessionId,
+        });
     }
 
     async interruptSession(sessionId: string): Promise<boolean> {

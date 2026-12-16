@@ -24,6 +24,11 @@ export interface DurevcodeConfig extends BasePluginConfig {
     engineStatePath?: string;
     searchEndpoints?: SearchEndpoints;
     contextLimit?: number;
+    eventServerEnabled?: boolean;
+    eventServerHost?: string;
+    eventServerPort?: number;
+    eventServerToken?: string;
+    eventServerMaxClients?: number;
 }
 
 export type DurevProvider = 'cloudru' | 'gigachat' | 'huggingface' | 'modelsdev';
