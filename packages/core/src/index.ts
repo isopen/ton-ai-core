@@ -1,4 +1,6 @@
 export { Logger, DEFAULT_LOGGER } from './logger';
+export { sanitizedChildEnv } from './child-env';
+export type { SanitizedChildEnvOptions } from './child-env';
 export { McpHub, McpError, McpEmptyStreamError, mcpContentText, mcpCallJson, MCP_PROTOCOL_VERSION } from './mcp';
 export type {
   McpServerConfig,
