@@ -329,7 +329,7 @@ describe('message text size styles', () => {
       'tgui-media-source-badge', 'picker__body .emoji', 'tgui-emoji-cell',
       'tgui-emoji-tab', 'typing-indicator', 'gift-detail__close', 'gift-detail__art', 'gift-detail__more',
       'DiffViewer__title', 'DiffViewer__sub',
-      'DiffViewer__hunkHead', 'DiffViewer__line', 'VideoPlayer__time', 'VideoPlayer__posterDur', 'VideoPlayer__speed', 'StoryViewer__emoji', 'StoriesRail__live', 'ci-preview__remove', 'local-media__pct', 'local-media__retry', 'tgui-picker'];
+      'DiffViewer__hunkHead', 'DiffViewer__line', 'VideoPlayer__time', 'VideoPlayer__posterDur', 'VideoPlayer__speed', 'StoryViewer__emoji', 'StoryViewer__hevcIndicator', 'StoriesRail__live', 'ci-preview__remove', 'local-media__pct', 'local-media__retry', 'tgui-picker'];
     const re = /([^{}]+)\{([^{}]*?)font-size:\s*([\d.]+)px([^{}]*?)\}/g;
     const unclassified: string[] = [];
     let m: RegExpExecArray | null;

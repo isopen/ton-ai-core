@@ -71,6 +71,13 @@ export function getMediaType(media: any): string {
     return 'unknown';
 }
 
+export function isVoiceMessage(media: any): boolean {
+    const doc = media?.document;
+    const attrs: any[] = Array.isArray(doc?.attributes) ? doc.attributes : [];
+    const audio = attrs.find((a: any) => a?._ === 'documentAttributeAudio');
+    return !!audio && audio.voice === true;
+}
+
 export function getStickerEmoji(doc: any): string {
     if (!doc) return '';
     const attr = (doc.attributes || []).find((a: any) => a._ === 'documentAttributeSticker' || a._ === 'documentAttributeCustomEmoji');

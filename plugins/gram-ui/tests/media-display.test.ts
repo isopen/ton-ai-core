@@ -149,6 +149,19 @@ describe('video display', () => {
 });
 
 describe('unsupported message fallback', () => {
+    test('voice audio message renders a voice bubble instead of unsupported notice', async () => {
+        const m = baseMsg({ media: { _: 'messageMediaDocument', document: {
+            _: 'document', id: '40', mime_type: 'audio/ogg',
+            attributes: [{ _: 'documentAttributeAudio', voice: true, duration: 7 }],
+        } } });
+        const c = mount(h(MessageItem as any, itemProps(m)));
+        await new Promise((r) => setTimeout(r, 50));
+        expect(c.querySelector('.VoiceBubble')).not.toBeNull();
+        expect(c.querySelector('.VoiceBubble__duration')?.textContent).toBe('0:07');
+        expect(c.textContent || '').not.toContain(t(S.MESSAGE_UNSUPPORTED));
+        c.remove();
+    });
+
     test('audio without filename shows unsupported notice', async () => {
         const m = baseMsg({ media: { _: 'messageMediaDocument', document: {
             _: 'document', id: '41', mime_type: 'audio/ogg',

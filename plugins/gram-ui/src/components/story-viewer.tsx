@@ -27,6 +27,7 @@ import {
   storyThumbPhotoUrl,
   storyThumbSizeType,
   storyVideoDuration,
+  storyVideoDocuments,
   orderStoryVideoDocuments,
   guessVideoCodec,
 } from './stories-utils.js';
@@ -104,6 +105,12 @@ function IconPause() {
   );
 }
 
+function IconPlay() {
+  return (
+    <svg class="icon" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.53.85l10.2-6.5a1 1 0 0 0 0-1.7L9.53 4.65A1 1 0 0 0 8 5.5z" fill="currentColor" stroke="none" /></svg>
+  );
+}
+
 function IconVolume() {
   return (
     <svg class="icon" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none" /><path d="M16.2 8.6c1.4.9 2.3 2.5 2.3 4.2s-.9 3.3-2.3 4.2" /><path d="M18.6 6.3c2.2 1.4 3.6 3.9 3.6 6.6s-1.4 5.2-3.6 6.6" /></svg>
@@ -162,6 +169,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const [videoBroken, setVideoBroken] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   const [videoWaiting, setVideoWaiting] = useState(false);
+  const [videoPlaying, setVideoPlaying] = useState(false);
   const [hevcMode, setHevcMode] = useState(false);
   const [hevcReady, setHevcReady] = useState(false);
   const [mediaRetry, setMediaRetry] = useState(0);
@@ -195,7 +203,8 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const replyInputRef = useRef<HTMLInputElement | null>(null);
-  const swipeRef = useRef<{ pointerId: number | undefined; x: number; y: number; tapZone: 'prev' | 'next' | null; scrubbing: boolean; scrubStartX: number; scrubStartElapsed: number } | null>(null);
+  const swipeRef = useRef<{ pointerId: number | undefined; x: number; y: number; tapZone: 'prev' | 'next' | null; scrubbing: boolean; lastSeekAt: number; pendingSeekMs: number; wasPaused: boolean } | null>(null);
+  const holdActiveRef = useRef(false);
   const autoAdvancedRef = useRef('');
   const slideResetRef = useRef('');
   const slideSeqRef = useRef(0);
@@ -272,6 +281,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     if (!videoUrl) return;
     setVideoBroken(false);
     setVideoWaiting(false);
+    setVideoPlaying(false);
     if (skey) dispatch({ type: 'SET_STORY_MEDIA_PENDING', key: skey, pending: false });
   }, [skey, videoUrl]);
 
@@ -308,6 +318,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       setVideoBroken(false);
       setVideoReady(false);
       setVideoWaiting(false);
+      setVideoPlaying(false);
       setHevcMode(false);
       setHevcReady(false);
       lastVideoTimeRef.current = 0;
@@ -322,6 +333,8 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       streamRetryRef.current.delete(skey);
       streamFallbackRef.current.delete(skey);
       setSpacePaused(false);
+      setManualPaused(false);
+      setHoldPaused(false);
       setReplyText('');
       setReplyStatus('');
     }
@@ -613,6 +626,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     lastStreamRef.current = { key: skey, doc: nextDoc };
     setVideoReady(false);
     setVideoWaiting(false);
+    setVideoPlaying(false);
     lastVideoTimeRef.current = 0;
     requestDocument(nextDoc, skey, STORY_MEDIA_PRIORITY, { ctx: 'story', tag: 'Story' });
     return true;
@@ -658,6 +672,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
 
   useDomEvent(document, 'visibilitychange', () => {
     setDocPaused(document.hidden);
+    if (document.hidden) setVideoPlaying(false);
   }, []);
 
   useDomEvent(window, 'keydown', (e: KeyboardEvent) => {
@@ -697,14 +712,22 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       goPrev();
     } else if (e.key === ' ') {
       e.preventDefault();
-      setSpacePaused((value) => !value);
+      if (spacePaused) {
+        setSpacePaused(false);
+      } else {
+        setSpacePaused(true);
+        setVideoPlaying(false);
+      }
     }
-  }, [viewer, entry, index]);
+  }, [viewer, entry, index, spacePaused]);
 
   const startHold = () => {
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdActiveRef.current = false;
     holdTimerRef.current = setTimeout(() => {
+      holdActiveRef.current = true;
       setHoldPaused(true);
+      setVideoPlaying(false);
       suppressClickRef.current = true;
     }, HOLD_DELAY_MS);
   };
@@ -712,6 +735,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
   const endHold = () => {
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = null;
+    holdActiveRef.current = false;
     setHoldPaused((value) => (value ? false : value));
   };
 
@@ -732,12 +756,12 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
         const rect = stage?.getBoundingClientRect?.();
         if (rect && rect.width > 0 && typeof e.clientX === 'number') {
           const ratio = (e.clientX - rect.left) / rect.width;
-          if (ratio < 0.4) tapZone = 'prev';
-          else if (ratio >= 0.6) tapZone = 'next';
+          if (ratio < 0.3) tapZone = 'prev';
+          else if (ratio >= 0.7) tapZone = 'next';
         }
       } catch {}
     }
-    swipeRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, tapZone, scrubbing: false, scrubStartX: e.clientX, scrubStartElapsed: elapsedRef.current };
+    swipeRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, tapZone, scrubbing: false, lastSeekAt: -Infinity, pendingSeekMs: -1, wasPaused: userPaused };
     const target = e.currentTarget as HTMLElement | null;
     if (target && typeof target.setPointerCapture === 'function' && e.pointerId != null) {
       try {
@@ -751,27 +775,33 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     const start = swipeRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
     if (Math.abs(e.clientX - start.x) <= DRAG_SLOP_PX && Math.abs(e.clientY - start.y) <= DRAG_SLOP_PX) return;
-    if (holdPaused) {
-      if (!start.scrubbing) {
-        start.scrubbing = true;
-        start.scrubStartX = e.clientX;
-        start.scrubStartElapsed = elapsedRef.current;
-      }
+    if (holdActiveRef.current) {
+      if (!start.scrubbing) start.scrubbing = true;
       const stage = e.currentTarget as HTMLElement | null;
       let width = 0;
+      let left = 0;
       try {
-        width = stage?.getBoundingClientRect?.().width || 0;
+        const rect = stage?.getBoundingClientRect?.();
+        width = rect?.width || 0;
+        left = rect?.left || 0;
       } catch {}
-      if (width > 0 && slideDuration > 0) {
-        const deltaMs = ((e.clientX - start.scrubStartX) / width) * slideDuration;
-        const target = Math.max(0, Math.min(slideDuration, start.scrubStartElapsed + deltaMs));
+      if (width > 0 && slideDuration > 0 && typeof e.clientX === 'number') {
+        const ratio = Math.max(0, Math.min(1, (e.clientX - left) / width));
+        const target = ratio * slideDuration;
         elapsedRef.current = target;
         if (kind === 'video') {
           const video = videoRef.current;
           if (video) {
-            try {
-              video.currentTime = target / 1000;
-            } catch {}
+            const now = performance.now();
+            if (!effectiveHevc || now - start.lastSeekAt >= 80) {
+              try {
+                video.currentTime = target / 1000;
+              } catch {}
+              start.lastSeekAt = now;
+              start.pendingSeekMs = -1;
+            } else {
+              start.pendingSeekMs = target;
+            }
           }
         }
         const fill = fillRef.current;
@@ -781,6 +811,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     }
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = null;
+    holdActiveRef.current = false;
     setHoldPaused(false);
   };
 
@@ -792,6 +823,14 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
     if (start.scrubbing) {
+      if (kind === 'video' && start.pendingSeekMs >= 0) {
+        const video = videoRef.current;
+        if (video) {
+          try {
+            video.currentTime = start.pendingSeekMs / 1000;
+          } catch {}
+        }
+      }
       suppressClickRef.current = true;
       try { e.preventDefault?.(); } catch {}
       return;
@@ -811,12 +850,29 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       try { e.preventDefault?.(); } catch {}
       if (start.tapZone === 'next') goNext();
       else goPrev();
+    } else if (!start.tapZone && !suppressClickRef.current && kind === 'video' && contentReady && !videoBroken && Math.abs(dx) <= DRAG_SLOP_PX && Math.abs(dy) <= DRAG_SLOP_PX) {
+      suppressClickRef.current = true;
+      try { e.preventDefault?.(); } catch {}
+      if (start.wasPaused) {
+        resumePlayback();
+      } else {
+        setManualPaused(true);
+        setVideoPlaying(false);
+      }
     }
   };
 
   const swipeCancel = () => {
     swipeRef.current = null;
     endHold();
+  };
+
+  const resumePlayback = () => {
+    setManualPaused(false);
+    setSpacePaused(false);
+    setHoldPaused(false);
+    setInputPaused(false);
+    holdActiveRef.current = false;
   };
 
   const onTap = (action: () => void) => () => {
@@ -888,8 +944,11 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
     setVideoBroken(false);
     setVideoReady(false);
     setVideoWaiting(false);
+    setVideoPlaying(false);
     setHevcMode(false);
     setHevcReady(false);
+    setManualPaused(false);
+    setHoldPaused(false);
     streamFallbackRef.current.delete(skey);
     streamRetryRef.current.delete(skey);
     streamCandidateRef.current = 0;
@@ -928,6 +987,12 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
       ? mediaFormatFromPhoto(item.media?.photo, storyMediaUrl)
       : { format: '', detail: '' };
   const storyLoading = kind === 'video' ? (!videoUrl || !contentReady) : kind === 'photo' ? !photoUrl : false;
+  const hevcStory = kind === 'video' && (effectiveHevc || storyVideoDocuments(item.media).some((doc: any) => {
+    const codec = guessVideoCodec(doc);
+    return codec === 'hvc1' || codec === 'hev1';
+  }));
+  const showHevcIndicator = hevcStory && contentReady && !videoBroken && videoPlaying && !userPaused && !videoWaiting;
+  const showPlayButton = userPaused && !holdPaused && (manualPaused || spacePaused) && contentReady && !videoBroken;
 
   const peer = entry.peer;
   const displayName = entry.mine
@@ -948,7 +1013,6 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
           onPointerMove={swipeMove}
           onPointerUp={swipeEnd}
           onPointerCancel={swipeCancel}
-          onPointerLeave={swipeCancel}
           onContextMenu={(e: any) => e.preventDefault()}
         >
           {kind === 'photo' ? (
@@ -972,7 +1036,8 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                   muted={muted}
                   videoRefCb={videoRefCb}
                   onReady={() => setHevcReady(true)}
-                  onUnavailable={() => { setHevcMode(false); setVideoBroken(true); }}
+                  onPlayingChange={(playing: boolean) => setVideoPlaying(playing)}
+                  onUnavailable={() => { setHevcMode(false); setVideoPlaying(false); setVideoBroken(true); }}
                   onEnded={(info: { ctMs: number; durMs: number }) => {
                     storyLog.info('[stories] ended handler at=' + info.ctMs + ' dur=' + info.durMs + ' slide=' + Math.round(slideDuration));
                     if (info.ctMs < 0 || info.durMs < 0) {
@@ -1034,6 +1099,7 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                   setVideoWaiting(false);
                 }}
                 onTimeUpdate={onVideoProgress}
+                onPlayingChange={(playing: boolean) => setVideoPlaying(playing)}
                 onLoadedMetadata={onVideoLoadedMetadata}
                 onEnded={() => {
                   elapsedRef.current = slideDuration;
@@ -1095,6 +1161,9 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
               </span>
             </span>
             <span class="StoryViewer__mediaActions">
+              {showHevcIndicator ? (
+                <span class="StoryViewer__hevcIndicator" role="status" aria-label={t(S.STORY_HEVC)} title={t(S.STORY_HEVC)} data-hevc-playing="true">{t(S.STORY_HEVC)}</span>
+              ) : null}
               {kind !== 'unsupported' ? <MediaSourceBadge source={storySource} absolute={false} className="StoryViewer__sourceBadge" format={storyFormat.format} formatDetail={storyFormat.detail} loading={storyLoading} /> : null}
               {kind === 'video' ? <MediaDownloadButton url={videoUrl} document={item.media?.document} format={storyFormat.format} fallbackName="story" className="StoryViewer__download" /> : null}
             </span>
@@ -1135,7 +1204,22 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
           </div>
         ) : null}
 
-        {userPaused ? (
+        {showPlayButton ? (
+          <button
+            type="button"
+            class="StoryViewer__playButton"
+            aria-label={t(S.STORY_PLAY)}
+            title={t(S.STORY_PLAY)}
+            onPointerDown={(e: any) => e.stopPropagation?.()}
+            onPointerUp={(e: any) => e.stopPropagation?.()}
+            onClick={(e: any) => {
+              e.stopPropagation?.();
+              resumePlayback();
+            }}
+          >
+            <IconPlay />
+          </button>
+        ) : userPaused ? (
           <div class="StoryViewer__hold" aria-hidden="true"><IconPause /></div>
         ) : null}
 
@@ -1167,7 +1251,10 @@ export function StoryViewer({ state, dispatch, callbacks }: { state: AppState; d
                   maxLength={500}
                   autocomplete="off"
                   onInput={(e: any) => setReplyText(e.target.value)}
-                  onFocus={() => setInputPaused(true)}
+                  onFocus={() => {
+                    setInputPaused(true);
+                    setVideoPlaying(false);
+                  }}
                   onBlur={() => setInputPaused(false)}
                 />
                 <button type="submit" class="StoryViewer__iconButton" aria-label={t(S.STORY_REPLY_SEND)}>

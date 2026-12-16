@@ -1,6 +1,7 @@
 import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { t, S } from '@ton-ai/gram-lang';
+import { Tabs } from '../primitives/tabs.js';
 import { AnimatedSticker } from './animated-sticker.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { mediaFormatFromDocument, resolveEmojiFormat, resolveKeyedSource, resolveMediaSource } from './emoji-source.js';
@@ -257,10 +258,19 @@ export function EmojiPickerSettings({ onBack, documentUrls = {}, documentSources
         <button type="button" class="icon-btn" aria-label={t(S.PICKER_BACK)} onClick={onBack}><IconBack /></button>
         <div class="settings-title">{t(S.PICKER_PACK_SETTINGS)}</div>
       </div>
-      <div class="settings-tabs">
-        <button type="button" class={'seg-btn' + (kind === 'stickers' ? ' active' : '')} onClick={() => setKind('stickers')}>{t(S.PICKER_STICKERS)}</button>
-        <button type="button" class={'seg-btn' + (kind === 'emoji' ? ' active' : '')} onClick={() => setKind('emoji')}>{t(S.PICKER_EMOJI)}</button>
-      </div>
+      <Tabs
+        label={t(S.PICKER_PACK_SETTINGS)}
+        variant="segmented"
+        className="settings-tabs"
+        tabClassName="seg-btn"
+        activeClassName="active"
+        active={kind}
+        onSelect={(id) => setKind(id === 'emoji' ? 'emoji' : 'stickers')}
+        items={[
+          { id: 'stickers', label: t(S.PICKER_STICKERS) },
+          { id: 'emoji', label: t(S.PICKER_EMOJI) },
+        ]}
+      />
       <div class="settings-search">
         <IconSearch />
         <input type="search" placeholder={t(S.PICKER_SETS_SEARCH)} autocomplete="off" value={query} onInput={(e: any) => setQuery(e.target.value)} />
@@ -269,13 +279,19 @@ export function EmojiPickerSettings({ onBack, documentUrls = {}, documentSources
         <input type="text" placeholder={t(S.PICKER_ADD_BY_LINK)} autocomplete="off" value={link} onInput={(e: any) => setLink(e.target.value)} />
         <button type="button" class="set-add-btn" onClick={() => { void addByLink(); }}>{t(S.PICKER_ADD_BUTTON)}</button>
       </div>
-      <div class="settings-subtabs" role="tablist" aria-label={t(S.PICKER_PACK_SETTINGS)}>
-        <button type="button" role="tab" aria-selected={listTab === 'mine'} class={'settings-subtab' + (listTab === 'mine' ? ' active' : '')} data-listtab="mine" onClick={() => setListTab('mine')}>{isEmoji ? t(S.PICKER_EMOJI) : t(S.PICKER_MY_STICKERS)}</button>
-        <button type="button" role="tab" aria-selected={listTab === 'popular'} class={'settings-subtab' + (listTab === 'popular' ? ' active' : '')} data-listtab="popular" onClick={openPopular}>
-          {t(S.PICKER_POPULAR)}
-          {unreadCount > 0 ? <span class="settings-badge">{unreadCount}</span> : null}
-        </button>
-      </div>
+      <Tabs
+        label={t(S.PICKER_PACK_SETTINGS)}
+        variant="subtab"
+        className="settings-subtabs"
+        tabClassName="settings-subtab"
+        activeClassName="active"
+        active={listTab}
+        onSelect={(id) => { if (id === 'popular') openPopular(); else setListTab('mine'); }}
+        items={[
+          { id: 'mine', label: isEmoji ? t(S.PICKER_EMOJI) : t(S.PICKER_MY_STICKERS), attrs: { 'data-listtab': 'mine' } },
+          { id: 'popular', label: t(S.PICKER_POPULAR), badge: unreadCount > 0 ? unreadCount : undefined, attrs: { 'data-listtab': 'popular' } },
+        ]}
+      />
       <div class="settings-list">
         {listTab === 'mine' ? (
           <>

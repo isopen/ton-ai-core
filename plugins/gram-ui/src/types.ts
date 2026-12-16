@@ -26,6 +26,15 @@ export interface Dialog {
     date?: number;
     readInboxMaxId?: number;
     readOutboxMaxId?: number;
+    folderId?: number;
+}
+
+export interface ArchiveFolder {
+    folderId: number;
+    title?: string;
+    topMessage?: number;
+    unreadCount: number;
+    unreadPeers?: number;
 }
 
 export interface StoryItemView {
@@ -88,7 +97,7 @@ export interface Message {
 export interface LocalMediaItem {
     id: number;
     url: string;
-    kind: 'photo' | 'video';
+    kind: 'photo' | 'video' | 'voice';
     width: number;
     height: number;
     duration?: number;
@@ -138,6 +147,12 @@ export interface AppState {
     errorVersion: number;
     sessionId: string;
     dialogs: Dialog[];
+    archivedDialogs: Dialog[];
+    archiveFolder: ArchiveFolder | null;
+    archiveOpen: boolean;
+    archiveLoaded: boolean;
+    archiveLoading: boolean;
+    archiveHasMore: boolean;
     stories: PeerStories[];
     storyViewer: StoryViewerState | null;
     storyMediaPending: Record<string, true>;
@@ -232,6 +247,14 @@ export type UIAction =
     | { type: 'SET_ERROR'; error: string }
     | { type: 'SET_SESSION_ID'; id: string }
     | { type: 'SET_DIALOGS'; dialogs: Dialog[] }
+    | { type: 'SET_ARCHIVED_DIALOGS'; dialogs: Dialog[] }
+    | { type: 'SET_ARCHIVE_FOLDER'; folder: ArchiveFolder | null }
+    | { type: 'SET_ARCHIVE_OPEN'; open: boolean }
+    | { type: 'SET_ARCHIVE_LOADED'; loaded: boolean }
+    | { type: 'SET_ARCHIVE_LOADING'; loading: boolean }
+    | { type: 'SET_ARCHIVE_HAS_MORE'; hasMore: boolean }
+    | { type: 'ARCHIVE_DIALOG'; peer: PeerInfo; archived: boolean }
+    | { type: 'LOAD_MORE_ARCHIVE_DIALOGS' }
     | { type: 'SET_STORIES'; stories: PeerStories[] }
     | { type: 'SET_STORY_VIEWER'; viewer: StoryViewerState | null }
     | { type: 'SET_STORY_MEDIA_PENDING'; key: string; pending: boolean }

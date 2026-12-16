@@ -1,5 +1,6 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
 import { t, S } from '@ton-ai/gram-lang';
+import { VoiceBubble } from './voice-bubble.js';
 import type { Message, LocalMediaItem } from '../types.js';
 
 function ItemPreview({ item }: { item: LocalMediaItem }) {
@@ -30,6 +31,18 @@ export function LocalMediaBubble({ m, timeStr, out, sameSenderPrev, sameSenderNe
   if (!local || !local.items.length) return null;
   const count = local.items.length;
   const single = count === 1;
+  if (single && local.items[0].kind === 'voice') {
+    return (
+      <VoiceBubble
+        m={m}
+        timeStr={timeStr}
+        out={out}
+        sameSenderPrev={sameSenderPrev}
+        sameSenderNext={sameSenderNext}
+        localItem={local.items[0]}
+      />
+    );
+  }
   let cls = 'MessageBubble MessageBubble_media MessageBubble_local';
   cls += out ? ' MessageBubble_out' : ' MessageBubble_in';
   if (sameSenderPrev) cls += ' MessageBubble_group_prev';

@@ -6,6 +6,7 @@ import { t, S } from '@ton-ai/gram-lang';
 import { FloatingMenu } from '../primitives/floating-menu.js';
 import { getLogger } from '@ton-ai/gram-debug';
 import { EmojiCanvas } from './emoji-canvas.js';
+import { pickVoiceRecorderMime, prepareVoiceBlob } from './voice-format.js';
 
 const log = getLogger('gram-ui:chat-input');
 
@@ -189,7 +190,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
   const [hasText, setHasText] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [recSeed, setRecSeed] = useState(3);
-  const [voice, setVoice] = useState<{ url: string; seconds: number; blob: Blob | null } | null>(null);
+  const [voice, setVoice] = useState<{ url: string; seconds: number; blob: Blob; mimeType: string; waveform: number[] } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [composing, setComposing] = useState(false);
   const [picked, setPicked] = useState<PickedMedia[]>([]);
@@ -205,6 +206,8 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
   const rafRef = useRef(0);
   const startRef = useRef(0);
   const secondsRef = useRef(0);
+  const recSeedRef = useRef(3);
+  const voiceSeqRef = useRef(0);
   const playRafRef = useRef(0);
   const attachRef = useRef<HTMLButtonElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
@@ -231,6 +234,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
 
   useEffect(() => {
     return () => {
+      voiceSeqRef.current += 1;
       stopLoops();
       if (audioRef.current) { try { audioRef.current.pause(); } catch {} }
       if (streamRef.current) { try { streamRef.current.getTracks().forEach((tr) => tr.stop()); } catch {} }
@@ -374,16 +378,28 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
       const md = navigator?.mediaDevices;
       const MR = (window as any).MediaRecorder;
       if (!md?.getUserMedia || typeof MR !== 'function') return;
-      const stream = await md.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await md.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      } catch {
+        stream = await md.getUserMedia({ audio: true });
+      }
       streamRef.current = stream;
       chunksRef.current = [];
-      const rec = new MR(stream);
+      const mimeType = pickVoiceRecorderMime();
+      let rec: MediaRecorder;
+      try {
+        rec = mimeType ? new MR(stream, { mimeType, audioBitsPerSecond: 32000 }) : new MR(stream);
+      } catch {
+        rec = mimeType ? new MR(stream, { mimeType }) : new MR(stream);
+      }
       recorderRef.current = rec;
       rec.ondataavailable = (e: any) => { if (e?.data) chunksRef.current.push(e.data); };
       rec.start();
       secondsRef.current = 0;
       startRef.current = 0;
-      setRecSeed(1 + Math.floor(Math.random() * 100000));
+      recSeedRef.current = 1 + Math.floor(Math.random() * 100000);
+      setRecSeed(recSeedRef.current);
       setMode('recording');
     } catch (e) {
       log.warn('[chat-input] mic unavailable:', (e as any)?.message || e);
@@ -395,21 +411,42 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
     const rec = recorderRef.current;
     recorderRef.current = null;
     stopLoops();
-    if (streamRef.current) { try { streamRef.current.getTracks().forEach((tr) => tr.stop()); } catch {} streamRef.current = null; }
+    const activeStream = streamRef.current;
+    streamRef.current = null;
+    const stopStream = () => {
+      if (!activeStream) return;
+      try { activeStream.getTracks().forEach((tr) => tr.stop()); } catch {}
+    };
     const secs = Math.max(1, Math.round(secondsRef.current));
-    if (!rec) { resetToIdle(); return; }
+    const seq = ++voiceSeqRef.current;
+    if (!rec) { stopStream(); resetToIdle(); return; }
+    const seed = recSeedRef.current;
     try {
-      rec.onstop = () => {
-        const blob = chunksRef.current.length > 0 ? new Blob(chunksRef.current, { type: (rec as any).mimeType || 'audio/webm' }) : null;
+      rec.onstop = async () => {
+        stopStream();
+        const rawType = (rec as any).mimeType || chunksRef.current[0]?.type || 'audio/webm';
+        const rawBlob = chunksRef.current.length > 0 ? new Blob(chunksRef.current, { type: rawType }) : null;
         chunksRef.current = [];
-        if (!send || !blob) { resetToIdle(); return; }
-        const url = URL.createObjectURL(blob);
-        setVoice({ url, seconds: secs, blob });
+        if (voiceSeqRef.current !== seq) return;
+        if (!send) { resetToIdle(); return; }
+        if (!rawBlob) { resetToIdle(); return; }
+        let prepared;
+        try {
+          prepared = await prepareVoiceBlob(rawBlob);
+        } catch {
+          const mime = String(rawType).split(';')[0] || 'audio/webm';
+          prepared = { blob: rawBlob, mimeType: mime, extension: 'webm' };
+        }
+        if (voiceSeqRef.current !== seq) return;
+        const url = URL.createObjectURL(prepared.blob);
+        const waveform = seededHeights(BAR_COUNT, seed).map((h) => Math.max(0, Math.min(31, Math.round(((h - 18) / 82) * 31))));
+        setVoice({ url, seconds: secs, blob: prepared.blob, mimeType: prepared.mimeType, waveform });
         setPlaying(false);
         setMode('ready');
       };
       rec.stop();
     } catch {
+      stopStream();
       resetToIdle();
     }
   };
@@ -475,7 +512,15 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
 
   const sendVoice = () => {
     if (!voice) { resetToIdle(); return; }
-    window.dispatchEvent(new CustomEvent('tg-send-voice', { detail: { seconds: voice.seconds, blob: voice.blob, url: voice.url } }));
+    window.dispatchEvent(new CustomEvent('tg-send-voice', {
+      detail: {
+        seconds: voice.seconds,
+        blob: voice.blob,
+        mimeType: voice.mimeType,
+        waveform: voice.waveform,
+        url: voice.url,
+      },
+    }));
     resetToIdle();
   };
 
@@ -493,7 +538,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
     return (
       <div class="ci-root">
         <div class="chat-input chat-input--recording">
-          <button type="button" class="ci-cancel-btn" aria-label="Cancel recording" onClick={() => finishRecording(false)}><Icon d={P_CLOSE} size={15} /></button>
+          <button type="button" class="ci-cancel-btn" aria-label={t(S.VOICE_CANCEL)} onClick={() => finishRecording(false)}><Icon d={P_CLOSE} size={15} /></button>
           <div class="ci-waveform">
             <div class="ci-waveform__bars" ref={(el: HTMLDivElement | null) => { barsRef.current = el; }}>
               {heights.map((hb, i) => (
@@ -502,7 +547,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
             </div>
             <span class="ci-waveform__time" ref={(el: HTMLSpanElement | null) => { timeRef.current = el; }}>0:00</span>
           </div>
-          <button type="button" class="ci-action-btn" data-state="recording" aria-label="Stop recording" onClick={() => finishRecording(true)}><Icon d={P_MIC} size={19} /></button>
+          <button type="button" class="ci-action-btn" data-state="recording" aria-label={t(S.VOICE_STOP)} onClick={() => finishRecording(true)}><Icon d={P_MIC} size={19} /></button>
         </div>
       </div>
     );
@@ -512,7 +557,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
     return (
       <div class="ci-root">
         <div class="chat-input chat-input--voice-ready">
-          <button type="button" class="ci-play-btn" aria-label="Play voice" onClick={togglePlay}>
+          <button type="button" class="ci-play-btn" aria-label={playing ? t(S.VOICE_PAUSE) : t(S.VOICE_PLAY)} onClick={togglePlay}>
             {playing ? <Icon d={P_PAUSE} size={15} /> : <Icon d={P_PLAY} size={15} />}
           </button>
           <div class="ci-waveform">
@@ -523,8 +568,8 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
             </div>
             <span class="ci-waveform__time" ref={(el: HTMLSpanElement | null) => { timeRef.current = el; }}>{formatTime(voice.seconds)}</span>
           </div>
-          <button type="button" class="ci-cancel-btn" aria-label="Delete voice" onClick={resetToIdle}><Icon d={P_CLOSE} size={15} /></button>
-          <button type="button" class="ci-action-btn" data-state="active" aria-label="Send voice" onClick={sendVoice}><Icon d={P_SEND} size={19} /></button>
+          <button type="button" class="ci-cancel-btn" aria-label={t(S.VOICE_DELETE)} onClick={resetToIdle}><Icon d={P_CLOSE} size={15} /></button>
+          <button type="button" class="ci-action-btn" data-state="active" aria-label={t(S.VOICE_SEND)} onClick={sendVoice}><Icon d={P_SEND} size={19} /></button>
         </div>
       </div>
     );
@@ -593,7 +638,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
           class="ci-action-btn"
           data-role="action"
           data-state={sendState}
-          aria-label={hasText || picked.length ? 'Send message' : 'Record voice'}
+          aria-label={hasText || picked.length ? 'Send message' : t(S.VOICE_RECORD)}
           onClick={() => { if (picked.length) sendPicked(); else if (hasText) doSend(); else void startRecording(); }}
         >
           <Icon d={hasText || picked.length ? P_SEND : P_MIC} size={19} />

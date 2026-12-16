@@ -40,6 +40,11 @@ export class PickerPipelineImpl {
   private recentCache: any[] | null = null;
   private gifsCache: any[] | null = null;
   private gifsLoading = false;
+  private gifBotInput: any | null = null;
+  private gifBotPromise: Promise<any> | null = null;
+  private emojiGroupsCache: any[] | null = null;
+  private emojiGroupsHash = 0;
+  private emojiGroupsLoading = false;
   private giftsCache: any[] | null = null;
   private giftsLoading = false;
   constructor(private router: GramMediaRouter) {}
@@ -209,6 +214,126 @@ export class PickerPipelineImpl {
       this.router.emitWindow('tg-sticker-search-ready', { q: query, offset: Number(offset) || 0, documents: [], hasMore: false, error: String(err?.message || err) });
     }
   };
+  private onFetchEmojiGroups = async () => {
+    if (this.emojiGroupsCache) {
+      this.router.emitWindow('tg-emoji-groups-ready', { groups: this.emojiGroupsCache });
+      return;
+    }
+    if (this.emojiGroupsLoading) return;
+    this.emojiGroupsLoading = true;
+    try {
+      const res = await this.router.transport?.callRpc('messages.getEmojiGroups', { hash: this.emojiGroupsHash });
+      if (res && String(res._ || '').toLowerCase().includes('notmodified')) {
+        this.router.emitWindow('tg-emoji-groups-ready', { groups: this.emojiGroupsCache || [] });
+      } else {
+        const raw = Array.isArray(res?.groups) ? res.groups : [];
+        const groups = raw
+          .filter((g: any) => g && (g._ === 'emojiGroup' || g._ === 'emojiGroupGreeting') && Array.isArray(g.emoticons) && g.emoticons.length > 0)
+          .map((g: any) => ({
+            title: String(g.title || ''),
+            iconEmojiId: g.icon_emoji_id != null ? String(g.icon_emoji_id) : '',
+            emoticons: g.emoticons.map((e: any) => String(e)),
+          }));
+        if (groups.length > 0) {
+          this.emojiGroupsCache = groups;
+          this.emojiGroupsHash = Number(res?.hash ?? 0) || 0;
+        }
+        this.router.emitWindow('tg-emoji-groups-ready', { groups });
+        log.info('[picker] emoji groups got=' + groups.length);
+      }
+    } catch (err: any) {
+      log.error('[picker] getEmojiGroups error: ' + (err?.message || String(err)));
+      this.router.emitWindow('tg-emoji-groups-ready', { groups: [], error: String(err?.message || err) });
+    } finally {
+      this.emojiGroupsLoading = false;
+    }
+  };
+
+  private async resolveGifBotInput(): Promise<any> {
+    if (this.gifBotInput) return this.gifBotInput;
+    if (this.gifBotPromise) return this.gifBotPromise;
+    const pending = (async () => {
+      const transport = this.router.transport;
+      if (!transport) throw new Error('not connected');
+      let username = '';
+      try {
+        const cfg = await transport.callRpc('help.getConfig', {});
+        username = String(cfg?.gif_search_username || '').trim();
+      } catch (err: any) {
+        log.warn('[picker] getConfig error: ' + (err?.message || String(err)));
+      }
+      if (!username) username = 'gif';
+      const resolved = await transport.callRpc('contacts.resolveUsername', { username });
+      const peer = resolved?.peer;
+      const users = Array.isArray(resolved?.users) ? resolved.users : [];
+      const peerUserId = peer?.user_id != null ? String(peer.user_id) : '';
+      const user = users.find((u: any) => u?.id != null && String(u.id) === peerUserId)
+        || users.find((u: any) => u?.access_hash != null);
+      const uid = peerUserId || (user?.id != null ? String(user.id) : '');
+      const access = user?.access_hash;
+      if (!uid || access == null) throw new Error('gif search bot not resolved: ' + username);
+      let input: any;
+      try {
+        input = { _: 'inputUser', user_id: BigInt(uid), access_hash: BigInt(String(access)) };
+      } catch {
+        throw new Error('gif search bot invalid: ' + username);
+      }
+      this.gifBotInput = input;
+      return input;
+    })();
+    this.gifBotPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.gifBotPromise === pending) this.gifBotPromise = null;
+    }
+  }
+
+  private onSearchGifs = async (e: Event) => {
+    const detail = (e as CustomEvent).detail || {};
+    const query = String(detail.q || '').trim();
+    const offset = String(detail.offset || '');
+    const requestId = detail.requestId;
+    try {
+      const transport = this.router.transport;
+      if (!transport) throw new Error('not connected');
+      const bot = await this.resolveGifBotInput();
+      const res = await transport.callRpc('messages.getInlineBotResults', {
+        flags: 0,
+        bot,
+        peer: { _: 'inputPeerEmpty' },
+        query,
+        offset,
+      });
+      const queryId = res?.query_id != null ? String(res.query_id) : '';
+      const results = Array.isArray(res?.results) ? res.results : [];
+      const documents: any[] = [];
+      for (const result of results) {
+        const doc = result?.document;
+        if (!doc || doc.id == null) continue;
+        const mime = String(doc?.mime_type || '').toLowerCase();
+        const attrs = Array.isArray(doc.attributes) ? doc.attributes : [];
+        const isGif = mime.startsWith('video/') || mime === 'image/gif' || attrs.some((a: any) => a?._ === 'documentAttributeAnimated');
+        if (!isGif) continue;
+        const resultId = result?.id != null ? String(result.id) : '';
+        if (!queryId || !resultId) continue;
+        documents.push({ ...doc, _inlineQueryId: queryId, _inlineResultId: resultId });
+        this.router.registerStickerDoc(doc);
+      }
+      const nextOffset = documents.length > 0 && res?.next_offset != null ? String(res.next_offset) : '';
+      const hasMore = !!nextOffset && nextOffset !== offset && !!queryId;
+      log.info('[picker] gif search q=' + query.slice(0, 24) + ' offset=' + offset + ' got=' + documents.length + ' next=' + nextOffset);
+      this.router.emitWindow('tg-gif-search-ready', {
+        q: query, offset, requestId, queryId, documents, nextOffset, hasMore,
+      });
+    } catch (err: any) {
+      log.error('[picker] gif search error: ' + (err?.message || String(err)));
+      this.router.emitWindow('tg-gif-search-ready', {
+        q: query, offset, requestId, queryId: '', documents: [], nextOffset: '', hasMore: false, error: String(err?.message || err),
+      });
+    }
+  };
+
   private onFetchGifs = async () => {
     if (this.gifsCache) {
       this.router.emitWindow('tg-saved-gifs-ready', { documents: this.gifsCache });
@@ -337,6 +462,8 @@ export class PickerPipelineImpl {
       ['tg-fetch-sticker-pack', this.onFetchPack],
       ['tg-search-stickers', this.onSearchStickers],
       ['tg-fetch-saved-gifs', this.onFetchGifs],
+      ['tg-search-gifs', this.onSearchGifs],
+      ['tg-fetch-emoji-groups', this.onFetchEmojiGroups],
       ['tg-fetch-star-gifts', this.onFetchGifts],
       ['tg-sticker-set-install', this.onInstallSet],
       ['tg-sticker-set-uninstall', this.onUninstallSet],

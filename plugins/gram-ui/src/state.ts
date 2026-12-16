@@ -27,6 +27,12 @@ export function defaultState(): AppState {
     errorVersion: 0,
     sessionId: '',
     dialogs: [],
+    archivedDialogs: [],
+    archiveFolder: null,
+    archiveOpen: false,
+    archiveLoaded: false,
+    archiveLoading: false,
+    archiveHasMore: false,
     stories: [],
     storyViewer: null,
     storyMediaPending: {},
@@ -87,6 +93,12 @@ export function reducer(state: AppState, action: UIAction): AppState {
     case 'SET_ERROR': return { ...state, error: action.error, errorVersion: (state.errorVersion || 0) + 1 };
     case 'SET_SESSION_ID': return { ...state, sessionId: action.id };
     case 'SET_DIALOGS': return { ...state, dialogs: action.dialogs };
+    case 'SET_ARCHIVED_DIALOGS': return { ...state, archivedDialogs: action.dialogs };
+    case 'SET_ARCHIVE_FOLDER': return { ...state, archiveFolder: action.folder };
+    case 'SET_ARCHIVE_OPEN': return { ...state, archiveOpen: action.open };
+    case 'SET_ARCHIVE_LOADED': return { ...state, archiveLoaded: action.loaded };
+    case 'SET_ARCHIVE_LOADING': return { ...state, archiveLoading: action.loading };
+    case 'SET_ARCHIVE_HAS_MORE': return { ...state, archiveHasMore: action.hasMore };
     case 'SET_STORIES': {
       const prevPeers = new Map(state.stories.map((entry) => [`${entry.peer.type}_${entry.peer.id}`, entry.peer]));
       const stories = action.stories.map((entry) => {
@@ -193,6 +205,11 @@ export function reducer(state: AppState, action: UIAction): AppState {
           ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
           : d
       ),
+      archivedDialogs: (state.archivedDialogs || []).map(d =>
+        d.peer.id === action.peerId && d.peer.type === action.peerType
+          ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
+          : d
+      ),
       selectedPeer: state.selectedPeer?.id === action.peerId && state.selectedPeer?.type === action.peerType
         ? { ...state.selectedPeer, avatarUrl: action.url }
         : state.selectedPeer,
@@ -263,6 +280,11 @@ export function reducer(state: AppState, action: UIAction): AppState {
           ...state,
           renderTick: state.renderTick + 1,
           dialogs: state.dialogs.map(d =>
+            d.peer.id === peerId && d.peer.type === peerType
+              ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
+              : d
+          ),
+          archivedDialogs: (state.archivedDialogs || []).map(d =>
             d.peer.id === peerId && d.peer.type === peerType
               ? { ...d, peer: { ...d.peer, avatarUrl: action.url } }
               : d
@@ -672,7 +694,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
       if (!state.buttonNotice) return state;
       return { ...state, renderTick: state.renderTick + 1, buttonNotice: null };
     }
-    case 'LOGOUT': return { ...state, page: 'auth', authStep: 'phone', dialogs: [], stories: [], storyViewer: null, storyMediaPending: {}, selectedPeer: null, messages: [], phone: '', code: '', password: '', error: '', signupFirstname: '', signupLastname: '', phoneCodeHash: '', qrToken: '', selfUserId: '', typingText: '', typingByPeer: {}, pluginSkills: [], activeSkill: null,     documentUrls: {},
+    case 'LOGOUT': return { ...state, page: 'auth', authStep: 'phone', dialogs: [], archivedDialogs: [], archiveFolder: null, archiveOpen: false, archiveLoaded: false, archiveLoading: false, archiveHasMore: false, stories: [], storyViewer: null, storyMediaPending: {}, selectedPeer: null, messages: [], phone: '', code: '', password: '', error: '', signupFirstname: '', signupLastname: '', phoneCodeHash: '', qrToken: '', selfUserId: '', typingText: '', typingByPeer: {}, pluginSkills: [], activeSkill: null,     documentUrls: {},
 
     documentProgress: {},
 

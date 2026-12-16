@@ -52,6 +52,34 @@ describe('HevcStoryMedia', () => {
         container.remove();
     });
 
+    test('reports hidden audio playing state changes', async () => {
+        (global as any).fetch = () => new Promise(() => {});
+        const states: boolean[] = [];
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const Probe: any = () => h(HevcStoryMedia as any, {
+            url: 'blob:hevc',
+            paused: true,
+            videoRefCb: () => {},
+            onReady: () => {},
+            onUnavailable: () => {},
+            onEnded: () => {},
+            onDuration: () => {},
+            onPlayingChange: (playing: boolean) => { states.push(playing); },
+        });
+        render(Probe, container);
+        await settle();
+        const video = container.querySelector('video');
+        expect(video).not.toBeNull();
+        video!.dispatchEvent(new Event('playing'));
+        video!.dispatchEvent(new Event('pause'));
+        video!.dispatchEvent(new Event('waiting'));
+        video!.dispatchEvent(new Event('playing'));
+        video!.dispatchEvent(new Event('ended'));
+        expect(states).toEqual([true, false, false, true, false]);
+        container.remove();
+    });
+
     test('batches stream chunks and holds audio until the first frame is drawn', async () => {
         const chunkSize = 64 * 1024;
         const totalChunks = 8;

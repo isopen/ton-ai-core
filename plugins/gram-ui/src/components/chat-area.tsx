@@ -26,11 +26,12 @@ import { SlotMachineSticker, resetSlotMachineDone } from './slot-machine.js';
 import { resetCompletedAnimations } from './tgs-player.js';
 import { observeVisibility, useMessageFontSize } from './emoji-canvas.js';
 import { isClickFxDisabled } from './emoji-burst.js';
-import { formatMessageTime, formatDaySeparator, senderColor, getMediaType, getStickerEmoji, getInitials, getPeerName, isAnimatedMedia, buildDocumentThumb, mediaFallbackText, isInactiveButtonData, buttonBubbleRel, resolveAvatar, resolveDisplayPeer, peerKeyOf, findChatWallpaper, wallpaperUrlKey, wallpaperPhotoDoc, wallpaperRender, wallpaperDownloadPlan, MESSAGE_FONT_DEFAULT } from '../utils.js';
+import { formatMessageTime, formatDaySeparator, senderColor, getMediaType, getStickerEmoji, getInitials, getPeerName, isAnimatedMedia, isVoiceMessage, buildDocumentThumb, mediaFallbackText, isInactiveButtonData, buttonBubbleRel, resolveAvatar, resolveDisplayPeer, peerKeyOf, findChatWallpaper, wallpaperUrlKey, wallpaperPhotoDoc, wallpaperRender, wallpaperDownloadPlan, MESSAGE_FONT_DEFAULT } from '../utils.js';
 import { loadDefaultWallpaper } from './wallpaper-store.js';
 import { MediaPlayer } from './media-player.js';
 import { VideoMessage } from './video-message.js';
 import { LocalMediaBubble } from './local-media-bubble.js';
+import { VoiceBubble } from './voice-bubble.js';
 import { PhotoLoader } from './photo-loader.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, resolveEmojiFormat, resolveMediaSource } from './emoji-source.js';
@@ -944,6 +945,8 @@ export function MessageItem({ m, sameSenderPrev, sameSenderNext, isGroup, readOu
             ? <MediaPlayer m={m} timeStr={timeStr} out={out} status={status} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} documentUrls={rowUrls} documentProgress={rowProgress} documentSources={rowSources} onOpenViewer={onOpenViewer} />
           : mediaType === 'video'
             ? <VideoMessage m={m} timeStr={timeStr} out={out} status={status} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} documentUrls={rowUrls} documentProgress={rowProgress} documentSources={rowSources} onOpenViewer={onOpenViewer} />
+          : mediaType === 'audio' && isVoiceMessage(m.media)
+            ? <VoiceBubble m={m} timeStr={timeStr} out={out} status={status} documentUrl={documentUrl} documentProgress={progress} documentSource={documentSource} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} />
           : mediaType === 'geo'
             ? <GeoBubble m={m} timeStr={timeStr} out={out} status={status} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} entities={m.entities} documentUrls={emojiUrls || {}} documentSources={documentSources} />
           : isLinkMsg
@@ -1248,8 +1251,9 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
   }
 
   const p = peer as any;
-  const currentDialog = state.dialogs.find(d => d.peer.id === peer.id && d.peer.type === peer.type);
-  const hp = resolveDisplayPeer(state.dialogs, peer) as any;
+  const allDialogs = [...(state.dialogs || []), ...(state.archivedDialogs || [])];
+  const currentDialog = allDialogs.find(d => d.peer.id === peer.id && d.peer.type === peer.type);
+  const hp = resolveDisplayPeer(allDialogs, peer) as any;
   const headerAvatar = resolveAvatar(hp);
   const avatarBg = headerAvatar.url || headerAvatar.blurUrl ? 'transparent' : (hp.type === 'user' ? '#1a4d8c' : '#2d5a27');
   const initial = getInitials(hp);
@@ -1457,6 +1461,7 @@ export const areChatAreaPropsEqual = (a: any, b: any): boolean =>
   a.state.reactions === b.state.reactions &&
   a.state.documentProgress === b.state.documentProgress &&
   a.state.dialogs === b.state.dialogs &&
+  a.state.archivedDialogs === b.state.archivedDialogs &&
   a.state.avatarSources === b.state.avatarSources &&
   a.state.langCode === b.state.langCode &&
   a.state.log === b.state.log &&

@@ -44,11 +44,13 @@ function mountRail(raw: any = RAW, extraProps: Record<string, any> = {}) {
   const entries = storiesFromAllStories(raw, '');
   let state = reducer(defaultState(), { type: 'SET_STORIES', stories: entries });
   const dispatchRef: { current: ((action: any) => void) | null } = { current: null };
+  const actionsRef: { current: any[] } = { current: [] };
   const container = document.createElement('div');
   document.body.appendChild(container);
   function Probe() {
     const [st, setSt] = useState(state);
     const dispatch = (action: any) => {
+      actionsRef.current.push(action);
       dispatchRef.current = dispatch;
       setSt((prev: any) => reducer(prev, action));
     };
@@ -56,13 +58,22 @@ function mountRail(raw: any = RAW, extraProps: Record<string, any> = {}) {
     return h(StoriesRail as any, { state: st, dispatch, ...extraProps });
   }
   render(Probe, container);
-  return { container, dispatchRef };
+  return { container, dispatchRef, actionsRef };
+}
+
+async function expandRail(container: HTMLElement) {
+  const compact = container.querySelector('.StoriesRail__compact') as HTMLElement | null;
+  if (compact) {
+    compact.click();
+    await new Promise((r) => setTimeout(r, 30));
+  }
 }
 
 describe('StoriesRail loading ring', () => {
   test('no loading ring when the viewer is closed', async () => {
     const { container } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     expect(container.querySelector('.StoriesRail__ring_loading')).toBeNull();
     expect(container.querySelector('.StoriesRail__spinner')).toBeNull();
     container.remove();
@@ -71,6 +82,7 @@ describe('StoriesRail loading ring', () => {
   test('video story shows the loading ring while the rail pending flag is set', async () => {
     const { container, dispatchRef } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 1 } });
     dispatchRef.current!({ type: 'SET_STORY_MEDIA_PENDING', key: 'story:user_111:7', pending: true });
     await new Promise((r) => setTimeout(r, 50));
@@ -95,14 +107,97 @@ describe('StoriesRail loading ring', () => {
     };
     const { container } = mountRail(raw);
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     expect(container.querySelector('[data-story-peer="user_111"]')).not.toBeNull();
     expect(container.querySelector('[data-story-peer="user_222"]')).toBeNull();
     container.remove();
   });
 
-  test('vertical wheel over the rail does not hijack page scroll', async () => {
+  test('starts as a compact stack with the total story count', async () => {
+    const raw = JSON.parse(JSON.stringify(RAW));
+    for (let i = 0; i < 3; i += 1) {
+      raw.peer_stories.push({
+        _: 'peerStories',
+        peer: { _: 'peerUser', user_id: 200 + i },
+        max_read_id: 0,
+        stories: [{ _: 'storyItem', id: 1, date: 100, media: { _: 'messageMediaPhoto', photo: { id: `p${i}`, sizes: [] } } }],
+      });
+      raw.users.push({ id: 200 + i, first_name: `User${i}`, access_hash: 1 });
+    }
+    const { container } = mountRail(raw);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(container.querySelector('.StoriesRail__list')).toBeNull();
+    const compact = container.querySelector('.StoriesRail__compact') as HTMLElement;
+    expect(compact).not.toBeNull();
+    expect(compact.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelectorAll('.StoriesRail__compactRing')).toHaveLength(3);
+    expect(container.querySelector('.StoriesRail__compactLabel')?.textContent).toBe('5 stories');
+    expect(compact.getAttribute('aria-label')).toBe('5 stories');
+    expect(container.querySelector('.StoriesRail__compactRing_unseen')).not.toBeNull();
+    container.remove();
+  });
+
+  test('clicking compact expands the full rail and collapse hides it again', async () => {
     const { container } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
+    const compact = container.querySelector('.StoriesRail__compact') as HTMLElement;
+    compact.click();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(container.querySelector('.StoriesRail__list')).not.toBeNull();
+    expect(container.querySelector('.StoriesRail__compact')).toBeNull();
+    expect(container.querySelector('.StoriesRail__title')?.textContent).toBe('2 stories');
+    expect(container.querySelectorAll('[data-story-peer]')).toHaveLength(1);
+    const collapse = container.querySelector('.StoriesRail__collapse') as HTMLElement;
+    expect(collapse.getAttribute('aria-label')).toBe('Collapse stories');
+    collapse.click();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(container.querySelector('.StoriesRail__compact')).not.toBeNull();
+    expect(container.querySelector('.StoriesRail__list')).toBeNull();
+    container.remove();
+  });
+
+  test('wheel over the compact block does not hijack page scroll', async () => {
+    const { container } = mountRail();
+    await new Promise((r) => setTimeout(r, 50));
+    const compact = container.querySelector('.StoriesRail__compact') as HTMLElement;
+    const wheel: any = new Event('wheel', { bubbles: true, cancelable: true });
+    wheel.deltaX = 0;
+    wheel.deltaY = 120;
+    wheel.deltaMode = 0;
+    compact.dispatchEvent(wheel);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(wheel.defaultPrevented).toBe(false);
+    expect(container.querySelector('.StoriesRail__list')).toBeNull();
+    container.remove();
+  });
+
+  test('swipe drag scrolls the expanded rail and suppresses the click after dragging', async () => {
+    const { container, actionsRef } = mountRail();
+    await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
+    const list = container.querySelector('.StoriesRail__list') as HTMLElement;
+    const scroller = list.parentElement as HTMLElement;
+    Object.defineProperty(scroller, 'scrollWidth', { value: 600, configurable: true });
+    Object.defineProperty(scroller, 'clientWidth', { value: 200, configurable: true });
+    Object.defineProperty(scroller, 'scrollLeft', { value: 0, writable: true, configurable: true });
+    list.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 200, button: 0 } as any));
+    expect(list.classList.contains('dragging')).toBe(true);
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 120 } as any));
+    expect(scroller.scrollLeft).toBe(80);
+    window.dispatchEvent(new MouseEvent('pointerup', {} as any));
+    expect(list.classList.contains('dragging')).toBe(false);
+    const button = container.querySelector('[data-story-peer="user_111"]') as HTMLElement;
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(actionsRef.current.some((a) => a.type === 'SET_STORY_VIEWER')).toBe(false);
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(actionsRef.current.some((a) => a.type === 'SET_STORY_VIEWER')).toBe(true);
+    container.remove();
+  });
+
+  test('vertical wheel inside the expanded block scrolls the rail horizontally', async () => {
+    const { container } = mountRail();
+    await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     const list = container.querySelector('.StoriesRail__list') as HTMLElement;
     expect(list).not.toBeNull();
     const scroller = list.parentElement as HTMLElement;
@@ -116,8 +211,15 @@ describe('StoriesRail loading ring', () => {
     wheel.deltaMode = 0;
     list.dispatchEvent(wheel);
     await new Promise((r) => setTimeout(r, 30));
-    expect(scroller.scrollLeft).toBe(0);
-    expect(wheel.defaultPrevented).toBe(false);
+    expect(scroller.scrollLeft).toBe(120);
+    expect(wheel.defaultPrevented).toBe(true);
+    const horizontal: any = new Event('wheel', { bubbles: true, cancelable: true });
+    horizontal.deltaX = 500;
+    horizontal.deltaY = 10;
+    horizontal.deltaMode = 0;
+    list.dispatchEvent(horizontal);
+    expect(scroller.scrollLeft).toBe(400);
+    expect(horizontal.defaultPrevented).toBe(true);
     container.remove();
   });
 
@@ -127,6 +229,7 @@ describe('StoriesRail loading ring', () => {
     window.addEventListener('tg-download-photo', onPhoto);
     const { container } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     const button = container.querySelector('[data-story-peer="user_111"]') as HTMLElement;
     expect(button).not.toBeNull();
     button.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
@@ -144,6 +247,7 @@ describe('StoriesRail loading ring', () => {
     expect(css).not.toMatch(/\.StoriesRail__list \{[^}]*scrollbar-width: thin/);
     const { container } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     const list = container.querySelector('.StoriesRail__list') as HTMLElement;
     const scroller = list.parentElement as HTMLElement;
     const thumb = container.querySelector('.CustomScrollbar-thumb') as HTMLElement;
@@ -192,6 +296,7 @@ describe('StoriesRail loading ring', () => {
       };
       const { container } = mountRail(raw, { storyVideoStreamUrl: () => '/media/stream/rail-warm-token' });
       await new Promise((r) => setTimeout(r, 50));
+      await expandRail(container);
       const button = container.querySelector('[data-story-peer="user_111"]') as HTMLElement;
       expect(button).not.toBeNull();
       button.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
@@ -209,6 +314,7 @@ describe('StoriesRail loading ring', () => {
   test('photo story shows the loading ring until the photo url arrives', async () => {
     const { container, dispatchRef } = mountRail();
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     dispatchRef.current!({ type: 'SET_STORY_VIEWER', viewer: { peerKey: 'user_111', index: 0 } });
     await new Promise((r) => setTimeout(r, 50));
     expect(container.querySelector('.StoriesRail__ring_loading')).not.toBeNull();
@@ -236,6 +342,7 @@ describe('StoriesRail live', () => {
     };
     const { container } = mountRail(raw);
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     expect(container.querySelector('.StoriesRail__live')?.textContent).toBe('LIVE');
     container.remove();
   });
@@ -261,6 +368,7 @@ describe('StoriesRail create', () => {
     const sent: File[] = [];
     const { container } = mountRail(raw, { sendStory: async (file: File) => { sent.push(file); } });
     await new Promise((r) => setTimeout(r, 50));
+    await expandRail(container);
     expect(container.querySelector('.StoriesRail__add')).not.toBeNull();
     const input = container.querySelector('.StoriesRail__file') as HTMLInputElement;
     expect(input).not.toBeNull();

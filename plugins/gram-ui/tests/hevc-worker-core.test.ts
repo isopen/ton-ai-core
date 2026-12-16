@@ -5,7 +5,7 @@ import { initHevcWasm } from '@ton-ai/hevc';
 import { HevcWorkerCore } from '../dist/components/hevc-worker-core.js';
 
 const wasmBinary = readFileSync(join(process.cwd(), 'plugins/hevc/src/rust/wasm/hevc_wasm.wasm'));
-const monoInter = readFileSync(join(process.cwd(), 'plugins/hevc/tests/fixtures/mono400_x265_tiny_inter_8b.hevc'));
+const yuv420Inter = readFileSync(join(process.cwd(), 'plugins/hevc/tests/fixtures/yuv420_x265_tiny_inter_8b.hevc'));
 
 function annexBNals(data: Uint8Array): Uint8Array[] {
     const out: Uint8Array[] = [];
@@ -135,9 +135,9 @@ describe('HevcWorkerCore', () => {
     test('posts ready, decoded frames with transferred buffers and bounded pts', () => {
         const posted: Array<{ msg: any; transfer?: Transferable[] }> = [];
         const core = new HevcWorkerCore((msg, transfer) => posted.push({ msg, transfer }));
-        expect(core.open(muxMp4(accessUnits(monoInter), 33, 18))).toBe(true);
+        expect(core.open(muxMp4(accessUnits(yuv420Inter), 64, 48))).toBe(true);
         expect(posted[0].msg.type).toBe('ready');
-        expect(posted[0].msg.width).toBe(33);
+        expect(posted[0].msg.width).toBe(64);
 
         core.setPlaying(true);
         for (let t = 0; t <= 400; t += 40) core.setClock(t);
@@ -146,7 +146,7 @@ describe('HevcWorkerCore', () => {
         const frames = posted.filter((p) => p.msg.type === 'frame');
         expect(frames.length).toBeGreaterThan(1);
         expect(new Set(frames.map((p) => p.msg.pts)).size).toBeGreaterThan(1);
-        expect(frames[0].msg.height).toBe(18);
+        expect(frames[0].msg.height).toBe(48);
         expect(frames[0].msg.rgba).toBeInstanceOf(Uint8Array);
         expect(frames[0].transfer).toEqual([frames[0].msg.rgba.buffer]);
         expect(frames[0].msg.pts).toBeGreaterThanOrEqual(0);
@@ -155,22 +155,22 @@ describe('HevcWorkerCore', () => {
     test('yuv output posts planes with chroma dimensions', () => {
         const posted: any[] = [];
         const core = new HevcWorkerCore((msg) => posted.push(msg));
-        expect(core.open(muxMp4(accessUnits(monoInter), 33, 18), 'yuv')).toBe(true);
+        expect(core.open(muxMp4(accessUnits(yuv420Inter), 64, 48), 'yuv')).toBe(true);
         core.setPlaying(true);
         for (let t = 0; t <= 400 && !posted.some((m) => m.type === 'frame'); t += 40) core.setClock(t);
         core.close();
         const frame = posted.find((m) => m.type === 'frame');
         expect(frame).toBeTruthy();
         expect(frame.yuv).toBeInstanceOf(Uint8Array);
-        expect(frame.chromaWidth).toBe(17);
-        expect(frame.chromaHeight).toBe(9);
+        expect(frame.chromaWidth).toBe(32);
+        expect(frame.chromaHeight).toBe(24);
         expect(frame.rgba).toBeUndefined();
     });
 
     test('streaming append batches decode after the file completes', () => {
         const posted: any[] = [];
         const core = new HevcWorkerCore((msg) => posted.push(msg));
-        const mp4 = muxMp4(accessUnits(monoInter), 33, 18);
+        const mp4 = muxMp4(accessUnits(yuv420Inter), 64, 48);
         core.openStream('rgba');
         core.setPlaying(true);
         for (let off = 0; off < mp4.length; off += 17) core.append(mp4.subarray(off, Math.min(mp4.length, off + 17)));
@@ -178,11 +178,25 @@ describe('HevcWorkerCore', () => {
         for (let t = 0; t <= 400 && !posted.some((m) => m.type === 'frame'); t += 40) core.setClock(t);
         const ready = posted.find((m) => m.type === 'ready');
         expect(ready).toBeTruthy();
-        expect(ready.width).toBe(33);
+        expect(ready.width).toBe(64);
         const frame = posted.find((m) => m.type === 'frame');
         expect(frame).toBeTruthy();
         expect(frame.rgba).toBeInstanceOf(Uint8Array);
         core.close();
+    });
+
+    test('paused seek decodes and posts a frame for the scrub position', () => {
+        const posted: any[] = [];
+        const core = new HevcWorkerCore((msg) => posted.push(msg));
+        expect(core.open(muxMp4(accessUnits(yuv420Inter), 64, 48))).toBe(true);
+        core.setPlaying(false);
+        expect(posted.some((m) => m.type === 'frame')).toBe(false);
+        core.seek(180);
+        core.close();
+        const frames = posted.filter((m) => m.type === 'frame');
+        expect(frames.length).toBe(1);
+        expect(frames[0].pts).toBeLessThanOrEqual(180);
+        expect(frames[0].pts).toBeGreaterThanOrEqual(120);
     });
 
     test('reports failed for bytes that are not an HEVC mp4', () => {

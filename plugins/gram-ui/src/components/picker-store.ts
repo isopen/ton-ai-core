@@ -454,10 +454,88 @@ window.addEventListener('tg-sticker-recent-ready', (e) => {
   }
 });
 
+export interface EmojiGroupInfo {
+  title: string;
+  iconEmojiId: string;
+  emoticons: string[];
+}
+
+const emojiGroupListeners = new Set<() => void>();
+let emojiGroups: EmojiGroupInfo[] | null = null;
+let emojiGroupsLoading = false;
+let emojiGroupsAttempts = 0;
+
+function emitEmojiGroups(): void {
+  for (const l of emojiGroupListeners) l();
+}
+
+export function subscribeEmojiGroups(cb: () => void): () => void {
+  if (emojiGroups) cb();
+  emojiGroupListeners.add(cb);
+  return () => { emojiGroupListeners.delete(cb); };
+}
+
+export function getEmojiGroups(): EmojiGroupInfo[] | null {
+  return emojiGroups;
+}
+
+export function ensureEmojiGroups(): void {
+  if (emojiGroups || emojiGroupsLoading) return;
+  emojiGroupsLoading = true;
+  const onReady = (e: Event) => {
+    emojiGroupsLoading = false;
+    const detail = (e as CustomEvent).detail || {};
+    if (detail.error) {
+      emojiGroupsAttempts++;
+      log.warn('[picker-store] emoji groups error, attempt=' + emojiGroupsAttempts);
+      emitEmojiGroups();
+      if (emojiGroupsAttempts < STICKER_SETS_MAX_ATTEMPTS) window.setTimeout(() => ensureEmojiGroups(), PICKER_RETRY_MS);
+      return;
+    }
+    emojiGroupsAttempts = 0;
+    const groups = Array.isArray(detail.groups) ? detail.groups : [];
+    const nextGroups: EmojiGroupInfo[] = groups.map((g: any) => ({
+      title: String(g?.title || ''),
+      iconEmojiId: String(g?.iconEmojiId || g?.icon_emoji_id || ''),
+      emoticons: Array.isArray(g?.emoticons) ? g.emoticons.map((e: any) => String(e)) : [],
+    })).filter((g: EmojiGroupInfo) => g.emoticons.length > 0);
+    emojiGroups = nextGroups;
+    log.info('[picker-store] emoji groups got=' + nextGroups.length);
+    emitEmojiGroups();
+  };
+  window.addEventListener('tg-emoji-groups-ready', onReady, { once: true });
+  window.dispatchEvent(new CustomEvent('tg-fetch-emoji-groups'));
+  window.setTimeout(() => {
+    if (emojiGroupsLoading) {
+      emojiGroupsLoading = false;
+      window.removeEventListener('tg-emoji-groups-ready', onReady);
+    }
+  }, 15000);
+}
+
+export interface GifSearchState {
+  q: string;
+  documents: any[];
+  loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  nextOffset: string;
+  error: string;
+  loaded: boolean;
+}
+
 const gifListeners = new Set<() => void>();
 let savedGifs: any[] | null = null;
 let gifsLoading = false;
 let gifsAttempts = 0;
+let gifSearch: GifSearchState = { q: '', documents: [], loading: false, loadingMore: false, hasMore: false, nextOffset: '', error: '', loaded: false };
+let gifSearchTimer: ReturnType<typeof setTimeout> | null = null;
+let gifSearchToken = 0;
+let gifRequestSeq = 0;
+let gifActiveRequestId = 0;
+let gifActiveRequestKind: 'initial' | 'more' | '' = '';
+let gifActiveRequestOffset = '';
+let gifRequestTimeout: ReturnType<typeof setTimeout> | null = null;
 
 function emitGifs(): void {
   for (const l of gifListeners) l();
@@ -471,6 +549,31 @@ export function subscribeGifs(cb: () => void): () => void {
 
 export function getSavedGifs(): any[] | null {
   return savedGifs;
+}
+
+export function getGifSearch(): GifSearchState {
+  return gifSearch;
+}
+
+function clearGifRequestTimeout(): void {
+  if (!gifRequestTimeout) return;
+  clearTimeout(gifRequestTimeout);
+  gifRequestTimeout = null;
+}
+
+function armGifRequestTimeout(requestId: number): void {
+  clearGifRequestTimeout();
+  gifRequestTimeout = setTimeout(() => {
+    gifRequestTimeout = null;
+    if (gifActiveRequestId !== requestId) return;
+    const kind = gifActiveRequestKind;
+    gifActiveRequestId = 0;
+    gifActiveRequestKind = '';
+    gifActiveRequestOffset = '';
+    if (kind === 'more') gifSearch = { ...gifSearch, loadingMore: false, error: 'timeout' };
+    else gifSearch = { ...gifSearch, loading: false, loadingMore: false, loaded: false, hasMore: false, nextOffset: '', error: 'timeout' };
+    emitGifs();
+  }, 15000);
 }
 
 export function ensureSavedGifs(): void {
@@ -502,16 +605,114 @@ export function ensureSavedGifs(): void {
   }, 15000);
 }
 
-export function searchGifsLocal(q: string): any[] {
-  const list = savedGifs || [];
-  const query = q.trim().toLowerCase();
-  if (!query) return list;
-  return list.filter((d: any) => {
-    const attrs = Array.isArray(d?.attributes) ? d.attributes : [];
-    const fileName = String(attrs.find((a: any) => a?._ === 'documentAttributeFilename')?.file_name || '').toLowerCase();
-    return fileName.includes(query);
-  });
+export function searchGifs(q: string): void {
+  const query = q.trim();
+  if (gifSearchTimer) {
+    clearTimeout(gifSearchTimer);
+    gifSearchTimer = null;
+  }
+  if (gifSearch.q === query && (gifSearch.loading || gifSearch.loadingMore || gifSearch.loaded || gifSearch.documents.length > 0)) return;
+  const token = ++gifSearchToken;
+  clearGifRequestTimeout();
+  gifActiveRequestId = 0;
+  gifActiveRequestKind = '';
+  gifActiveRequestOffset = '';
+  gifSearch = { q: query, documents: [], loading: true, loadingMore: false, hasMore: false, nextOffset: '', error: '', loaded: false };
+  emitGifs();
+  const send = () => {
+    gifSearchTimer = null;
+    if (gifSearchToken !== token || gifSearch.q !== query) return;
+    const requestId = ++gifRequestSeq;
+    gifActiveRequestId = requestId;
+    gifActiveRequestKind = 'initial';
+    gifActiveRequestOffset = '';
+    gifSearch = { ...gifSearch, error: '' };
+    armGifRequestTimeout(requestId);
+    window.dispatchEvent(new CustomEvent('tg-search-gifs', { detail: { q: query, offset: '', requestId } }));
+  };
+  if (!query) {
+    send();
+    return;
+  }
+  gifSearchTimer = setTimeout(send, 250);
 }
+
+export function loadMoreGifs(): void {
+  const q = gifSearch.q;
+  if (gifSearch.loading || gifSearch.loadingMore || !gifSearch.hasMore) return;
+  const offset = gifSearch.nextOffset;
+  if (!offset) return;
+  const requestId = ++gifRequestSeq;
+  gifActiveRequestId = requestId;
+  gifActiveRequestKind = 'more';
+  gifActiveRequestOffset = offset;
+  gifSearch = { ...gifSearch, loadingMore: true, error: '' };
+  emitGifs();
+  armGifRequestTimeout(requestId);
+  window.dispatchEvent(new CustomEvent('tg-search-gifs', { detail: { q, offset, requestId } }));
+}
+
+window.addEventListener('tg-gif-search-ready', (e) => {
+  if (!gifActiveRequestId) return;
+  const detail = (e as CustomEvent).detail || {};
+  if (Number(detail.requestId) !== gifActiveRequestId) return;
+  const offset = String(detail.offset ?? '');
+  if (offset !== gifActiveRequestOffset) return;
+  const kind = gifActiveRequestKind;
+  clearGifRequestTimeout();
+  gifActiveRequestId = 0;
+  gifActiveRequestKind = '';
+  gifActiveRequestOffset = '';
+  const q = String(detail.q || '').trim();
+  if (q !== gifSearch.q) return;
+  if (detail.error) {
+    if (kind === 'more') {
+      gifSearch = { ...gifSearch, loadingMore: false, error: String(detail.error) };
+    } else {
+      gifSearch = { ...gifSearch, loading: false, loadingMore: false, hasMore: false, nextOffset: '', error: String(detail.error), loaded: false };
+    }
+    emitGifs();
+    return;
+  }
+  const incoming = Array.isArray(detail.documents) ? detail.documents : [];
+  if (kind === 'more') {
+    const seen = new Set(gifSearch.documents.map((d: any) => String(d?.id ?? '')));
+    const added = incoming.filter((d: any) => {
+      const id = String(d?.id ?? '');
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    gifSearch = {
+      ...gifSearch,
+      documents: [...gifSearch.documents, ...added],
+      loadingMore: false,
+      hasMore: !!detail.hasMore && added.length > 0,
+      nextOffset: String(detail.nextOffset || ''),
+      error: '',
+      loaded: true,
+    };
+  } else {
+    const seen = new Set<string>();
+    const documents = incoming.filter((d: any) => {
+      const id = String(d?.id ?? '');
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    gifSearch = {
+      q,
+      documents,
+      loading: false,
+      loadingMore: false,
+      hasMore: !!detail.hasMore,
+      nextOffset: String(detail.nextOffset || ''),
+      error: '',
+      loaded: true,
+    };
+  }
+  emitGifs();
+});
 
 const giftListeners = new Set<() => void>();
 let starGifts: any[] | null = null;

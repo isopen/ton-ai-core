@@ -150,6 +150,9 @@ describe('new chat input', () => {
             await new Promise((r) => setTimeout(r, 20));
             expect(voiced.length).toBe(1);
             expect(voiced[0].seconds).toBeGreaterThanOrEqual(1);
+            expect(typeof voiced[0].mimeType).toBe('string');
+            expect(Array.isArray(voiced[0].waveform)).toBe(true);
+            expect(voiced[0].waveform.length).toBeGreaterThan(0);
             expect(c.querySelector('.chat-input--voice-ready')).toBeNull();
             document.body.removeChild(c);
         } finally {

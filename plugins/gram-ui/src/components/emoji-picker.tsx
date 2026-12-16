@@ -5,7 +5,8 @@ import { checkEmojiKind, observeVisibility, EmojiCanvas, getEmojiDocKind, useMes
 import { usePickerDocUrl, usePickerDocKind, usePickerVisibility, type PickerMediaKind } from './picker-media.js';
 import { AnimatedSticker } from './animated-sticker.js';
 import { ensureEmojiStickers, getEmojiDocId, requestEmojiDownload, subscribeEmojiMap, ensureEmojiPicker, subscribeEmojiPicker, searchServerEmojis } from './emoji-store.js';
-import { ensureStickerSets, ensureStickerPack, loadMoreStickerPack, searchStickers, subscribeStickers, getStickerSets, getStickerPack, getStickerRecent, findStickerSetForDoc, findDocById, getStickerSearch, ensureSavedGifs, subscribeGifs, getSavedGifs, searchGifsLocal, ensureEmojiSets, subscribeEmojiSets, getEmojiSets, ensureFeaturedStickers, ensureFeaturedEmojiSets, getFeaturedStickers, getFeaturedEmojiSets, resolveDocGlyph, loadPickerRecent, savePickerRecent, PICKER_SETS_PAGE, type StickerPackState, type RecentEmoji } from './picker-store.js';
+import { ensureStickerSets, ensureStickerPack, loadMoreStickerPack, searchStickers, subscribeStickers, getStickerSets, getStickerPack, getStickerRecent, findStickerSetForDoc, findDocById, getStickerSearch, ensureSavedGifs, subscribeGifs, getSavedGifs, getGifSearch, searchGifs, loadMoreGifs, ensureEmojiSets, subscribeEmojiSets, getEmojiSets, ensureFeaturedStickers, ensureFeaturedEmojiSets, getFeaturedStickers, getFeaturedEmojiSets, resolveDocGlyph, loadPickerRecent, savePickerRecent, PICKER_SETS_PAGE, type StickerPackState, type RecentEmoji } from './picker-store.js';
+import { EmojiMoodStrip, type EmojiMoodEntry, type EmojiMoodStripHandle } from './emoji-mood-strip.js';
 import { requestDocument, cancelDocumentDownload } from './media-source.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { mediaFormatFromDocument, resolveEmojiFormat, resolveEmojiSource, resolveKeyedSource, resolveMediaSource } from './emoji-source.js';
@@ -13,6 +14,8 @@ import { EmojiPickerSettings } from './emoji-picker-settings.js';
 import { STATIC_SKIN_TONE_BASES, getSupportedStaticCategories } from './static-emoji.js';
 import { beginHeavyAnimation } from '../utils/heavy-animation.js';
 import { clampMessageFontSize, readMessageFontSize, MESSAGE_FONT_DEFAULT, messageFontPx } from '../utils.js';
+import { PreviewStrip, type PreviewStripHandle } from '../primitives/preview-strip.js';
+import { Tabs } from '../primitives/tabs.js';
 import { getLogger } from '@ton-ai/gram-debug';
 import { t, S } from '@ton-ai/gram-lang';
 import type { Dispatch } from '../state.js';
@@ -287,6 +290,25 @@ function CategorySection({ cat, index, mounted, limit, columns, documentUrls, do
 
 const STATIC_SEARCH_LIMIT = 200;
 
+function emojiGlyphKey(glyph: string): string {
+  return glyph.replace(/[\uFE0E\uFE0F]/g, '');
+}
+
+let staticGlyphMap: Map<string, { glyph: string; name: string }> | null = null;
+
+function getStaticGlyphMap(): Map<string, { glyph: string; name: string }> {
+  if (staticGlyphMap) return staticGlyphMap;
+  const map = new Map<string, { glyph: string; name: string }>();
+  for (const cat of getSupportedStaticCategories()) {
+    for (const [glyph, name] of cat.emojis) {
+      const key = emojiGlyphKey(glyph);
+      if (!map.has(key)) map.set(key, { glyph, name });
+    }
+  }
+  staticGlyphMap = map;
+  return map;
+}
+
 function searchStaticEmojis(query: string): Array<{ glyph: string; name: string }> {
   const q = query.trim().toLowerCase();
   if (!q) return [];
@@ -298,6 +320,20 @@ function searchStaticEmojis(query: string): Array<{ glyph: string; name: string 
         if (out.length >= STATIC_SEARCH_LIMIT) return out;
       }
     }
+  }
+  return out;
+}
+
+function searchStaticEmojisByEmoticons(emoticons: string[]): Array<{ glyph: string; name: string }> {
+  const map = getStaticGlyphMap();
+  const seen = new Set<string>();
+  const out: Array<{ glyph: string; name: string }> = [];
+  for (const raw of emoticons) {
+    const key = emojiGlyphKey(String(raw || ''));
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const hit = map.get(key);
+    if (hit) out.push(hit);
   }
   return out;
 }
@@ -347,8 +383,46 @@ type StickerListRow =
   | { kind: 'note'; key: string; text: string };
 
 type GifListRow =
-  | { kind: 'gifs'; key: string; docs: any[] }
+  | { kind: 'gifs'; key: string; docs: any[]; ratioSum: number; widthPercent: number }
+  | { kind: 'header'; key: string; title: string }
   | { kind: 'note'; key: string; text: string };
+
+const GIF_ROW_TARGET_RATIO = 3.4;
+const GIF_MIN_RATIO = 0.5;
+const GIF_MAX_RATIO = 2.8;
+
+function gifAspectRatio(doc: any): number {
+  const attrs = Array.isArray(doc?.attributes) ? doc.attributes : [];
+  const videoAttr = attrs.find((a: any) => a?._ === 'documentAttributeVideo');
+  const w = Number(videoAttr?.w || 0);
+  const h = Number(videoAttr?.h || 0);
+  const raw = w > 0 && h > 0 ? w / h : 4 / 3;
+  const safe = Number.isFinite(raw) && raw > 0 ? raw : 4 / 3;
+  return Number(Math.max(GIF_MIN_RATIO, Math.min(GIF_MAX_RATIO, safe)).toFixed(4));
+}
+
+function buildGifRows(docs: any[], prefix = 'gif'): GifListRow[] {
+  const groups: Array<{ docs: any[]; sum: number }> = [];
+  let current: any[] = [];
+  let sum = 0;
+  for (const doc of docs) {
+    current.push(doc);
+    sum += gifAspectRatio(doc);
+    if (sum >= GIF_ROW_TARGET_RATIO) {
+      groups.push({ docs: current, sum });
+      current = [];
+      sum = 0;
+    }
+  }
+  if (current.length) groups.push({ docs: current, sum });
+  return groups.map((group, index) => {
+    const isShortTail = index === groups.length - 1 && group.sum < GIF_ROW_TARGET_RATIO;
+    const widthPercent = isShortTail
+      ? Number(Math.min(100, (group.sum / GIF_ROW_TARGET_RATIO) * 100).toFixed(2))
+      : 100;
+    return { kind: 'gifs', key: prefix + '-r' + index, docs: group.docs, ratioSum: group.sum, widthPercent };
+  });
+}
 
 function chunkIntoRows<T>(arr: T[], size: number): T[][] {
   const out: T[][] = [];
@@ -504,7 +578,7 @@ export function EmojiDocCell({ docId, glyph, documentUrls, documentSources, onPi
   );
 }
 
-function GifCellImpl({ doc, documentUrls, documentSources, onPick }: { doc: any; documentUrls: Record<string, string>; documentSources?: Record<number | string, string>; onPick: (doc: any) => void }) {
+function GifCellImpl({ doc, documentUrls, documentSources, onPick, ratioSum }: { doc: any; documentUrls: Record<string, string>; documentSources?: Record<number | string, string>; onPick: (doc: any) => void; ratioSum?: number }) {
   const ref = useRef<HTMLButtonElement | null>(null);
   const key = docKeyId('gif-', doc);
   const docId = doc?.id != null ? String(doc.id) : '';
@@ -513,10 +587,9 @@ function GifCellImpl({ doc, documentUrls, documentSources, onPick }: { doc: any;
   const visible = usePickerVisibility(ref, 0);
   const mime = String(doc?.mime_type || '').toLowerCase();
   const isVideo = mime.startsWith('video/') || storeKind === 'video';
-  const videoAttr = (Array.isArray(doc?.attributes) ? doc.attributes : []).find((a: any) => a?._ === 'documentAttributeVideo');
-  const attrW = Number(videoAttr?.w || 0);
-  const attrH = Number(videoAttr?.h || 0);
-  const aspectStyle = attrW > 0 && attrH > 0 ? `aspect-ratio:${attrW}/${attrH}` : 'aspect-ratio:4/3';
+  const ratio = gifAspectRatio(doc);
+  const grow = ratioSum && ratioSum > 0 ? Number((ratio / ratioSum).toFixed(5)) : ratio;
+  const aspectStyle = `flex:${grow} 1 0;aspect-ratio:${ratio}`;
   const requestedRef = useRef(false);
   const urlRef = useRef(url);
   urlRef.current = url;
@@ -674,15 +747,6 @@ function PickerIcon({ name }: { name: string }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.4" fill="currentColor" /><circle cx="12" cy="12" r="1.4" fill="currentColor" /><circle cx="19" cy="12" r="1.4" fill="currentColor" /></svg>;
 }
 
-const QUICK_SEARCH: Array<{ glyph: string; q: string }> = [
-  { glyph: '❤️', q: 'heart' },
-  { glyph: '👍', q: 'like' },
-  { glyph: '👎', q: 'dislike' },
-  { glyph: '🎉', q: 'party' },
-  { glyph: '👋', q: 'wave' },
-  { glyph: '😀', q: 'happy' },
-];
-
 export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, onClose, className = '' }: { dispatch?: Dispatch; documentUrls: Record<string, string>; documentSources?: Record<number | string, string>; onPick?: (emoji: string) => void; onClose?: () => void; className?: string }) {
   const cell = pickerCellSize();
   const [tab, setTab] = useState<PickerTab>('emoji');
@@ -700,20 +764,21 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   const [stickerJumpKey, setStickerJumpKey] = useState<string | undefined>(undefined);
   const [stickerJumpNonce, setStickerJumpNonce] = useState(0);
   const [skinTone, setSkinTone] = useState('');
+  const [activeMood, setActiveMood] = useState('');
+  const [emojiMood, setEmojiMood] = useState<{ key: string; title: string; emoticons: string[] } | null>(null);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [moodScrolled, setMoodScrolled] = useState(false);
+  const moodStripRef = useRef<EmojiMoodStripHandle | null>(null);
   const [activeCat, setActiveCat] = useState(0);
   const [activePackId, setActivePackId] = useState('');
   const activeCatRef = useRef(0);
   const activePackIdRef = useRef('');
   const stripDriveRef = useRef('');
-  const stripAnimRef = useRef<{ el: HTMLElement; raf: number } | null>(null);
-  const stripWheelSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const stripFocusRef = useRef<((el: HTMLElement) => void) | null>(null);
-  const stripCenterRef = useRef<((el: HTMLElement) => void) | null>(null);
+  const catStripRef = useRef<PreviewStripHandle | null>(null);
+  const packStripRef = useRef<PreviewStripHandle | null>(null);
   const emojiRowsRef = useRef<EmojiListRow[]>([]);
   const catEntriesRef = useRef<Array<{ key: string }>>([]);
   const stickerRowsRef = useRef<StickerListRow[]>([]);
-  const stripDragRef = useRef<{ el: HTMLElement; startX: number; startLeft: number; moved: boolean; pointerId: number } | null>(null);
-  const suppressStripClickRef = useRef(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const skipFocusCloseRef = useRef(false);
   const closeRef = useRef(onClose);
@@ -721,21 +786,22 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   const recentRef = useRef<RecentEmoji[]>(recent);
   recentRef.current = recent;
 
-  const staticSearch = tab === 'emoji' && query.trim() ? searchStaticEmojis(query) : null;
-  const searchResults = tab === 'emoji' && query.trim() ? searchServerEmojis(query) : null;
+  const emojiQuery = query.trim();
+  const emojiMoodActive = tab === 'emoji' ? emojiMood : null;
+  const staticSearch = tab === 'emoji'
+    ? (emojiQuery ? searchStaticEmojis(emojiQuery) : (emojiMoodActive ? searchStaticEmojisByEmoticons(emojiMoodActive.emoticons) : null))
+    : null;
+  const searchResults = tab === 'emoji'
+    ? (emojiQuery ? searchServerEmojis(emojiQuery) : (emojiMoodActive ? [] : null))
+    : null;
   const stickerSearchState = getStickerSearch();
   const stickerSets = getStickerSets();
   const emojiSetsList = getEmojiSets();
   const featuredStickerList = getFeaturedStickers();
   const featuredEmojiList = getFeaturedEmojiSets() || [];
   const savedGifs = getSavedGifs();
+  const gifSearch = getGifSearch();
   const stickerRecent = getStickerRecent();
-
-  const consumeStripSuppress = useCallback(() => {
-    if (!suppressStripClickRef.current) return false;
-    suppressStripClickRef.current = false;
-    return true;
-  }, []);
 
   const clearStripDrive = useCallback(() => {
     stripDriveRef.current = '';
@@ -747,133 +813,21 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
     stripDriveRef.current = '';
   }, []);
 
-  const stopStripAnimation = useCallback(() => {
-    const anim = stripAnimRef.current;
-    if (!anim) return;
-    if (anim.raf) cancelAnimationFrame(anim.raf);
-    stripAnimRef.current = null;
-  }, []);
-
-  const animateStripTo = useCallback((strip: HTMLElement, target: number) => {
-    stopStripAnimation();
-    const from = strip.scrollLeft;
-    if (Math.abs(target - from) < 1) return;
-    if (typeof requestAnimationFrame !== 'function') {
-      strip.scrollLeft = target;
-      return;
-    }
-    const duration = 400;
-    const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const anim = { el: strip, raf: 0 };
-    stripAnimRef.current = anim;
-    const step = (now: number) => {
-      if (stripAnimRef.current !== anim) return;
-      const progress = Math.min(1, Math.max(0, (now - start) / duration));
-      strip.scrollLeft = from + (target - from) * progress;
-      if (progress < 1) {
-        anim.raf = requestAnimationFrame(step);
-      } else {
-        strip.scrollLeft = target;
-        stripAnimRef.current = null;
-      }
-    };
-    anim.raf = requestAnimationFrame(step);
-  }, [stopStripAnimation]);
-
-  const scrollStripPreviewToFocus = useCallback((strip: HTMLElement | null, child: HTMLElement | null) => {
-    if (!strip || !child) return;
-    const sr = strip.getBoundingClientRect();
-    const cr = child.getBoundingClientRect();
-    if (sr.width <= 0 || cr.width <= 0) return;
-    const center = sr.left + sr.width / 2;
-    const delta = (cr.left + cr.width / 2) - center;
-    const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
-    const target = Math.max(0, Math.min(max, strip.scrollLeft + delta));
-    animateStripTo(strip, target);
-  }, [animateStripTo]);
-
   const ensureCatPreviewFocused = useCallback((key: string) => {
-    const strip = rootRef.current?.querySelector('.cat-row') as HTMLElement | null;
-    if (!strip) return;
-    const child = Array.from(strip.children).find((el) => el.getAttribute('data-cat-key') === key) as HTMLElement | undefined;
-    scrollStripPreviewToFocus(strip, child || null);
-  }, [scrollStripPreviewToFocus]);
+    const strip = catStripRef.current;
+    const scroller = strip?.getScroller();
+    if (!strip || !scroller) return;
+    const child = Array.from(scroller.children).find((el) => el.getAttribute('data-cat-key') === key) as HTMLElement | undefined;
+    strip.scrollToChild(child || null);
+  }, []);
 
   const ensurePackPreviewFocused = useCallback((id: string) => {
-    const strip = rootRef.current?.querySelector('.pack-strip') as HTMLElement | null;
-    if (!strip) return;
-    const child = Array.from(strip.children).find((el) => el.getAttribute('data-pack-id') === id) as HTMLElement | undefined;
-    scrollStripPreviewToFocus(strip, child || null);
-  }, [scrollStripPreviewToFocus]);
-
-  const onStripPointerDown = (e: any) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const el = e.currentTarget as HTMLElement;
-    suppressStripClickRef.current = false;
-    stopStripAnimation();
-    if (stripWheelSnapTimerRef.current) {
-      clearTimeout(stripWheelSnapTimerRef.current);
-      stripWheelSnapTimerRef.current = null;
-    }
-    stripDriveRef.current = '';
-    stripDragRef.current = { el, startX: e.clientX || 0, startLeft: el.scrollLeft, moved: false, pointerId: e.pointerId };
-    el.classList.add('dragging');
-  };
-
-  const onStripWheel = (e: any) => {
-    const el = e.currentTarget as HTMLElement;
-    if (!el || el.scrollWidth <= el.clientWidth) return;
-    const delta = Math.abs(e.deltaX || 0) > Math.abs(e.deltaY || 0) ? e.deltaX : e.deltaY;
-    if (!delta) return;
-    e.preventDefault();
-    stopStripAnimation();
-    stripDriveRef.current = '';
-    el.scrollLeft += delta;
-    stripFocusRef.current?.(el);
-    if (stripWheelSnapTimerRef.current) clearTimeout(stripWheelSnapTimerRef.current);
-    stripWheelSnapTimerRef.current = setTimeout(() => {
-      stripWheelSnapTimerRef.current = null;
-      stripCenterRef.current?.(el);
-    }, 160);
-  };
-
-  useEffect(() => {
-    const onMove = (e: PointerEvent) => {
-      const d = stripDragRef.current;
-      if (!d || e.pointerId !== d.pointerId) return;
-      const dx = (e.clientX || 0) - d.startX;
-      if (Math.abs(dx) > 4) d.moved = true;
-      d.el.scrollLeft = d.startLeft - dx;
-      stripFocusRef.current?.(d.el);
-    };
-    const onUp = (e: PointerEvent) => {
-      const d = stripDragRef.current;
-      if (!d || e.pointerId !== d.pointerId) return;
-      stripDragRef.current = null;
-      d.el.classList.remove('dragging');
-      if (d.moved) {
-        suppressStripClickRef.current = true;
-        window.setTimeout(() => { suppressStripClickRef.current = false; }, 80);
-        stripCenterRef.current?.(d.el);
-      }
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-    return () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-    };
+    const strip = packStripRef.current;
+    const scroller = strip?.getScroller();
+    if (!strip || !scroller) return;
+    const child = Array.from(scroller.children).find((el) => el.getAttribute('data-pack-id') === id) as HTMLElement | undefined;
+    strip.scrollToChild(child || null);
   }, []);
-
-  useEffect(() => () => {
-    stopStripAnimation();
-    if (stripWheelSnapTimerRef.current) {
-      clearTimeout(stripWheelSnapTimerRef.current);
-      stripWheelSnapTimerRef.current = null;
-    }
-  }, [stopStripAnimation]);
 
   useEffect(() => {
     void loadPickerRecent(RECENT_KEY, RECENT_MAX).then((list) => {
@@ -962,6 +916,11 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   }, [query, tab]);
 
   useEffect(() => {
+    if (tab !== 'gif') return;
+    searchGifs(query);
+  }, [query, tab]);
+
+  useEffect(() => {
     setVisibleSets(PICKER_SETS_PAGE);
     setVisibleFeaturedStickerSets(PICKER_SETS_PAGE);
     setVisibleEmojiSets(PICKER_SETS_PAGE);
@@ -971,14 +930,8 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
     activePackIdRef.current = '';
     setActivePackId('');
     stripDriveRef.current = '';
-    stopStripAnimation();
-    if (stripWheelSnapTimerRef.current) {
-      clearTimeout(stripWheelSnapTimerRef.current);
-      stripWheelSnapTimerRef.current = null;
-    }
-    const strip = rootRef.current?.querySelector('.pack-strip') as HTMLElement | null;
-    if (strip) strip.scrollLeft = 0;
-  }, [tab, stopStripAnimation]);
+    packStripRef.current?.reset();
+  }, [tab]);
 
   useEffect(() => {
     if (tab !== 'emoji') return;
@@ -1126,12 +1079,53 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   const activate = useCallback((next: PickerTab) => {
     setTab(next);
     setQuery('');
+    setActiveMood('');
+    setEmojiMood(null);
+    setMoodScrolled(false);
+    moodStripRef.current?.reset();
     pickerLog.info('[picker] tab=' + next);
   }, []);
 
-  const searchPlaceholder = tab === 'stickers' ? t(S.PICKER_SEARCH_STICKERS) : tab === 'gif' ? t(S.PICKER_SEARCH_GIF) : t(S.PICKER_SEARCH_EMOJI);
+  const activeMoodKey = tab === 'emoji' ? (emojiMood?.key || activeMood) : activeMood;
 
-  const gifList = query.trim() ? searchGifsLocal(query) : (savedGifs || []);
+  const applyMood = (entry: EmojiMoodEntry, active: boolean): void => {
+    if (tab === 'emoji') {
+      if (entry.emoticons.length > 0) {
+        setQuery('');
+        setActiveMood('');
+        setEmojiMood(active ? null : { key: entry.key, title: entry.title, emoticons: entry.emoticons });
+      } else {
+        setEmojiMood(null);
+        setActiveMood(active ? '' : entry.key);
+        setQuery(active ? '' : entry.q);
+      }
+      return;
+    }
+    setEmojiMood(null);
+    setActiveMood(active ? '' : entry.key);
+    setQuery(active ? '' : (entry.emoticons[0] || entry.q));
+  };
+
+  const searchPlaceholder = tab === 'stickers' ? t(S.PICKER_SEARCH_STICKERS) : tab === 'gif' ? t(S.PICKER_SEARCH_GIF) : t(S.PICKER_SEARCH_EMOJI);
+  const hasActiveFilter = !!query.trim() || !!activeMood || !!emojiMood || moodScrolled;
+  const showMoodStrip = !searchFocused && (!query.trim() || !!activeMood || !!emojiMood);
+  const resetFilters = () => {
+    moodStripRef.current?.reset();
+    setMoodScrolled(false);
+    setQuery('');
+    setActiveMood('');
+    setEmojiMood(null);
+    setSearchFocused(false);
+    const input = document.getElementById('pickerSearch') as HTMLInputElement | null;
+    input?.blur();
+  };
+
+  const revealMoreGifs = useCallback(() => {
+    loadMoreGifs();
+  }, []);
+  const gifQuery = query.trim();
+  const gifList = gifQuery ? (gifSearch.q === gifQuery ? gifSearch.documents : []) : (savedGifs || []);
+  const trendingGifs = !gifQuery && gifSearch.q === '' ? gifSearch.documents : [];
   const sets = stickerSets || [];
   const setsVisible = sets.slice(0, visibleSets);
   const emojiSetsVisible = (emojiSetsList || []).slice(0, visibleEmojiSets);
@@ -1162,38 +1156,11 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   );
 
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [underline, setUnderline] = useState({ left: 0, width: 0 });
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const PICKER_TABS: Array<{ id: PickerTab; label: string }> = [
-    { id: 'emoji', label: t(S.PICKER_EMOJI) },
-    { id: 'stickers', label: t(S.PICKER_STICKERS) },
-    { id: 'gif', label: t(S.PICKER_GIF) },
+  const PICKER_TABS: Array<{ id: PickerTab; label: string; attrs: Record<string, string> }> = [
+    { id: 'emoji', label: t(S.PICKER_EMOJI), attrs: { 'data-tab': 'emoji' } },
+    { id: 'stickers', label: t(S.PICKER_STICKERS), attrs: { 'data-tab': 'stickers' } },
+    { id: 'gif', label: t(S.PICKER_GIF), attrs: { 'data-tab': 'gif' } },
   ];
-
-  useEffect(() => {
-    const measure = () => {
-      const index = PICKER_TABS.findIndex((entry) => entry.id === tab);
-      const el = tabRefs.current[index];
-      if (!el) return;
-      const wrap = el.parentElement;
-      try {
-        if (wrap && typeof document.createRange === 'function') {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          const rect = range.getBoundingClientRect();
-          const wrapRect = wrap.getBoundingClientRect();
-          if (rect.width > 0) {
-            setUnderline({ left: rect.left - wrapRect.left, width: rect.width });
-            return;
-          }
-        }
-      } catch {}
-      setUnderline({ left: el.offsetLeft, width: el.offsetWidth });
-    };
-    measure();
-    window.addEventListener('resize', measure);
-    return () => window.removeEventListener('resize', measure);
-  }, [tab]);
 
   const setPreviewGlyph = (setId: string): string => {
     const pack = getStickerPack(setId);
@@ -1440,7 +1407,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
       emojiRows.push({ kind: 'note', key: 'search-empty', catKey: '', text: t(S.PICKER_EMPTY) });
     } else {
       if (staticSearch && staticSearch.length > 0) {
-        emojiRows.push({ kind: 'header', key: 'search-head', catKey: '', title: t(S.EMOJI_SEARCH_RESULTS), variant: 'section' });
+        emojiRows.push({ kind: 'header', key: 'search-head', catKey: '', title: emojiMoodActive && !emojiQuery ? (emojiMoodActive.title || t(S.EMOJI_SEARCH_RESULTS)) : t(S.EMOJI_SEARCH_RESULTS), variant: 'section' });
         chunkIntoRows(staticSearch, Math.max(1, columns)).forEach((items, i) => {
           emojiRows.push({ kind: 'glyphs', key: 'search-r' + i, catKey: 'search-head', items: items.map((e) => [e.glyph, e.name] as const) });
         });
@@ -1570,71 +1537,93 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   };
 
   const gifRows: GifListRow[] = [];
-  if (!savedGifs) {
-    gifRows.push({ kind: 'note', key: 'gif-loading', text: t(S.PICKER_LOADING) });
-  } else if (gifList.length === 0) {
-    gifRows.push({ kind: 'note', key: 'gif-empty', text: t(S.PICKER_EMPTY) });
+  if (gifQuery) {
+    if (gifSearch.q !== gifQuery || gifSearch.loading) {
+      gifRows.push({ kind: 'note', key: 'gif-search-loading', text: t(S.PICKER_LOADING) });
+    } else if (gifList.length === 0) {
+      gifRows.push({ kind: 'note', key: 'gif-search-empty', text: t(S.PICKER_EMPTY) });
+    } else {
+      gifRows.push(...buildGifRows(gifList, 'gif-search'));
+      if (gifSearch.loadingMore) gifRows.push({ kind: 'note', key: 'gif-more-loading', text: t(S.PICKER_LOADING) });
+    }
   } else {
-    chunkIntoRows(gifList, 3).forEach((docs, i) => {
-      gifRows.push({ kind: 'gifs', key: 'gif-r' + i, docs });
-    });
+    if (!savedGifs) {
+      gifRows.push({ kind: 'note', key: 'gif-loading', text: t(S.PICKER_LOADING) });
+    } else if (gifList.length > 0) {
+      gifRows.push(...buildGifRows(gifList, 'gif-saved'));
+    }
+    const trendingActive = gifSearch.q === '';
+    if (!trendingActive || !gifSearch.loaded) {
+      if (!gifSearch.error) {
+        gifRows.push({ kind: 'header', key: 'gif-trending-head', title: t(S.PICKER_GIF_TRENDING) });
+        gifRows.push({ kind: 'note', key: 'gif-trending-loading', text: t(S.PICKER_LOADING) });
+      }
+    } else if (trendingGifs.length > 0) {
+      gifRows.push({ kind: 'header', key: 'gif-trending-head', title: t(S.PICKER_GIF_TRENDING) });
+      gifRows.push(...buildGifRows(trendingGifs, 'gif-trending'));
+      if (gifSearch.loadingMore) gifRows.push({ kind: 'note', key: 'gif-more-loading', text: t(S.PICKER_LOADING) });
+    }
+    if (gifRows.length === 0 && savedGifs) {
+      gifRows.push({ kind: 'note', key: 'gif-empty', text: t(S.PICKER_EMPTY) });
+    }
   }
 
-  const estimateGifRow = (row: GifListRow): number => (row.kind === 'gifs' ? 120 : 60);
+  const estimateGifRow = (row: GifListRow): number => {
+    if (row.kind === 'header') return 36;
+    if (row.kind !== 'gifs') return 60;
+    const effectiveSum = row.widthPercent < 100 ? GIF_ROW_TARGET_RATIO : row.ratioSum;
+    return Math.max(48, Math.min(190, Math.round(320 / Math.max(0.5, effectiveSum))));
+  };
 
   emojiRowsRef.current = emojiRows;
   catEntriesRef.current = catEntries;
   stickerRowsRef.current = stickerRows;
-  stripFocusRef.current = (el: HTMLElement) => {
-    if (el.classList.contains('cat-row')) selectCatAtStripFocus(el);
-    else if (el.classList.contains('pack-strip')) selectPackAtStripFocus(el);
-  };
-  stripCenterRef.current = (el: HTMLElement) => {
-    if (el.classList.contains('cat-row')) {
-      const key = catEntriesRef.current[activeCatRef.current]?.key;
-      if (key) ensureCatPreviewFocused(key);
-    } else if (el.classList.contains('pack-strip')) {
-      const id = activePackIdRef.current;
-      if (id) ensurePackPreviewFocused(id);
-    }
-  };
 
   return (
     <div ref={rootRef} class={'picker tgui-picker' + (className ? ' ' + className : '')} id="picker">
       <div class="picker-head">
-        <div class="picker-tabs" role="tablist" aria-label={t(S.PICKER_TABS_LABEL)}>
-          {PICKER_TABS.map((entry, i) => (
-            <button
-              key={entry.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === entry.id}
-              class={'ptab' + (tab === entry.id ? ' active' : '')}
-              data-tab={entry.id}
-              ref={(el: HTMLButtonElement | null) => { tabRefs.current[i] = el; }}
-              onClick={() => activate(entry.id)}
-            >{entry.label}</button>
-          ))}
-          <span class="tab-underline" style={'left:' + underline.left + 'px;width:' + underline.width + 'px'} />
-        </div>
+        <Tabs
+          label={t(S.PICKER_TABS_LABEL)}
+          variant="underline"
+          className="picker-tabs"
+          tabClassName="ptab"
+          activeClassName="active"
+          active={tab}
+          onSelect={(id) => activate(id as PickerTab)}
+          items={PICKER_TABS}
+        />
         <div class="picker-search-row">
-          <div class="picker-search">
-            {tab === 'stickers' ? (
-              <button type="button" class="picker-search-back" aria-label={t(S.PICKER_BACK)} title={t(S.PICKER_BACK)} onClick={() => { setQuery(''); const input = document.getElementById('pickerSearch') as HTMLInputElement | null; input?.focus(); }}>
+          <div class={'picker-search' + (showMoodStrip ? ' has-mood-strip' : '')}>
+            {hasActiveFilter ? (
+              <button type="button" class="picker-search-back" aria-label={t(S.PICKER_BACK)} title={t(S.PICKER_BACK)} onClick={resetFilters}>
                 <PickerIcon name="back" />
               </button>
             ) : (
-              <PickerIcon name="search" />
+              <button type="button" class="picker-search-focus" aria-label={searchPlaceholder} title={searchPlaceholder} onClick={() => { const input = document.getElementById('pickerSearch') as HTMLInputElement | null; input?.focus(); }}>
+                <PickerIcon name="search" />
+              </button>
             )}
-            <input id="pickerSearch" type="search" placeholder={searchPlaceholder} autocomplete="off" value={query} onInput={(e: any) => setQuery(e.target.value)} />
+            <input
+              id="pickerSearch"
+              type="search"
+              aria-label={searchPlaceholder}
+              placeholder={searchPlaceholder}
+              autocomplete="off"
+              value={query}
+              onFocus={() => { setSearchFocused(true); setMoodScrolled(false); }}
+              onBlur={() => setSearchFocused(false)}
+              onInput={(e: any) => { setQuery(e.target.value); setActiveMood(''); setEmojiMood(null); }}
+            />
+            {showMoodStrip ? (
+              <EmojiMoodStrip
+                activeKey={activeMoodKey}
+                ariaLabel={t(S.PICKER_MOODS_LABEL)}
+                onPick={applyMood}
+                onScrolledChange={setMoodScrolled}
+                controllerRef={moodStripRef}
+              />
+            ) : null}
           </div>
-          {tab !== 'emoji' ? (
-            <div class="picker-quick-row" aria-label={t(S.PICKER_STICKERS)}>
-              {QUICK_SEARCH.map((entry) => (
-                <button key={entry.q} type="button" class="picker-quick-btn" title={entry.q} aria-label={entry.q} onClick={() => setQuery(entry.q)}>{entry.glyph}</button>
-              ))}
-            </div>
-          ) : null}
         </div>
       </div>
 
@@ -1759,7 +1748,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
           />
         ) : (
           <VirtualList
-            key="gif-vl"
+            key={'gif-vl-' + gifQuery}
             className="gif-vl"
             data={gifRows}
             keyExtractor={(row: GifListRow) => row.key}
@@ -1767,13 +1756,16 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
             estimatedItemHeight={120}
             overscan={6}
             initialNumToRender={24}
+            onEndReached={revealMoreGifs}
+            onEndReachedThreshold={0.5}
             style={{ padding: '10px 12px 14px' }}
             renderItem={({ item: row }: { item: GifListRow }) => {
+              if (row.kind === 'header') return <div class="pack-head gif-trending-head"><b>{row.title}</b></div>;
               if (row.kind === 'note') return <div class="empty-note">{row.text}</div>;
               return (
-                <div class="gif-grid">
+                <div class="gif-grid" style={row.widthPercent < 100 ? `width:${row.widthPercent}%` : undefined}>
                   {row.docs.map((d: any) => (
-                    <GifCell key={String(d?.id)} doc={d} documentUrls={documentUrls} documentSources={documentSources} onPick={onPickGif} />
+                    <GifCell key={String(d?.id)} doc={d} documentUrls={documentUrls} documentSources={documentSources} onPick={onPickGif} ratioSum={row.ratioSum} />
                   ))}
                 </div>
               );
@@ -1782,9 +1774,20 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
         )}
         {tab === 'emoji' ? (
           <div class="cat-strip">
-            <nav class="cat-row" aria-label={t(S.PICKER_EMOJI)} onPointerDown={onStripPointerDown} onWheel={onStripWheel}>
+            <PreviewStrip
+              as="nav"
+              className="cat-row"
+              ariaLabel={t(S.PICKER_EMOJI)}
+              controllerRef={catStripRef}
+              onInteract={clearStripDrive}
+              onFocus={(el: HTMLElement) => selectCatAtStripFocus(el)}
+              onCenter={() => {
+                const key = catEntriesRef.current[activeCatRef.current]?.key;
+                if (key) ensureCatPreviewFocused(key);
+              }}
+            >
               {catEntries.map((entry, i) => (
-                <button key={entry.key} type="button" data-cat-key={entry.key} class={'cat-btn' + (activeCat === i ? ' active' : '')} aria-label={entry.label} title={entry.label} onClick={() => { if (consumeStripSuppress()) return; scrollToCat(i); }}>
+                <button key={entry.key} type="button" data-cat-key={entry.key} class={'cat-btn' + (activeCat === i ? ' active' : '')} aria-label={entry.label} title={entry.label} onClick={() => scrollToCat(i)}>
                   {entry.set ? (
                     <PackPreview set={entry.set} kind="emoji" documentUrls={documentUrls} documentSources={documentSources} />
                   ) : (
@@ -1792,7 +1795,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
                   )}
                 </button>
               ))}
-            </nav>
+            </PreviewStrip>
           </div>
         ) : null}
       </div>
@@ -1807,13 +1810,24 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
               <PickerIcon name="clock" />
             </button>
           ) : null}
-          <nav class="pack-strip" aria-label={tab === 'emoji' ? t(S.PICKER_POPULAR) : t(S.PICKER_POPULAR)} onPointerDown={onStripPointerDown} onWheel={onStripWheel}>
+          <PreviewStrip
+            as="nav"
+            className="pack-strip"
+            ariaLabel={t(S.PICKER_POPULAR)}
+            controllerRef={packStripRef}
+            onInteract={clearStripDrive}
+            onFocus={(el: HTMLElement) => selectPackAtStripFocus(el)}
+            onCenter={() => {
+              const id = activePackIdRef.current;
+              if (id) ensurePackPreviewFocused(id);
+            }}
+          >
             {(tab === 'emoji' ? featuredEmojiList : (featuredStickerList || [])).map((set) => (
-              <button key={set.id} type="button" data-pack-id={set.id} class={'pack-icon' + (activePackId === set.id ? ' active' : '')} title={set.title} aria-label={set.title} onClick={() => { if (consumeStripSuppress()) return; jumpToPack(set.id); }}>
+              <button key={set.id} type="button" data-pack-id={set.id} class={'pack-icon' + (activePackId === set.id ? ' active' : '')} title={set.title} aria-label={set.title} onClick={() => jumpToPack(set.id)}>
                 <PackPreview set={set} kind={tab === 'emoji' ? 'emoji' : 'stickers'} documentUrls={documentUrls} documentSources={documentSources} />
               </button>
             ))}
-          </nav>
+          </PreviewStrip>
         </div>
       ) : null}
 

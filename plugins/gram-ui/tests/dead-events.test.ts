@@ -3,7 +3,7 @@
  */
 import { TelegramUI } from '../dist/telegram-ui.js';
 
-function makeUi(): { ui: TelegramUI; container: HTMLElement } {
+function makeUi(overrides: Record<string, any> = {}): { ui: TelegramUI; container: HTMLElement } {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const callbacks: any = {
@@ -18,6 +18,7 @@ function makeUi(): { ui: TelegramUI; container: HTMLElement } {
     requestQrCode: async () => {},
     sendTyping: () => {},
     sendTypingCancel: () => {},
+    ...overrides,
   };
   const ui = new TelegramUI(container, callbacks);
   return { ui, container };
@@ -38,6 +39,27 @@ describe('dead action feedback', () => {
       ui.destroy();
       document.body.innerHTML = '';
       void container;
+    }
+  });
+
+  test('voice event forwards recording details to sendVoice callback', async () => {
+    const calls: any[] = [];
+    const { ui } = makeUi({ sendVoice: (voice: any) => { calls.push(voice); } });
+    try {
+      const blob = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/ogg' });
+      window.dispatchEvent(new CustomEvent('tg-send-voice', {
+        detail: { seconds: 3, blob, mimeType: 'audio/ogg', waveform: [1, 2, 3] },
+      }));
+      await tick();
+      expect(calls).toHaveLength(1);
+      expect(calls[0].blob).toBe(blob);
+      expect(calls[0].seconds).toBe(3);
+      expect(calls[0].mimeType).toBe('audio/ogg');
+      expect(calls[0].waveform).toEqual([1, 2, 3]);
+      expect(ui.state.error).toBe('');
+    } finally {
+      ui.destroy();
+      document.body.innerHTML = '';
     }
   });
 

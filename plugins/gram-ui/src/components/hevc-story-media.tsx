@@ -16,6 +16,7 @@ type HevcStoryMediaProps = {
   onUnavailable: () => void;
   onEnded: (info: { ctMs: number; durMs: number }) => void;
   onDuration: (ms: number) => void;
+  onPlayingChange?: (playing: boolean) => void;
 };
 
 type WorkerFrame = {
@@ -33,12 +34,12 @@ function transferable(buffer: ArrayBufferLike): ArrayBuffer {
   throw new TypeError('shared buffer is not transferable');
 }
 
-export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onReady, onUnavailable, onEnded, onDuration }: HevcStoryMediaProps) {
+export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onReady, onUnavailable, onEnded, onDuration, onPlayingChange }: HevcStoryMediaProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
-  const cbRef = useRef({ videoRefCb, onReady, onUnavailable, onEnded, onDuration });
-  cbRef.current = { videoRefCb, onReady, onUnavailable, onEnded, onDuration };
+  const cbRef = useRef({ videoRefCb, onReady, onUnavailable, onEnded, onDuration, onPlayingChange });
+  cbRef.current = { videoRefCb, onReady, onUnavailable, onEnded, onDuration, onPlayingChange };
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const [readyUrl, setReadyUrl] = useState('');
@@ -124,11 +125,6 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
         };
         worker.postMessage({ type: 'open', wasm: wasmBytes.buffer, output: renderer ? 'yuv' : 'rgba' }, [transferable(wasmBytes.buffer)]);
         worker.postMessage({ type: 'playing', value: !pausedRef.current });
-        const video = videoRef.current;
-        video?.addEventListener('seeked', () => {
-          const el = videoRef.current;
-          if (el) worker.postMessage({ type: 'seek', ms: el.currentTime * 1000 });
-        });
         const step = () => {
           if (cancelled) return;
           try {
@@ -234,6 +230,18 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
 
   useEffect(() => {
     const video = videoRef.current;
+    if (!video) return;
+    const onSeeked = () => {
+      const el = videoRef.current;
+      const worker = workerRef.current;
+      if (el && worker) worker.postMessage({ type: 'seek', ms: el.currentTime * 1000 });
+    };
+    video.addEventListener('seeked', onSeeked);
+    return () => video.removeEventListener('seeked', onSeeked);
+  }, [url]);
+
+  useEffect(() => {
+    const video = videoRef.current;
     if (video) {
       video.muted = muted;
       if (paused || !mediaReady) {
@@ -268,7 +276,11 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
         playsinline
         preload="auto"
         onLoadedMetadata={onMeta}
+        onPlaying={() => cbRef.current.onPlayingChange?.(true)}
+        onWaiting={() => cbRef.current.onPlayingChange?.(false)}
+        onPause={() => cbRef.current.onPlayingChange?.(false)}
         onEnded={() => {
+          cbRef.current.onPlayingChange?.(false);
           const el = videoRef.current;
           const ctMs = el ? Math.round(el.currentTime * 1000) : -1;
           const durMs = el && Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : -1;

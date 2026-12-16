@@ -1,5 +1,5 @@
 import { HevcPlayback } from '@ton-ai/hevc';
-import type { HevcOutput } from '@ton-ai/hevc';
+import type { HevcFrame, HevcOutput } from '@ton-ai/hevc';
 
 export type HevcWorkerPost = (msg: any, transfer?: Transferable[]) => void;
 
@@ -88,8 +88,31 @@ export class HevcWorkerCore {
         this.clock = ms;
         this.lastPostedPts = -1;
         this.lastSeekAt = ms;
-        this.playback?.seek(ms);
-        this.pump();
+        const playback = this.playback;
+        if (!playback) return;
+        playback.seek(ms);
+        if (this.playing) this.pump();
+        else this.pumpPausedSeek(playback);
+    }
+
+    private pumpPausedSeek(playback: HevcPlayback): void {
+        let best: HevcFrame | null = null;
+        for (let i = 0; i < 4096; i += 1) {
+            if (playback.queueLength() > 0) {
+                const due = playback.takeDue(this.clock);
+                if (due) {
+                    best = due;
+                    continue;
+                }
+                break;
+            }
+            const pushed = playback.decodeMore();
+            if (pushed === 0 && playback.queueLength() === 0) break;
+        }
+        if (best) {
+            this.lastPostedPts = best.pts;
+            this.postFrame(best);
+        }
     }
 
     close(): void {

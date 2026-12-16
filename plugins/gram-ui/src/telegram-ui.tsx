@@ -4,7 +4,7 @@ import { ErrorBoundary } from '@ton-ai/atom/boundary';
 import { getLogger } from '@ton-ai/gram-debug';
 import { Panel } from './primitives/panel.js';
 import { Flex } from './primitives/flex.js';
-import type { AppState, UIAction, PeerInfo, Dialog, Message, ForumTopic, SelectedTopic } from './types.js';
+import type { AppState, UIAction, PeerInfo, Dialog, ArchiveFolder, Message, ForumTopic, SelectedTopic } from './types.js';
 import type { LangOption } from '@ton-ai/gram-lang';
 import type { Dispatch } from './state.js';
 import type { SkillDef } from './plugin/types.js';
@@ -36,7 +36,7 @@ import { FpsMeter } from './components/fps-meter.js';
 import { S, t, setStrings, getBuiltinStrings } from '@ton-ai/gram-lang';
 import { THEME_TOGGLE_SELECTOR, supportsViewTransitions, themeRevealOverlayCss, viewTransitionReveal } from './components/theme-reveal.js';
 import type { RevealHandle } from './components/theme-reveal.js';
-export type { AppState, UIAction, PeerInfo, Dialog, Message };
+export type { AppState, UIAction, PeerInfo, Dialog, ArchiveFolder, Message };
 
 export interface CustomEmojiEntity {
   offset: number;
@@ -70,10 +70,14 @@ export interface TelegramUICallbacks {
   ensureHevcDecoder?: () => Promise<boolean>;
   sendStory?: (file: File) => Promise<void>;
   sendMediaFiles?: (files: File[], caption: string) => Promise<void>;
+  sendVoice?: (voice: { blob: Blob; seconds: number; mimeType?: string; waveform?: number[] }) => Promise<void> | void;
   storyVideoStreamUrl?: (media: any, key: string, candidateIndex?: number) => string | null;
   ensureStoryStream?: () => Promise<void>;
   refreshStoryMedia?: (peer: PeerInfo, storyId: number) => Promise<void>;
   refreshPeerStories?: (peer: PeerInfo) => Promise<void>;
+  loadArchive?: () => Promise<void> | void;
+  loadMoreArchive?: () => Promise<void> | void;
+  setDialogArchived?: (peer: PeerInfo, archived: boolean) => Promise<void> | void;
 }
 
 export class TelegramUI {
@@ -211,6 +215,15 @@ export class TelegramUI {
         if (action.type === 'SET_SELECTED_PEER' && action.peer) {
           self.callbacks.selectPeer(action.peer);
         }
+        if (action.type === 'SET_ARCHIVE_OPEN' && action.open) {
+          Promise.resolve(self.callbacks.loadArchive?.()).catch(() => {});
+        }
+        if (action.type === 'LOAD_MORE_ARCHIVE_DIALOGS') {
+          Promise.resolve(self.callbacks.loadMoreArchive?.()).catch(() => {});
+        }
+        if (action.type === 'ARCHIVE_DIALOG') {
+          Promise.resolve(self.callbacks.setDialogArchived?.(action.peer, action.archived)).catch(() => {});
+        }
         if (action.type === 'SET_SELECTED_TOPIC') {
           self.callbacks.selectTopic(action.topic);
         }
@@ -342,7 +355,31 @@ export class TelegramUI {
       'tg-send-message': (e: any) => { this.callbacks.sendMessage(e.detail.text, e.detail.entities); },
       'tg-send-sticker': (e: any) => { this.callbacks.sendSticker?.(e.detail.document, e.detail.setId, e.detail.accessHash); },
       'tg-send-gif': (e: any) => { this.callbacks.sendGif?.(e.detail.document); },
-      'tg-send-voice': () => { log.info('[TGUI] voice send unavailable'); this.setError(t(S.VOICE_SEND_UNAVAILABLE)); },
+      'tg-send-voice': (e: any) => {
+        const detail = e?.detail || {};
+        if (!this.callbacks.sendVoice) {
+          log.info('[TGUI] voice send unavailable');
+          this.setError(t(S.VOICE_SEND_UNAVAILABLE));
+          return;
+        }
+        if (!detail.blob) {
+          this.setError(t(S.VOICE_SEND_UNAVAILABLE));
+          return;
+        }
+        try {
+          const result = this.callbacks.sendVoice({
+            blob: detail.blob,
+            seconds: Number(detail.seconds) || 1,
+            mimeType: detail.mimeType,
+            waveform: Array.isArray(detail.waveform) ? detail.waveform : undefined,
+          });
+          Promise.resolve(result).catch((err: any) => {
+            if (err) this.setError(String(err?.message || err));
+          });
+        } catch (err: any) {
+          this.setError(String(err?.message || err));
+        }
+      },
       'tg-send-gift': () => { log.info('[TGUI] gift send unavailable'); this.setError(t(S.GIFT_SEND_UNAVAILABLE)); },
       'tg-send-media': (e: any) => { this.callbacks.sendMediaFiles?.(e.detail.files || [], e.detail.caption || ''); },
       'tg-attach-camera': () => { log.info('[TGUI] attach unavailable camera'); this.setError(t(S.ATTACH_UNAVAILABLE)); },
@@ -377,6 +414,7 @@ export class TelegramUI {
   setError(error: string) { this.dispatch({ type: 'SET_ERROR', error }); }
   setSessionId(id: string) { this.dispatch({ type: 'SET_SESSION_ID', id }); }
   setDialogs(dialogs: Dialog[]) { this.dispatch({ type: 'SET_DIALOGS', dialogs }); }
+  setArchivedDialogs(dialogs: Dialog[]) { this.dispatch({ type: 'SET_ARCHIVED_DIALOGS', dialogs }); }
   setStories(stories: AppState['stories']) { this.dispatch({ type: 'SET_STORIES', stories }); }
   setMessages(messages: Message[]) { this.dispatch({ type: 'SET_MESSAGES', messages }); }
   setTopics(topics: ForumTopic[]) { this.dispatch({ type: 'SET_TOPICS', topics }); }

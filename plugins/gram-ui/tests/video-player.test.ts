@@ -104,6 +104,23 @@ describe('VideoPlayer', () => {
         }
     });
 
+    test('story variant never renders the initial play poster or loading overlay', async () => {
+        const c = mountPlayer({ variant: 'story', paused: false });
+        await new Promise((r) => setTimeout(r, 30));
+        const video = c.querySelector('video') as HTMLVideoElement;
+        expect(video).not.toBeNull();
+        expect(c.querySelector('button.VideoPlayer__poster')).toBeNull();
+        expect(c.querySelector('.VideoPlayer__loader')).toBeNull();
+        expect(c.querySelector('button.VideoPlayer__centerBtn')).toBeNull();
+        video.dispatchEvent(new Event('loadeddata'));
+        video.dispatchEvent(new Event('playing'));
+        await new Promise((r) => setTimeout(r, 30));
+        expect(c.querySelector('button.VideoPlayer__poster')).toBeNull();
+        expect(c.querySelector('.VideoPlayer__loader')).toBeNull();
+        expect(c.querySelector('button.VideoPlayer__centerBtn')).toBeNull();
+        c.remove();
+    });
+
     test('unified chrome toggles play, seeks and reports mute', async () => {
         let toggles = 0;
         let seeks: number[] = [];

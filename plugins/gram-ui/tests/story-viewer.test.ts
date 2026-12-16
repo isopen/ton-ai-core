@@ -481,11 +481,133 @@ describe('StoryViewer media requests', () => {
     stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 350, clientY: 300 }));
     stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 475, clientY: 300 }));
     await new Promise((r) => setTimeout(r, 30));
-    expect(fillRatio(container, 0)).toBeGreaterThan(0.18);
-    expect(fillRatio(container, 0)).toBeLessThan(0.45);
+    expect(fillRatio(container, 0)).toBeGreaterThan(0.9);
+    expect(fillRatio(container, 0)).toBeLessThan(0.98);
     stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 475, clientY: 300 }));
     await new Promise((r) => setTimeout(r, 50));
     expect(stateRef.current.storyViewer).toEqual({ peerKey: 'user_111', index: 0 });
+    container.remove();
+  });
+
+  test('video story shows one loader while first packets load and no play button', async () => {
+    const { container, dispatchRef } = mountViewer(1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    expect(container.querySelector('.StoryViewer__buffering .Spinner')).not.toBeNull();
+    expect(container.querySelector('.VideoPlayer__poster')).toBeNull();
+    expect(container.querySelector('.VideoPlayer__loader')).toBeNull();
+    video.dispatchEvent(new Event('canplay'));
+    video.dispatchEvent(new Event('loadeddata'));
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.StoryViewer__buffering')).toBeNull();
+    expect(container.querySelector('.VideoPlayer__poster')).toBeNull();
+    expect(container.querySelector('.VideoPlayer__loader')).toBeNull();
+    video.dispatchEvent(new Event('waiting'));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.StoryViewer__buffering')).toBeNull();
+    expect(container.querySelector('.VideoPlayer__loader')).toBeNull();
+    container.remove();
+  });
+
+  test('clicking the video center pauses the story and clicking again resumes it', async () => {
+    const { container, dispatchRef, stateRef } = mountViewer(1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('canplay'));
+    video.dispatchEvent(new Event('loadeddata'));
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 60));
+    const stage = container.querySelector('.StoryViewer__stage') as any;
+    stage.getBoundingClientRect = () => ({ width: 600, left: 0, top: 0, right: 600, bottom: 800, height: 800, x: 0, y: 0, toJSON: () => ({}) });
+    const click = () => {
+      stage.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 300, clientY: 300 }));
+      stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 300, clientY: 300 }));
+    };
+    click();
+    click();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.VideoPlayer_is-paused')).not.toBeNull();
+    const playButton = container.querySelector('.StoryViewer__playButton') as HTMLButtonElement;
+    expect(playButton).not.toBeNull();
+    expect(container.querySelector('.StoryViewer__hold')).toBeNull();
+    expect(stateRef.current.storyViewer).toEqual({ peerKey: 'user_111', index: 1 });
+    playButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.VideoPlayer_is-paused')).toBeNull();
+    expect(container.querySelector('.StoryViewer__playButton')).toBeNull();
+    click();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.StoryViewer__playButton')).not.toBeNull();
+    click();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.StoryViewer__playButton')).toBeNull();
+    expect(container.querySelector('.VideoPlayer_is-paused')).toBeNull();
+    expect(stateRef.current.storyViewer).toEqual({ peerKey: 'user_111', index: 1 });
+    container.remove();
+  });
+
+  test('HEVC playback indicator appears only while HEVC video is actually playing', async () => {
+    const raw = JSON.parse(JSON.stringify(RAW));
+    raw.peer_stories[0].stories[1].media.document.attributes = [{ _: 'documentAttributeVideo', duration: 9, video_codec: 'hevc' }];
+    const { container, dispatchRef } = mountViewerRaw(raw, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).toBeNull();
+    video.dispatchEvent(new Event('canplay'));
+    video.dispatchEvent(new Event('loadeddata'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).toBeNull();
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 50));
+    const indicator = container.querySelector('.StoryViewer__hevcIndicator') as HTMLElement;
+    expect(indicator).not.toBeNull();
+    expect(indicator.textContent).toBe('HEVC');
+    video.dispatchEvent(new Event('waiting'));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).toBeNull();
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).not.toBeNull();
+    const stage = container.querySelector('.StoryViewer__stage') as any;
+    stage.getBoundingClientRect = () => ({ width: 600, left: 0, top: 0, right: 600, bottom: 800, height: 800, x: 0, y: 0, toJSON: () => ({}) });
+    const click = () => {
+      stage.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 300, clientY: 300 }));
+      stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 300, clientY: 300 }));
+    };
+    click();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).toBeNull();
+    click();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).toBeNull();
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).not.toBeNull();
+    container.remove();
+  });
+
+  test('non-HEVC video story never shows the HEVC playback indicator', async () => {
+    const { container, dispatchRef } = mountViewer(1);
+    await new Promise((r) => setTimeout(r, 80));
+    dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
+    await new Promise((r) => setTimeout(r, 80));
+    const video = container.querySelector('video.StoryViewer__media') as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    video.dispatchEvent(new Event('canplay'));
+    video.dispatchEvent(new Event('loadeddata'));
+    video.dispatchEvent(new Event('playing'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(container.querySelector('.StoryViewer__hevcIndicator')).toBeNull();
     container.remove();
   });
 
@@ -505,8 +627,8 @@ describe('StoryViewer media requests', () => {
     stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 400, clientY: 300 }));
     stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 550, clientY: 300 }));
     await new Promise((r) => setTimeout(r, 30));
-    expect(video.currentTime).toBeGreaterThan(1.5);
-    expect(video.currentTime).toBeLessThan(4);
+    expect(video.currentTime).toBeGreaterThan(8);
+    expect(video.currentTime).toBeLessThan(8.5);
     stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 550, clientY: 300 }));
     await new Promise((r) => setTimeout(r, 50));
     expect(stateRef.current.storyViewer).toEqual({ peerKey: 'user_111', index: 1 });
@@ -1234,6 +1356,32 @@ describe('StoryViewer HEVC fallback', () => {
     await sleep(80);
     expect(stateRef.current.storyViewer?.peerKey).toBe('user_111');
     expect(stateRef.current.storyViewer?.index).toBe(1);
+    container.remove();
+  });
+
+  test('holding and dragging on an HEVC story scrubs the hidden clock element', async () => {
+    mockFetch(() => new Promise(() => {}));
+    const raw = JSON.parse(JSON.stringify(RAW));
+    raw.peer_stories[0].stories[1].media.document.attributes = [{ _: 'documentAttributeVideo', duration: 9, video_codec: 'hevc' }];
+    const { container, stateRef } = mountViewerRaw(raw, 1, {
+      ensureHevcDecoder: async () => true,
+      storyVideoStreamUrl: () => '/media/stream/hevc-scrub',
+      downloadStoryMedia: async () => ({ unsupported: true, codec: 'hvc1', hevc: true }),
+    });
+    await sleep(120);
+    const hidden = container.querySelector('.StoryViewer__hevcAudio') as HTMLVideoElement;
+    expect(hidden).not.toBeNull();
+    const stage = container.querySelector('.StoryViewer__stage') as any;
+    stage.getBoundingClientRect = () => ({ width: 600, left: 0, top: 0, right: 600, bottom: 800, height: 800, x: 0, y: 0, toJSON: () => ({}) });
+    stage.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 300 }));
+    await sleep(250);
+    stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 400, clientY: 300 }));
+    stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 550, clientY: 300 }));
+    stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 550, clientY: 300 }));
+    await sleep(60);
+    expect(hidden.currentTime).toBeGreaterThan(8);
+    expect(hidden.currentTime).toBeLessThan(8.5);
+    expect(stateRef.current.storyViewer).toEqual({ peerKey: 'user_111', index: 1 });
     container.remove();
   });
 

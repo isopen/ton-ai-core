@@ -493,8 +493,9 @@ export function VideoPlayer(props: VideoPlayerProps) {
     }
   };
 
-  const posterVisible = !started;
-  const centerVisible = started && !playing && effShowControls;
+  const isStoryVariant = variant === 'story';
+  const posterVisible = !started && !isStoryVariant;
+  const centerVisible = started && !playing && effShowControls && !isStoryVariant;
   const rootCls = 'VideoPlayer VideoPlayer_' + variant
     + (effPaused ? ' VideoPlayer_is-paused' : '')
     + (chromeHidden && playing ? ' VideoPlayer_chrome-hidden' : '');
@@ -568,7 +569,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
         </div>
       ) : null}
 
-      {!failed && (!firstFrame || waitingNow) ? (
+      {!failed && !isStoryVariant && (!firstFrame || waitingNow) ? (
         <div class="VideoPlayer__loader" role="status" aria-label="Loading video">
           <Spinner />
         </div>
