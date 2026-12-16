@@ -15,6 +15,7 @@ export type Mp4VideoTrack = {
     nalLengthSize: number;
     parameterSets: Uint8Array[];
     samples: Mp4Sample[];
+    fragmented?: boolean;
 };
 
 type Box = {
@@ -405,7 +406,7 @@ export function demuxMp4Video(bytes: Uint8Array, allowEmpty = false): Mp4VideoTr
         }
         if (!samples.length && !allowEmpty) continue;
         const last = samples[samples.length - 1];
-        return { ...parsed.track, samples, durationMs: parsed.track.durationMs > 0 ? parsed.track.durationMs : last ? last.dtsMs : 0 };
+        return { ...parsed.track, samples, fragmented, durationMs: parsed.track.durationMs > 0 ? parsed.track.durationMs : last ? last.dtsMs : 0 };
     }
     return null;
 }

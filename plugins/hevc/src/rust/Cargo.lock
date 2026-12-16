@@ -5,19 +5,3 @@ version = 4
 [[package]]
 name = "hevc"
 version = "0.1.0"
-dependencies = [
- "rusty_h265",
-]
-
-[[package]]
-name = "rusty_h265"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f93a33b6d968f1e54c2ff333ce6566a6805f3220253e2e1b7218cf244340d38e"
-dependencies = [
- "rusty_h265-accel",
-]
-
-[[package]]
-name = "rusty_h265-accel"
-version = "1.0.0"

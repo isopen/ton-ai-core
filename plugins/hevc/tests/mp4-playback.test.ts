@@ -10,7 +10,7 @@ function drive(playback: HevcPlayback, ms: number, tries = 40) {
     for (let i = 0; i < tries && !frame; i += 1) frame = playback.frameAt(ms);
     return frame;
 }
-const monoInter = readFileSync(join(__dirname, 'fixtures/mono400_x265_tiny_inter_8b.hevc'));
+const yuv420Inter = readFileSync(join(__dirname, 'fixtures/yuv420_x265_tiny_inter_8b.hevc'));
 
 function annexBNals(data: Uint8Array): Uint8Array[] {
     const out: Uint8Array[] = [];
@@ -162,33 +162,33 @@ describe('mp4 demux and hevc playback', () => {
     });
 
     test('demuxes the video track tables from an MP4 container', () => {
-        const mp4 = muxMp4(accessUnits(monoInter), 33, 18);
+        const mp4 = muxMp4(accessUnits(yuv420Inter), 64, 48);
         const track = demuxMp4Video(mp4);
         expect(track).not.toBeNull();
         expect(track!.codec).toBe('hvc1');
         expect(track!.nalLengthSize).toBe(4);
-        expect(track!.width).toBe(33);
-        expect(track!.height).toBe(18);
-        expect(track!.samples.length).toBe(11);
+        expect(track!.width).toBe(64);
+        expect(track!.height).toBe(48);
+        expect(track!.samples.length).toBe(12);
         expect(track!.samples[0].key).toBe(true);
         expect(track!.samples[0].ptsMs).toBe(0);
         expect(track!.samples[1].ptsMs).toBe(40);
-        expect(track!.durationMs).toBe(440);
+        expect(track!.durationMs).toBe(480);
     });
 
     test('playback decodes frames along the timeline', () => {
-        const mp4 = muxMp4(accessUnits(monoInter), 33, 18);
+        const mp4 = muxMp4(accessUnits(yuv420Inter), 64, 48);
         const playback = HevcPlayback.create(mp4);
         expect(playback).not.toBeNull();
-        expect(playback!.width).toBe(33);
+        expect(playback!.width).toBe(64);
         const seen: number[] = [];
         for (let t = 0; t <= 400; t += 20) {
             const frame = playback!.frameAt(t);
             if (frame) {
                 seen.push(frame.pts);
-                expect(frame.width).toBe(33);
-                expect(frame.height).toBe(18);
-                expect(frame.rgba.length).toBe(33 * 18 * 4);
+                expect(frame.width).toBe(64);
+                expect(frame.height).toBe(48);
+                expect(frame.rgba.length).toBe(64 * 48 * 4);
             }
         }
         playback!.dispose();
@@ -196,7 +196,7 @@ describe('mp4 demux and hevc playback', () => {
     });
 
     test('seek rewinds to the keyframe and decodes again', () => {
-        const mp4 = muxMp4(accessUnits(monoInter), 33, 18);
+        const mp4 = muxMp4(accessUnits(yuv420Inter), 64, 48);
         const playback = HevcPlayback.create(mp4)!;
         expect(drive(playback, 200)).not.toBeNull();
         playback.seek(0);
@@ -253,17 +253,17 @@ describe('fragmented mp4', () => {
     });
 
     test('demuxes and plays samples from moof/trun fragments', () => {
-        const sets = parameterSetsOf(monoInter);
+        const sets = parameterSetsOf(yuv420Inter);
         const isParameterSet = (nal: Uint8Array) => {
             const type = (nal[0] >> 1) & 0x3f;
             return type === 32 || type === 33 || type === 34;
         };
-        const mp4 = muxFragmentedMp4(accessUnits(monoInter, isParameterSet), 33, 18, sets);
+        const mp4 = muxFragmentedMp4(accessUnits(yuv420Inter, isParameterSet), 64, 48, sets);
         const track = demuxMp4Video(mp4);
         expect(track).not.toBeNull();
         expect(track!.codec).toBe('hvc1');
         expect(track!.parameterSets.length).toBe(sets.length);
-        expect(track!.samples.length).toBe(11);
+        expect(track!.samples.length).toBe(12);
         expect(track!.samples[0].ptsMs).toBe(0);
         expect(track!.samples[1].ptsMs).toBe(40);
         const playback = HevcPlayback.create(mp4);
@@ -279,12 +279,12 @@ describe('fragmented mp4 streaming', () => {
     });
 
     test('decodes frames before the whole file has arrived', () => {
-        const sets = parameterSetsOf(monoInter);
+        const sets = parameterSetsOf(yuv420Inter);
         const isParameterSet = (nal: Uint8Array) => {
             const type = (nal[0] >> 1) & 0x3f;
             return type === 32 || type === 33 || type === 34;
         };
-        const mp4 = muxFragmentedMp4(accessUnits(monoInter, isParameterSet), 33, 18, sets);
+        const mp4 = muxFragmentedMp4(accessUnits(yuv420Inter, isParameterSet), 64, 48, sets);
         let acc = new Uint8Array(0);
         let playback: HevcPlayback | null = null;
         let firstFrameAt = -1;

@@ -7,6 +7,9 @@ RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128" \
 mkdir -p wasm
 cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/hevc.wasm" wasm/hevc_wasm.wasm
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -O3 wasm/hevc_wasm.wasm -o wasm/hevc_wasm.wasm
+  wasm-opt -Oz wasm/hevc_wasm.wasm -o wasm/hevc_wasm.wasm
+fi
+if command -v wasm-strip >/dev/null 2>&1; then
+  wasm-strip wasm/hevc_wasm.wasm
 fi
 ls -la wasm/hevc_wasm.wasm

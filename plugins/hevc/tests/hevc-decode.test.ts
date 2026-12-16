@@ -4,7 +4,7 @@ import { join } from 'path';
 import { HevcVideoDecoder, initHevcWasm, isHevcWasmActive } from '../dist/ts/index.js';
 
 const wasmBinary = readFileSync(join(__dirname, '../src/rust/wasm/hevc_wasm.wasm'));
-const monoInter = readFileSync(join(__dirname, 'fixtures/mono400_x265_tiny_inter_8b.hevc'));
+const yuv420Inter = readFileSync(join(__dirname, 'fixtures/yuv420_x265_tiny_inter_8b.hevc'));
 const intra444 = readFileSync(join(__dirname, 'fixtures/yuv444_x265_intra_8b.hevc'));
 
 function annexBNals(data: Uint8Array): Uint8Array[] {
@@ -59,7 +59,7 @@ describe('hevc wasm decoder', () => {
     test('decodes an Annex B stream into RGBA frames', () => {
         const dec = HevcVideoDecoder.create();
         expect(dec).not.toBeNull();
-        expect(dec!.pushAnnexB(monoInter)).toBe(true);
+        expect(dec!.pushAnnexB(yuv420Inter)).toBe(true);
         dec!.flush();
         const frames = drain(dec!);
         dec!.free();

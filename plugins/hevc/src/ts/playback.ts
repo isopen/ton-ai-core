@@ -22,6 +22,7 @@ export class HevcPlayback {
     private flushed = false;
     private disposed = false;
     private streaming = false;
+    private fragmented = false;
     private output: HevcOutput = 'rgba';
 
     private constructor(bytes: Uint8Array, track: Mp4VideoTrack) {
@@ -33,6 +34,7 @@ export class HevcPlayback {
         this.width = track.width;
         this.height = track.height;
         this.durationMs = track.durationMs;
+        this.fragmented = track.fragmented === true;
         this.resetDecoder();
     }
 
@@ -71,10 +73,12 @@ export class HevcPlayback {
         }
         this.bytes.set(chunk, this.byteLength);
         this.byteLength = needed;
+        if (!this.fragmented && this.samples.length > 0) return 0;
         const track = demuxMp4Video(this.bytes.subarray(0, this.byteLength), true);
         if (!track) return 0;
         const before = this.samples.length;
         this.samples = track.samples;
+        this.fragmented = track.fragmented === true;
         return Math.max(0, this.samples.length - before);
     }
 
@@ -116,7 +120,7 @@ export class HevcPlayback {
         if (!dec) return 0;
         let pushed = 0;
         while (pushed < MAX_PUSHES_PER_CALL && this.queue.length < MAX_QUEUE_FRAMES && this.nextSample < this.samples.length) {
-            this.pushNext();
+            if (!this.pushNext()) break;
             pushed += 1;
         }
         if (this.nextSample >= this.samples.length && !this.flushed && !this.streaming) {
@@ -167,13 +171,15 @@ export class HevcPlayback {
         for (const nal of this.parameterSets) dec.pushAnnexB(nal);
     }
 
-    private pushNext(): void {
+    private pushNext(): boolean {
         const dec = this.dec;
-        if (!dec) return;
+        if (!dec) return false;
         const sample = this.samples[this.nextSample];
+        if (!sample || sample.offset + sample.size > this.byteLength) return false;
         this.nextSample += 1;
         dec.pushLengthPrefixed(this.bytes.subarray(sample.offset, sample.offset + sample.size), sample.ptsMs);
         this.drain();
+        return true;
     }
 
     private drain(): void {

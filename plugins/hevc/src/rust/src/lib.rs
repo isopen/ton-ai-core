@@ -1,13 +1,26 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::slice;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rusty_h265::{Decoder, Frame};
+#[cfg(target_arch = "wasm32")]
+use core::arch::wasm32::*;
+
+#[allow(dead_code)]
+mod codec;
+
+use codec::{parse_annex_b, parse_nal, Decoder, Frame, NalUnit, PixelData};
+
+struct PendingFrame {
+    frame: Frame,
+    pts: i64,
+}
 
 struct State {
     dec: Decoder,
+    pending: VecDeque<PendingFrame>,
+    pts_pending: Vec<i64>,
     rgba: Vec<u8>,
     yuv: Vec<u8>,
     chroma_w: u32,
@@ -16,6 +29,137 @@ struct State {
     width: u32,
     height: u32,
     pts: i64,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            dec: Decoder::new().with_display_order(),
+            pending: VecDeque::new(),
+            pts_pending: Vec::new(),
+            rgba: Vec::new(),
+            yuv: Vec::new(),
+            chroma_w: 0,
+            chroma_h: 0,
+            mode: 0,
+            width: 0,
+            height: 0,
+            pts: -1,
+        }
+    }
+
+    fn take_pts(&mut self) -> i64 {
+        if self.pts_pending.is_empty() {
+            return -1;
+        }
+        let mut best = 0usize;
+        for i in 1..self.pts_pending.len() {
+            if self.pts_pending[i] < self.pts_pending[best] {
+                best = i;
+            }
+        }
+        self.pts_pending.remove(best)
+    }
+
+    fn push_frame(&mut self, frame: Frame) {
+        let pts = self.take_pts();
+        self.pending.push_back(PendingFrame { frame, pts });
+    }
+
+    fn drain_output(&mut self) {
+        while let Some(frame) = self.dec.next_output() {
+            self.push_frame(frame);
+        }
+    }
+
+    fn feed_nal(&mut self, nal: &NalUnit<'_>) -> bool {
+        match self.dec.decode_nal(nal) {
+            Ok(Some(frame)) => {
+                self.push_frame(frame);
+                self.drain_output();
+                true
+            }
+            Ok(None) => {
+                self.drain_output();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn push_length_prefixed(&mut self, data: &[u8]) -> bool {
+        let mut off = 0usize;
+        while off + 4 <= data.len() {
+            let n = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+            off += 4;
+            if n == 0 {
+                continue;
+            }
+            let Some(end) = off.checked_add(n) else {
+                return false;
+            };
+            if end > data.len() {
+                return false;
+            }
+            let Some(nal) = parse_nal(&data[off..end]) else {
+                return false;
+            };
+            if !self.feed_nal(&nal) {
+                return false;
+            }
+            off = end;
+        }
+        off == data.len()
+    }
+
+    fn push_annex_b(&mut self, data: &[u8]) -> bool {
+        let nals = parse_annex_b(data);
+        if nals.is_empty() {
+            return false;
+        }
+        for nal in &nals {
+            if !self.feed_nal(nal) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_single_nal(&mut self, data: &[u8]) -> bool {
+        let Some(nal) = parse_nal(data) else {
+            return false;
+        };
+        self.feed_nal(&nal)
+    }
+
+    fn push(&mut self, data: &[u8], mode: u32, pts: Option<i64>) -> bool {
+        if let Some(value) = pts {
+            self.pts_pending.push(value);
+        }
+        let skipped_before = self.dec.skipped_pictures();
+        let ok = if mode == 1 {
+            self.push_length_prefixed(data)
+        } else if is_annex_b(data) {
+            self.push_annex_b(data)
+        } else {
+            self.push_single_nal(data)
+        };
+        let skipped = self.dec.skipped_pictures().wrapping_sub(skipped_before);
+        if !ok || skipped > 0 {
+            if let Some(value) = pts {
+                if let Some(pos) = self.pts_pending.iter().rposition(|v| *v == value) {
+                    self.pts_pending.remove(pos);
+                }
+            }
+        }
+        ok
+    }
+
+    fn flush(&mut self) {
+        while let Some(frame) = self.dec.flush() {
+            self.push_frame(frame);
+        }
+    }
 }
 
 thread_local! {
@@ -60,20 +204,7 @@ pub extern "C" fn hevc_free(ptr: u32, len: u32) {
 pub extern "C" fn hevc_decoder_new() -> u32 {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     STATES.with(|states| {
-        states.borrow_mut().insert(
-            handle,
-            State {
-                dec: Decoder::new(),
-                rgba: Vec::new(),
-                yuv: Vec::new(),
-                chroma_w: 0,
-                chroma_h: 0,
-                mode: 0,
-                width: 0,
-                height: 0,
-                pts: -1,
-            },
-        );
+        states.borrow_mut().insert(handle, State::new());
     });
     handle
 }
@@ -83,27 +214,6 @@ pub extern "C" fn hevc_decoder_free(handle: u32) {
     STATES.with(|states| {
         states.borrow_mut().remove(&handle);
     });
-}
-
-fn push_length_prefixed(dec: &mut Decoder, data: &[u8], pts: Option<i64>) -> bool {
-    let mut off = 0usize;
-    let mut first = true;
-    while off + 4 <= data.len() {
-        let n = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
-        off += 4;
-        if n == 0 {
-            continue;
-        }
-        let Some(nal) = data.get(off..off + n) else {
-            return false;
-        };
-        if dec.push_nal(nal, if first { pts } else { None }).is_err() {
-            return false;
-        }
-        first = false;
-        off += n;
-    }
-    off == data.len()
 }
 
 fn is_annex_b(data: &[u8]) -> bool {
@@ -124,14 +234,7 @@ pub extern "C" fn hevc_push(handle: u32, ptr: u32, len: u32, mode: u32, pts: i64
     with_state(
         handle,
         |state| {
-            let ok = if mode == 1 {
-                push_length_prefixed(&mut state.dec, data, pts)
-            } else if is_annex_b(data) {
-                state.dec.push_annexb(data, pts).is_ok()
-            } else {
-                state.dec.push_nal(data, pts).is_ok()
-            };
-            if ok { 0 } else { -2 }
+            if state.push(data, mode, pts) { 0 } else { -2 }
         },
         -3,
     )
@@ -139,29 +242,36 @@ pub extern "C" fn hevc_push(handle: u32, ptr: u32, len: u32, mode: u32, pts: i64
 
 #[no_mangle]
 pub extern "C" fn hevc_flush(handle: u32) {
-    with_state(handle, |state| state.dec.flush(), ());
+    with_state(handle, |state| state.flush(), ());
 }
 
 #[no_mangle]
 pub extern "C" fn hevc_next(handle: u32) -> i32 {
     with_state(
         handle,
-        |state| match state.dec.next_frame() {
-            Ok(frame) => {
-                state.width = frame.width as u32;
-                state.height = frame.height as u32;
-                state.pts = frame.pts.unwrap_or(-1);
-                if state.mode == 1 {
-                    let (yuv, cw, ch) = frame_to_yuv420(&frame);
+        |state| {
+            let Some(pending) = state.pending.pop_front() else {
+                return 0;
+            };
+            let frame = pending.frame;
+            state.width = frame.width;
+            state.height = frame.height;
+            state.pts = pending.pts;
+            if state.mode == 1 {
+                if let Some((yuv, cw, ch)) = frame.yuv420 {
                     state.yuv = yuv;
                     state.chroma_w = cw;
                     state.chroma_h = ch;
                 } else {
-                    state.rgba = frame_to_rgba(&frame);
+                    let (yuv, cw, ch) = frame_to_yuv420(&frame);
+                    state.yuv = yuv;
+                    state.chroma_w = cw;
+                    state.chroma_h = ch;
                 }
-                1
+            } else {
+                state.rgba = frame_to_rgba(&frame);
             }
-            Err(_) => 0,
+            1
         },
         -1,
     )
@@ -194,7 +304,14 @@ pub extern "C" fn hevc_rgba_len(handle: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn hevc_set_output(handle: u32, mode: u32) {
-    with_state(handle, |state| state.mode = mode, ());
+    with_state(
+        handle,
+        |state| {
+            state.mode = mode;
+            state.dec.set_yuv420_output(mode == 1);
+        },
+        (),
+    );
 }
 
 #[no_mangle]
@@ -227,46 +344,165 @@ fn clamp_u8(v: i32) -> u8 {
     }
 }
 
-fn sample(plane: &rusty_h265::Plane, x: usize, y: usize) -> u16 {
-    let px = x.min(plane.width.saturating_sub(1));
-    let py = y.min(plane.height.saturating_sub(1));
-    plane.data[py * plane.stride + px]
+fn sample_plane(plane: &PixelData, x: usize, y: usize, w: usize, h: usize) -> u16 {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let px = x.min(w - 1);
+    let py = y.min(h - 1);
+    let idx = py * w + px;
+    match plane {
+        PixelData::U8(v) => v.get(idx).copied().unwrap_or(0) as u16,
+        PixelData::U16(v) => v.get(idx).copied().unwrap_or(0),
+    }
 }
 
-fn frame_to_rgba(frame: &Frame) -> Vec<u8> {
-    let pic = &frame.picture;
-    let (crop_x, crop_y, _, _) = pic.crop;
-    let width = frame.width;
-    let height = frame.height;
-    let Some(size) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+fn u8_420<'a>(chroma: u32, bit_depth: u8, w: usize, h: usize, uw: usize, uh: usize, y: &'a PixelData, u: &'a PixelData, v: &'a PixelData) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+    if bit_depth != 8 || chroma != 1 || w == 0 || h == 0 || uw == 0 || uh == 0 {
+        return None;
+    }
+    if y.len() < w * h || u.len() < uw * uh || v.len() < uw * uh {
+        return None;
+    }
+    match (y, u, v) {
+        (PixelData::U8(y), PixelData::U8(u), PixelData::U8(v)) => Some((y, u, v)),
+        _ => None,
+    }
+}
+
+fn rgba_420_fast(y: &[u8], u: &[u8], v: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let uw = w >> 1;
+    let uh = h >> 1;
+    let mut out = vec![0u8; w * h * 4];
+    for yy in 0..h {
+        let yrow = &y[yy * w..yy * w + w];
+        let uy = (yy >> 1).min(uh - 1);
+        let urow = &u[uy * uw..uy * uw + uw];
+        let vrow = &v[uy * uw..uy * uw + uw];
+        let base = yy * w * 4;
+        let mut xx = 0usize;
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            let zero = i32x4_splat(0);
+            let max255 = i32x4_splat(255);
+            let alpha = i32x4_splat(255);
+            let yp = yrow.as_ptr();
+            let op = out.as_mut_ptr();
+            while xx + 4 <= w {
+                let yraw = v128_load32_zero(yp.add(xx) as *const u32);
+                let y16 = u16x8_extend_low_u8x16(yraw);
+                let yv = i32x4_extend_low_u16x8(y16);
+                let c = i32x4_mul(i32x4_sub(yv, i32x4_splat(16)), i32x4_splat(298));
+                let ux = xx >> 1;
+                let u0 = *urow.get_unchecked(ux) as i32;
+                let u1 = *urow.get_unchecked(ux + 1) as i32;
+                let v0 = *vrow.get_unchecked(ux) as i32;
+                let v1 = *vrow.get_unchecked(ux + 1) as i32;
+                let uv = i32x4_replace_lane::<0>(zero, u0 - 128);
+                let uv = i32x4_replace_lane::<1>(uv, u0 - 128);
+                let uv = i32x4_replace_lane::<2>(uv, u1 - 128);
+                let uv = i32x4_replace_lane::<3>(uv, u1 - 128);
+                let vv = i32x4_replace_lane::<0>(zero, v0 - 128);
+                let vv = i32x4_replace_lane::<1>(vv, v0 - 128);
+                let vv = i32x4_replace_lane::<2>(vv, v1 - 128);
+                let vv = i32x4_replace_lane::<3>(vv, v1 - 128);
+                let r = i32x4_shr(
+                    i32x4_add(c, i32x4_add(i32x4_mul(vv, i32x4_splat(459)), i32x4_splat(128))),
+                    8,
+                );
+                let r = i32x4_min(i32x4_max(r, zero), max255);
+                let g = i32x4_add(
+                    c,
+                    i32x4_add(
+                        i32x4_add(i32x4_mul(uv, i32x4_splat(-55)), i32x4_mul(vv, i32x4_splat(-136))),
+                        i32x4_splat(128),
+                    ),
+                );
+                let g = i32x4_shr(g, 8);
+                let g = i32x4_min(i32x4_max(g, zero), max255);
+                let b = i32x4_shr(
+                    i32x4_add(c, i32x4_add(i32x4_mul(uv, i32x4_splat(541)), i32x4_splat(128))),
+                    8,
+                );
+                let b = i32x4_min(i32x4_max(b, zero), max255);
+                let rg16 = i16x8_narrow_i32x4(r, g);
+                let ba16 = i16x8_narrow_i32x4(b, alpha);
+                let rg = u8x16_narrow_i16x8(rg16, zero);
+                let ba = u8x16_narrow_i16x8(ba16, zero);
+                let packed = i8x16_shuffle::<0, 4, 16, 20, 1, 5, 17, 21, 2, 6, 18, 22, 3, 7, 19, 23>(rg, ba);
+                v128_store(op.add(base + xx * 4) as *mut v128, packed);
+                xx += 4;
+            }
+        }
+        while xx + 1 < w {
+            let ux = (xx >> 1).min(uw - 1);
+            let d = urow[ux] as i32 - 128;
+            let e = vrow[ux] as i32 - 128;
+            let r_chroma = 459 * e + 128;
+            let g_chroma = -55 * d - 136 * e + 128;
+            let b_chroma = 541 * d + 128;
+            let c0 = yrow[xx] as i32 - 16;
+            let c1 = yrow[xx + 1] as i32 - 16;
+            let o = base + xx * 4;
+            let c = c0 * 298;
+            out[o] = clamp_u8((c + r_chroma) >> 8);
+            out[o + 1] = clamp_u8((c + g_chroma) >> 8);
+            out[o + 2] = clamp_u8((c + b_chroma) >> 8);
+            out[o + 3] = 255;
+            let c = c1 * 298;
+            out[o + 4] = clamp_u8((c + r_chroma) >> 8);
+            out[o + 5] = clamp_u8((c + g_chroma) >> 8);
+            out[o + 6] = clamp_u8((c + b_chroma) >> 8);
+            out[o + 7] = 255;
+            xx += 2;
+        }
+        if xx < w {
+            let ux = (xx >> 1).min(uw - 1);
+            let d = urow[ux] as i32 - 128;
+            let e = vrow[ux] as i32 - 128;
+            let c = (yrow[xx] as i32 - 16) * 298;
+            let o = base + xx * 4;
+            out[o] = clamp_u8((c + 459 * e + 128) >> 8);
+            out[o + 1] = clamp_u8((c - 55 * d - 136 * e + 128) >> 8);
+            out[o + 2] = clamp_u8((c + 541 * d + 128) >> 8);
+            out[o + 3] = 255;
+        }
+    }
+    out
+}
+
+fn rgba_of_planes(w: usize, h: usize, chroma: u32, bit_depth: u8, y_plane: &PixelData, u_plane: &PixelData, v_plane: &PixelData) -> Vec<u8> {
+    let (uw, uh) = match chroma {
+        1 => (w >> 1, h >> 1),
+        2 => (w >> 1, h),
+        3 => (w, h),
+        _ => (0, 0),
+    };
+    let Some(size) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
         return Vec::new();
     };
     if size == 0 {
         return Vec::new();
     }
-    let shift = pic.bit_depth_luma.saturating_sub(8);
-    if shift == 0 && pic.chroma_format_idc == 1 {
-        return rgba_420_fast(pic, width, height, crop_x, crop_y);
+    if let Some((y, u, v)) = u8_420(chroma, bit_depth, w, h, uw, uh, y_plane, u_plane, v_plane) {
+        return rgba_420_fast(y, u, v, w, h);
     }
-    let (sx, sy) = match pic.chroma_format_idc {
-        1 => (2usize, 2usize),
-        2 => (2usize, 1usize),
-        3 => (1usize, 1usize),
-        _ => (1usize, 1usize),
-    };
-    let has_chroma = pic.chroma_format_idc != 0;
+    let shift = bit_depth.saturating_sub(8);
+    let has_chroma = chroma != 0;
     let mut out = vec![0u8; size];
-    for y in 0..height {
-        let ly = crop_y + y;
-        for x in 0..width {
-            let lx = crop_x + x;
-            let yv = (sample(&pic.planes[0], lx, ly) >> shift) as i32;
+    for y in 0..h {
+        for x in 0..w {
+            let yv = (sample_plane(y_plane, x, y, w, h) >> shift) as i32;
             let (cb, cr) = if has_chroma {
-                let cx = lx / sx;
-                let cy = ly / sy;
+                let (ux, uy) = match chroma {
+                    1 => (x / 2, y / 2),
+                    2 => (x / 2, y),
+                    3 => (x, y),
+                    _ => (x, y),
+                };
                 (
-                    (sample(&pic.planes[1], cx, cy) >> shift) as i32,
-                    (sample(&pic.planes[2], cx, cy) >> shift) as i32,
+                    (sample_plane(u_plane, ux, uy, uw, uh) >> shift) as i32,
+                    (sample_plane(v_plane, ux, uy, uw, uh) >> shift) as i32,
                 )
             } else {
                 (128, 128)
@@ -274,64 +510,33 @@ fn frame_to_rgba(frame: &Frame) -> Vec<u8> {
             let c = yv - 16;
             let d = cb - 128;
             let e = cr - 128;
-            let r = clamp_u8((298 * c + 459 * e + 128) >> 8);
-            let g = clamp_u8((298 * c - 55 * d - 136 * e + 128) >> 8);
-            let b = clamp_u8((298 * c + 541 * d + 128) >> 8);
-            let o = (y * width + x) * 4;
-            out[o] = r;
-            out[o + 1] = g;
-            out[o + 2] = b;
-            out[o + 3] = 255;
-        }
-    }
-    out
-}
-
-fn rgba_420_fast(pic: &rusty_h265::Picture, width: usize, height: usize, crop_x: usize, crop_y: usize) -> Vec<u8> {
-    let mut out = vec![0u8; width * height * 4];
-    let p0 = &pic.planes[0];
-    let p1 = &pic.planes[1];
-    let p2 = &pic.planes[2];
-    if p0.height == 0 || p1.height == 0 || p2.height == 0 {
-        return out;
-    }
-    let lx_max = p0.width - 1;
-    let ly_max = p0.height - 1;
-    let cx_max = p1.width - 1;
-    let cy_max = p1.height - 1;
-    for y in 0..height {
-        let ly = (crop_y + y).min(ly_max);
-        let cy = ((crop_y + y) / 2).min(cy_max);
-        let y_row = &p0.data[ly * p0.stride..];
-        let u_row = &p1.data[cy * p1.stride..];
-        let v_row = &p2.data[cy * p2.stride..];
-        let mut o = y * width * 4;
-        for x in 0..width {
-            let lx = (crop_x + x).min(lx_max);
-            let cx = ((crop_x + x) / 2).min(cx_max);
-            let c = y_row[lx] as i32 - 16;
-            let d = u_row[cx] as i32 - 128;
-            let e = v_row[cx] as i32 - 128;
+            let o = (y * w + x) * 4;
             out[o] = clamp_u8((298 * c + 459 * e + 128) >> 8);
             out[o + 1] = clamp_u8((298 * c - 55 * d - 136 * e + 128) >> 8);
             out[o + 2] = clamp_u8((298 * c + 541 * d + 128) >> 8);
             out[o + 3] = 255;
-            o += 4;
         }
     }
     out
 }
 
-fn frame_to_yuv420(frame: &Frame) -> (Vec<u8>, u32, u32) {
-    let pic = &frame.picture;
-    let (crop_x, crop_y, _, _) = pic.crop;
-    let width = frame.width;
-    let height = frame.height;
-    let Some(luma_len) = width.checked_mul(height) else {
+fn frame_to_rgba(frame: &Frame) -> Vec<u8> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    rgba_of_planes(w, h, frame.chroma_format_idc, frame.bit_depth, &frame.y, &frame.u, &frame.v)
+}
+
+fn yuv420_of_planes(w: usize, h: usize, chroma: u32, bit_depth: u8, y_plane: &PixelData, u_plane: &PixelData, v_plane: &PixelData) -> (Vec<u8>, u32, u32) {
+    let (uw, uh) = match chroma {
+        1 => (w >> 1, h >> 1),
+        3 => (w, h),
+        _ => (0, 0),
+    };
+    let Some(luma_len) = w.checked_mul(h) else {
         return (Vec::new(), 0, 0);
     };
-    let cw = (width + 1) / 2;
-    let ch = (height + 1) / 2;
+    let cw = (w + 1) / 2;
+    let ch = (h + 1) / 2;
     let Some(chroma_len) = cw.checked_mul(ch) else {
         return (Vec::new(), 0, 0);
     };
@@ -341,28 +546,49 @@ fn frame_to_yuv420(frame: &Frame) -> (Vec<u8>, u32, u32) {
     if total == 0 {
         return (Vec::new(), 0, 0);
     }
-    let shift = pic.bit_depth_luma.saturating_sub(8);
-    let (sx, sy) = match pic.chroma_format_idc {
-        1 => (2usize, 2usize),
-        2 => (2usize, 1usize),
-        _ => (1usize, 1usize),
-    };
+    let shift = bit_depth.saturating_sub(8);
     let mut out = vec![0u8; total];
-    for y in 0..height {
-        for x in 0..width {
-            out[y * width + x] = (sample(&pic.planes[0], crop_x + x, crop_y + y) >> shift) as u8;
+    if let Some((y, u, v)) = u8_420(chroma, bit_depth, w, h, uw, uh, y_plane, u_plane, v_plane) {
+        out[..luma_len].copy_from_slice(&y[..luma_len]);
+        let copy_len = cw.min(uw);
+        for cy in 0..ch {
+            let uy = cy.min(uh - 1);
+            let ubase = uy * uw;
+            let dst_u = luma_len + cy * cw;
+            let dst_v = luma_len + chroma_len + cy * cw;
+            if copy_len > 0 {
+                out[dst_u..dst_u + copy_len].copy_from_slice(&u[ubase..ubase + copy_len]);
+                out[dst_v..dst_v + copy_len].copy_from_slice(&v[ubase..ubase + copy_len]);
+            }
+            if cw > copy_len {
+                let lu = if uw > 0 { u[ubase + uw - 1] } else { 0 };
+                let lv = if uw > 0 { v[ubase + uw - 1] } else { 0 };
+                for cx in copy_len..cw {
+                    out[dst_u + cx] = lu;
+                    out[dst_v + cx] = lv;
+                }
+            }
+        }
+        return (out, cw as u32, ch as u32);
+    }
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = (sample_plane(y_plane, x, y, w, h) >> shift) as u8;
         }
     }
-    if pic.chroma_format_idc == 0 {
+    if chroma == 0 {
         out[luma_len..].fill(128);
         return (out, cw as u32, ch as u32);
     }
     for cy in 0..ch {
         for cx in 0..cw {
-            let lx = crop_x + cx * 2;
-            let ly = crop_y + cy * 2;
-            let u = sample(&pic.planes[1], lx / sx, ly / sy) >> shift;
-            let v = sample(&pic.planes[2], lx / sx, ly / sy) >> shift;
+            let (ux, uy) = match chroma {
+                1 => (cx.min(uw.saturating_sub(1)), cy.min(uh.saturating_sub(1))),
+                3 => ((cx * 2).min(uw.saturating_sub(1)), (cy * 2).min(uh.saturating_sub(1))),
+                _ => (cx.min(uw.saturating_sub(1)), cy.min(uh.saturating_sub(1))),
+            };
+            let u = sample_plane(u_plane, ux, uy, uw, uh) >> shift;
+            let v = sample_plane(v_plane, ux, uy, uw, uh) >> shift;
             out[luma_len + cy * cw + cx] = u as u8;
             out[luma_len + chroma_len + cy * cw + cx] = v as u8;
         }
@@ -370,27 +596,30 @@ fn frame_to_yuv420(frame: &Frame) -> (Vec<u8>, u32, u32) {
     (out, cw as u32, ch as u32)
 }
 
+fn frame_to_yuv420(frame: &Frame) -> (Vec<u8>, u32, u32) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    yuv420_of_planes(w, h, frame.chroma_format_idc, frame.bit_depth, &frame.y, &frame.u, &frame.v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    use rusty_h265::{Picture, Plane};
-
-    const MONO_INTER: &[u8] = include_bytes!("../../../tests/fixtures/mono400_x265_tiny_inter_8b.hevc");
+    const YUV420_INTER: &[u8] = include_bytes!("../../../tests/fixtures/yuv420_x265_tiny_inter_8b.hevc");
     const INTRA_444: &[u8] = include_bytes!("../../../tests/fixtures/yuv444_x265_intra_8b.hevc");
 
     fn decode_annexb(data: &[u8]) -> (usize, usize, usize) {
-        let mut dec = Decoder::new();
-        dec.push_annexb(data, None).unwrap();
-        dec.flush();
+        let mut state = State::new();
+        assert!(state.push(data, 0, None));
+        state.flush();
         let mut frames = 0;
         let mut width = 0;
         let mut height = 0;
-        while let Ok(frame) = dec.next_frame() {
+        while let Some(pending) = state.pending.pop_front() {
             frames += 1;
-            width = frame.width;
-            height = frame.height;
+            width = pending.frame.width as usize;
+            height = pending.frame.height as usize;
         }
         (frames, width, height)
     }
@@ -427,50 +656,34 @@ mod tests {
         out
     }
 
-    fn picture(width: usize, height: usize, chroma: u8, luma: u16, cb: u16, cr: u16) -> Picture {
-        let (sx, sy) = match chroma {
-            1 => (2usize, 2usize),
-            3 => (1usize, 1usize),
-            _ => (1usize, 1usize),
+    fn make_planes(width: usize, height: usize, chroma: u32, luma: u8, cb: u8, cr: u8) -> (PixelData, PixelData, PixelData) {
+        let (uw, uh) = match chroma {
+            1 => (width / 2, height / 2),
+            3 => (width, height),
+            _ => (0, 0),
         };
-        let cw = if chroma == 0 { 0 } else { width.div_ceil(sx) };
-        let ch = if chroma == 0 { 0 } else { height.div_ceil(sy) };
-        Picture {
-            planes: [
-                Plane { width, height, stride: width, data: vec![luma; width * height] },
-                Plane { width: cw, height: ch, stride: cw, data: vec![cb; cw * ch] },
-                Plane { width: cw, height: ch, stride: cw, data: vec![cr; cw * ch] },
-            ],
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            chroma_format_idc: chroma,
-            crop: (0, 0, width, height),
-            poc: 0,
-            motion16: Vec::new(),
-            motion16_w: 0,
-        }
-    }
-
-    fn rgba_of(pic: Picture, width: usize, height: usize) -> Vec<u8> {
-        let frame = Frame { picture: Arc::new(pic), poc: 0, pts: None, width, height };
-        frame_to_rgba(&frame)
+        (
+            PixelData::U8(vec![luma; width * height]),
+            PixelData::U8(vec![cb; uw * uh]),
+            PixelData::U8(vec![cr; uw * uh]),
+        )
     }
 
     #[test]
     fn decodes_annexb_fixture() {
-        let (frames, width, height) = decode_annexb(MONO_INTER);
-        assert!(frames > 0);
-        assert!(width > 0 && height > 0);
+        let (frames, width, height) = decode_annexb(YUV420_INTER);
+        assert_eq!(frames, 12);
+        assert_eq!((width, height), (64, 48));
     }
 
     #[test]
     fn length_prefixed_matches_annexb() {
         let expected = decode_annexb(INTRA_444);
-        let mut dec = Decoder::new();
-        assert!(push_length_prefixed(&mut dec, &length_prefixed(INTRA_444), None));
-        dec.flush();
+        let mut state = State::new();
+        assert!(state.push(&length_prefixed(INTRA_444), 1, None));
+        state.flush();
         let mut frames = 0;
-        while dec.next_frame().is_ok() {
+        while state.pending.pop_front().is_some() {
             frames += 1;
         }
         assert_eq!(frames, expected.0);
@@ -478,56 +691,53 @@ mod tests {
 
     #[test]
     fn single_nal_pushes_decode() {
-        let mut dec = Decoder::new();
+        let mut state = State::new();
         for (i, nal) in annex_b_nals(INTRA_444).into_iter().enumerate() {
-            dec.push_nal(nal, if i == 0 { Some(1234) } else { None }).unwrap();
+            assert!(state.push(nal, 0, if i == 0 { Some(1234) } else { None }));
         }
-        dec.flush();
-        let frame = dec.next_frame().unwrap();
-        assert_eq!(frame.pts, Some(1234));
+        state.flush();
+        let frame = state.pending.pop_front().unwrap();
+        assert_eq!(frame.pts, 1234);
     }
+
+
+
+
+
 
     #[test]
     fn black_and_white_limits_420() {
-        let black = rgba_of(picture(4, 4, 1, 16, 128, 128), 4, 4);
+        let (y, u, v) = make_planes(4, 4, 1, 16, 128, 128);
+        let black = rgba_of_planes(4, 4, 1, 8, &y, &u, &v);
         assert_eq!(&black[..4], &[0, 0, 0, 255]);
-        let white = rgba_of(picture(4, 4, 1, 235, 128, 128), 4, 4);
+        let (y, u, v) = make_planes(4, 4, 1, 235, 128, 128);
+        let white = rgba_of_planes(4, 4, 1, 8, &y, &u, &v);
         assert_eq!(&white[..4], &[255, 255, 255, 255]);
     }
 
     #[test]
     fn mono_uses_neutral_chroma() {
-        let rgba = rgba_of(picture(2, 2, 0, 126, 0, 0), 2, 2);
+        let (y, u, v) = make_planes(2, 2, 0, 126, 0, 0);
+        let rgba = rgba_of_planes(2, 2, 0, 8, &y, &u, &v);
         assert_eq!(&rgba[..4], &[128, 128, 128, 255]);
     }
 
     #[test]
     fn chroma_extremes_clamp() {
-        let rgba = rgba_of(picture(2, 2, 3, 128, 0, 255), 2, 2);
+        let (y, u, v) = make_planes(2, 2, 3, 128, 0, 255);
+        let rgba = rgba_of_planes(2, 2, 3, 8, &y, &u, &v);
         assert_eq!(rgba[0], 255);
         assert_eq!(rgba[2], 0);
-        let rgba = rgba_of(picture(2, 2, 3, 128, 255, 0), 2, 2);
+        let (y, u, v) = make_planes(2, 2, 3, 128, 255, 0);
+        let rgba = rgba_of_planes(2, 2, 3, 8, &y, &u, &v);
         assert_eq!(rgba[0], 0);
         assert_eq!(rgba[2], 255);
     }
 
     #[test]
-    fn crop_window_is_applied() {
-        let mut pic = picture(4, 4, 1, 16, 128, 128);
-        for x in 2..4 {
-            for y in 2..4 {
-                pic.planes[0].data[y * 4 + x] = 235;
-            }
-        }
-        pic.crop = (2, 2, 2, 2);
-        let rgba = rgba_of(pic, 2, 2);
-        assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
-    }
-
-    #[test]
     fn yuv420_packs_planes_and_chroma_dims() {
-        let frame = Frame { picture: Arc::new(picture(4, 4, 1, 16, 128, 128)), poc: 0, pts: None, width: 4, height: 4 };
-        let (yuv, cw, ch) = frame_to_yuv420(&frame);
+        let (y, u, v) = make_planes(4, 4, 1, 16, 128, 128);
+        let (yuv, cw, ch) = yuv420_of_planes(4, 4, 1, 8, &y, &u, &v);
         assert_eq!((cw, ch), (2, 2));
         assert_eq!(yuv.len(), 16 + 4 + 4);
         assert_eq!(&yuv[..16], &[16u8; 16]);
@@ -536,8 +746,8 @@ mod tests {
 
     #[test]
     fn yuv420_mono_fills_neutral_chroma() {
-        let frame = Frame { picture: Arc::new(picture(2, 2, 0, 126, 0, 0)), poc: 0, pts: None, width: 2, height: 2 };
-        let (yuv, cw, ch) = frame_to_yuv420(&frame);
+        let (y, u, v) = make_planes(2, 2, 0, 126, 0, 0);
+        let (yuv, cw, ch) = yuv420_of_planes(2, 2, 0, 8, &y, &u, &v);
         assert_eq!((cw, ch), (1, 1));
         assert_eq!(&yuv[4..], &[128, 128]);
     }

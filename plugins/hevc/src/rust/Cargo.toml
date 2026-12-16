@@ -9,11 +9,6 @@ publish = false
 name = "hevc"
 crate-type = ["rlib", "cdylib"]
 
-[dependencies]
-rusty_h265 = { version = "1.0.0", default-features = false, features = ["simd"] }
-
-[patch.crates-io]
-rusty_h265-accel = { path = "vendor/rusty_h265-accel" }
 
 [profile.release]
 opt-level = 3
