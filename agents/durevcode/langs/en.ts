@@ -183,7 +183,8 @@ export const SETTINGS_LABELS: Record<string, string> = {
     watchOnly: 'Watch only',
     leadMention: '@mention leads',
     quoteReplies: 'Reply quotes',
-    autoFinish: 'Finish notices',
+    autoFinish: 'Auto-finish',
+    finishNotices: 'Finish notices',
     answerFanout: 'Shared answers',
     subagentUsers: 'Subagent users',
     newTopics: 'New topics',
@@ -414,6 +415,39 @@ export function statusCardText(input: StatusCardInput): string {
     if (input.cost > 0) lines.push(`${icon('coin')} $${input.cost.toFixed(2)}`);
     if (input.now < input.rateLimitedUntil) {
         lines.push(`${icon('hourglass')} Rate limit until ${new Date(input.rateLimitedUntil).toLocaleTimeString('en-GB')}`);
+    }
+    if ((input.upstreamBackoffUntil ?? 0) > input.now) {
+        lines.push(`${icon('hourglass')} Upstream backoff until ${new Date(input.upstreamBackoffUntil ?? 0).toLocaleTimeString('en-GB')}`);
+    }
+    const event = input.eventSource;
+    if (event) {
+        const transport = event.transport === 'sse' ? 'SSE' : event.transport === 'push' ? 'push' : 'off';
+        const last = event.lastEventAt > 0
+            ? `${event.lastEventType || 'event'} ${shortAgo(input.now, event.lastEventAt)}`
+            : 'no events yet';
+        const error = event.lastError && (event.state === 'reconnecting' || event.state === 'disabled')
+            ? ` · error: ${escapeHtml(event.lastError)}`
+            : '';
+        const replay = (event.replayedEvents ?? 0) > 0 ? ` · replay ${event.replayedEvents}` : '';
+        const resync = (event.resyncs ?? 0) > 0 ? ` · resync ${event.resyncs}` : '';
+        lines.push(`${icon('active')} Events: ${transport} · ${event.state} · reconnects ${event.reconnects}${replay}${resync} · last ${last}${error}`);
+    }
+    if ((input.pollMs ?? 0) > 0) {
+        const pollLast = (input.pollLastAt ?? 0) > 0
+            ? `last ${input.pollLastMs ?? 0}ms (${input.pollLastSessions ?? 0} sess) ${shortAgo(input.now, input.pollLastAt ?? 0)}`
+            : 'not run yet';
+        lines.push(`${icon('timer')} Poll: ${input.pollMs}ms · ${pollLast} · p95 ${input.pollP95Ms ?? 0}ms · errors ${input.pollErrors ?? 0}`);
+    }
+    if (input.watcher) {
+        const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : 'poll only';
+        lines.push(`${icon('timer')} Watcher: ${escapeHtml(input.watcher.mode)} · watch ${watch} · tick ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+    }
+    if (input.health) {
+        const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
+        lines.push(`${icon('active')} Health: ${input.health.ok ? 'ok' : 'failed'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (typeof input.watchedCount === 'number') {
+        lines.push(`${icon('queued')} Sessions ${input.activeCount ?? 0}/${input.watchedCount} active · pending ${input.pendingEvents ?? 0} · in-flight ${input.inFlightEvents ?? 0}`);
     }
     lines.push(`${icon('toolbox')} Whisper: ${whisperLine} (${whisper?.threads ?? 0} threads, ${whisper?.language ?? 'auto'})`);
     if (input.voice) {

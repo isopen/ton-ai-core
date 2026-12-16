@@ -193,7 +193,8 @@ export const SETTINGS_LABELS: Record<string, string> = {
     watchOnly: '只读模式',
     leadMention: '@提及作者',
     quoteReplies: '回复引用',
-    autoFinish: '完成通知',
+    autoFinish: '自动结束',
+    finishNotices: '完成通知',
     answerFanout: '共享答案',
     subagentUsers: '子代理用户',
     newTopics: '新主题',
@@ -424,6 +425,47 @@ export function statusCardText(input: StatusCardInput): string {
     if (input.cost > 0) lines.push(`${icon('coin')} $${input.cost.toFixed(2)}`);
     if (input.now < input.rateLimitedUntil) {
         lines.push(`${icon('hourglass')} 请求受限至 ${new Date(input.rateLimitedUntil).toLocaleTimeString('zh-CN')}`);
+    }
+    if ((input.upstreamBackoffUntil ?? 0) > input.now) {
+        lines.push(`${icon('hourglass')} 上游退避至 ${new Date(input.upstreamBackoffUntil ?? 0).toLocaleTimeString('zh-CN')}`);
+    }
+    const event = input.eventSource;
+    if (event) {
+        const transport = event.transport === 'sse' ? 'SSE' : event.transport === 'push' ? 'push' : '关闭';
+        const stateMap: Record<string, string> = {
+            connecting: '连接中',
+            connected: '已连接',
+            reconnecting: '重连中',
+            disabled: '已禁用',
+            stopped: '已停止',
+        };
+        const stateLabel = stateMap[event.state] ?? event.state;
+        const last = event.lastEventAt > 0
+            ? `${event.lastEventType || '事件'} ${shortAgo(input.now, event.lastEventAt)}`
+            : '暂无事件';
+        const error = event.lastError && (event.state === 'reconnecting' || event.state === 'disabled')
+            ? ` · 错误：${escapeHtml(event.lastError)}`
+            : '';
+        const replay = (event.replayedEvents ?? 0) > 0 ? ` · 重放 ${event.replayedEvents}` : '';
+        const resync = (event.resyncs ?? 0) > 0 ? ` · 重同步 ${event.resyncs}` : '';
+        lines.push(`${icon('active')} 事件：${transport} · ${stateLabel} · 重连 ${event.reconnects}${replay}${resync} · 最近 ${last}${error}`);
+    }
+    if ((input.pollMs ?? 0) > 0) {
+        const pollLast = (input.pollLastAt ?? 0) > 0
+            ? `上次 ${input.pollLastMs ?? 0}ms（${input.pollLastSessions ?? 0} 个会话）${shortAgo(input.now, input.pollLastAt ?? 0)}`
+            : '尚未运行';
+        lines.push(`${icon('timer')} 轮询：${input.pollMs}ms · ${pollLast} · p95 ${input.pollP95Ms ?? 0}ms · 错误 ${input.pollErrors ?? 0}`);
+    }
+    if (input.watcher) {
+        const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : '仅轮询';
+        lines.push(`${icon('timer')} 监视器：${escapeHtml(input.watcher.mode)} · watch ${watch} · 周期 ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+    }
+    if (input.health) {
+        const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
+        lines.push(`${icon('active')} 健康：${input.health.ok ? '正常' : '失败'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (typeof input.watchedCount === 'number') {
+        lines.push(`${icon('queued')} 会话 ${input.activeCount ?? 0}/${input.watchedCount} 活跃 · 待处理 ${input.pendingEvents ?? 0} · 处理中 ${input.inFlightEvents ?? 0}`);
     }
     lines.push(`${icon('toolbox')} Whisper：${whisperLine}（${whisper?.threads ?? 0} 线程，${whisper?.language ?? '自动'}）`);
     if (input.voice) {

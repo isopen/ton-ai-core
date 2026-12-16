@@ -193,7 +193,8 @@ export const SETTINGS_LABELS: Record<string, string> = {
     watchOnly: 'Только просмотр',
     leadMention: 'Упоминание автора',
     quoteReplies: 'Цитаты ответов',
-    autoFinish: 'Уведомления о завершении',
+    autoFinish: 'Авто-завершение',
+    finishNotices: 'Уведомления о завершении',
     answerFanout: 'Общие ответы',
     subagentUsers: 'Пользователи сабагентов',
     newTopics: 'Новые топики',
@@ -425,6 +426,47 @@ export function statusCardText(input: StatusCardInput): string {
     if (input.cost > 0) lines.push(`${icon('coin')} $${input.cost.toFixed(2)}`);
     if (input.now < input.rateLimitedUntil) {
         lines.push(`${icon('hourglass')} Лимит запросов до ${new Date(input.rateLimitedUntil).toLocaleTimeString('ru-RU')}`);
+    }
+    if ((input.upstreamBackoffUntil ?? 0) > input.now) {
+        lines.push(`${icon('hourglass')} Бэкофф апстрима до ${new Date(input.upstreamBackoffUntil ?? 0).toLocaleTimeString('ru-RU')}`);
+    }
+    const event = input.eventSource;
+    if (event) {
+        const transport = event.transport === 'sse' ? 'SSE' : event.transport === 'push' ? 'push' : 'выкл';
+        const stateMap: Record<string, string> = {
+            connecting: 'подключение',
+            connected: 'подключено',
+            reconnecting: 'переподключение',
+            disabled: 'выключено',
+            stopped: 'остановлено',
+        };
+        const stateLabel = stateMap[event.state] ?? event.state;
+        const last = event.lastEventAt > 0
+            ? `${event.lastEventType || 'событие'} ${shortAgo(input.now, event.lastEventAt)}`
+            : 'событий ещё нет';
+        const error = event.lastError && (event.state === 'reconnecting' || event.state === 'disabled')
+            ? ` · ошибка: ${escapeHtml(event.lastError)}`
+            : '';
+        const replay = (event.replayedEvents ?? 0) > 0 ? ` · повтор ${event.replayedEvents}` : '';
+        const resync = (event.resyncs ?? 0) > 0 ? ` · сброс ${event.resyncs}` : '';
+        lines.push(`${icon('active')} События: ${transport} · ${stateLabel} · переподключений ${event.reconnects}${replay}${resync} · последнее ${last}${error}`);
+    }
+    if ((input.pollMs ?? 0) > 0) {
+        const pollLast = (input.pollLastAt ?? 0) > 0
+            ? `последний ${input.pollLastMs ?? 0}мс (${input.pollLastSessions ?? 0} сесс.) ${shortAgo(input.now, input.pollLastAt ?? 0)}`
+            : 'ещё не запускался';
+        lines.push(`${icon('timer')} Опрос: ${input.pollMs}мс · ${pollLast} · p95 ${input.pollP95Ms ?? 0}мс · ошибок ${input.pollErrors ?? 0}`);
+    }
+    if (input.watcher) {
+        const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : 'только опрос';
+        lines.push(`${icon('timer')} Наблюдатель: ${escapeHtml(input.watcher.mode)} · watch ${watch} · тик ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+    }
+    if (input.health) {
+        const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
+        lines.push(`${icon('active')} Health: ${input.health.ok ? 'ok' : 'ошибка'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (typeof input.watchedCount === 'number') {
+        lines.push(`${icon('queued')} Сессии ${input.activeCount ?? 0}/${input.watchedCount} активны · в очереди ${input.pendingEvents ?? 0} · в обработке ${input.inFlightEvents ?? 0}`);
     }
     lines.push(`${icon('toolbox')} Whisper: ${whisperLine} (${whisper?.threads ?? 0} потоков, ${whisper?.language ?? 'авто'})`);
     if (input.voice) {

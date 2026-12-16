@@ -79,6 +79,36 @@ describe('durevcode audit fixes', () => {
             }],
         };
         assert.equal(await agent.nativeSubagentRunning(stopped, row), false, 'a stop step ends the child');
+        const textOnly = {
+            readEvents: async () => [{
+                key: 't1',
+                event: { kind: 'text', text: 'finished long ago', time: old },
+            }],
+        };
+        assert.equal(await agent.nativeSubagentRunning(textOnly, row), false, 'a stale text event must not keep the child active');
+        const toolCalls = {
+            readEvents: async () => [{
+                key: 's2',
+                event: { kind: 'step', tokens: 1, cost: 0, finish: 'tool-calls', time: old },
+            }],
+        };
+        assert.equal(await agent.nativeSubagentRunning(toolCalls, row), false, 'a stale tool-calls step must not hold the parent');
+        const completedTool = {
+            readEvents: async () => [{
+                key: 'p2',
+                event: { kind: 'tool', tool: 'bash', status: 'completed', summary: 'jest', output: 'ok', time: old },
+            }],
+        };
+        assert.equal(await agent.nativeSubagentRunning(completedTool, row), false, 'a stale completed tool is not active');
+        const ancient = Date.now() - 3 * 60 * 60 * 1000;
+        const staleRow = { id: 'ses_child', parent_id: 'ses_parent', time_updated: ancient };
+        const stalePending = {
+            readEvents: async () => [{
+                key: 'p1',
+                event: { kind: 'tool', tool: 'bash', status: 'pending', summary: 'make rebuild', output: '', time: ancient },
+            }],
+        };
+        assert.equal(await agent.nativeSubagentRunning(stalePending, staleRow), false, 'a child stuck past the watchdog must release the parent');
     });
 
     test('markdownToTelegramHtml strips private-use placeholder injection', () => {

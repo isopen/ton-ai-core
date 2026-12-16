@@ -133,10 +133,36 @@ export interface StatusCardVoiceStats {
     at: number;
 }
 
+export interface StatusEventSourceView {
+    transport: string;
+    state: string;
+    reconnects: number;
+    replayedEvents?: number;
+    resyncs?: number;
+    serverEpoch?: string;
+    lastEventAt: number;
+    lastEventType: string;
+    lastError: string | null;
+    lastErrorAt: number;
+}
+
+export interface StatusWatcherView {
+    mode: string;
+    lastTickAt: number;
+    lastWatchAt: number;
+}
+
+export interface StatusHealthView {
+    ok: boolean;
+    at: number;
+    error: string | null;
+}
+
 export interface StatusCardInput {
     now: number;
     bootAt: number;
     rateLimitedUntil: number;
+    upstreamBackoffUntil?: number;
     opencodeBaseUrl: string;
     whisper: {
         enabled?: boolean;
@@ -158,6 +184,19 @@ export interface StatusCardInput {
     cost: number;
     snapshot: ContextSnapshot | null;
     contextLimit: number | null;
+    eventSource?: StatusEventSourceView | null;
+    pollMs?: number;
+    pollLastAt?: number;
+    pollLastMs?: number;
+    pollLastSessions?: number;
+    pollP95Ms?: number;
+    pollErrors?: number;
+    watchedCount?: number;
+    activeCount?: number;
+    pendingEvents?: number;
+    inFlightEvents?: number;
+    watcher?: StatusWatcherView | null;
+    health?: StatusHealthView | null;
 }
 
 export function settingRow(label: string, display: string): string {

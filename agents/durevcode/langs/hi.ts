@@ -193,7 +193,8 @@ export const SETTINGS_LABELS: Record<string, string> = {
     watchOnly: 'केवल निगरानी',
     leadMention: '@लेखक मेंशन',
     quoteReplies: 'उत्तर के कोट',
-    autoFinish: 'पूर्ण सूचनाएँ',
+    autoFinish: 'स्वचालित समाप्ति',
+    finishNotices: 'पूर्ण सूचनाएँ',
     answerFanout: 'साझा उत्तर',
     subagentUsers: 'सबएजेंट उपयोगकर्ता',
     newTopics: 'नए टॉपिक',
@@ -424,6 +425,47 @@ export function statusCardText(input: StatusCardInput): string {
     if (input.cost > 0) lines.push(`${icon('coin')} $${input.cost.toFixed(2)}`);
     if (input.now < input.rateLimitedUntil) {
         lines.push(`${icon('hourglass')} रेट लिमिट ${new Date(input.rateLimitedUntil).toLocaleTimeString('hi-IN')} तक`);
+    }
+    if ((input.upstreamBackoffUntil ?? 0) > input.now) {
+        lines.push(`${icon('hourglass')} अपस्ट्रीम बैकऑफ ${new Date(input.upstreamBackoffUntil ?? 0).toLocaleTimeString('hi-IN')} तक`);
+    }
+    const event = input.eventSource;
+    if (event) {
+        const transport = event.transport === 'sse' ? 'SSE' : event.transport === 'push' ? 'push' : 'बंद';
+        const stateMap: Record<string, string> = {
+            connecting: 'कनेक्ट हो रहा है',
+            connected: 'कनेक्टेड',
+            reconnecting: 'रीकनेक्ट हो रहा है',
+            disabled: 'बंद',
+            stopped: 'रुका',
+        };
+        const stateLabel = stateMap[event.state] ?? event.state;
+        const last = event.lastEventAt > 0
+            ? `${event.lastEventType || 'इवेंट'} ${shortAgo(input.now, event.lastEventAt)}`
+            : 'अभी कोई इवेंट नहीं';
+        const error = event.lastError && (event.state === 'reconnecting' || event.state === 'disabled')
+            ? ` · त्रुटि: ${escapeHtml(event.lastError)}`
+            : '';
+        const replay = (event.replayedEvents ?? 0) > 0 ? ` · रीप्ले ${event.replayedEvents}` : '';
+        const resync = (event.resyncs ?? 0) > 0 ? ` · रीसिंक ${event.resyncs}` : '';
+        lines.push(`${icon('active')} इवेंट: ${transport} · ${stateLabel} · रीकनेक्ट ${event.reconnects}${replay}${resync} · पिछला ${last}${error}`);
+    }
+    if ((input.pollMs ?? 0) > 0) {
+        const pollLast = (input.pollLastAt ?? 0) > 0
+            ? `पिछला ${input.pollLastMs ?? 0}ms (${input.pollLastSessions ?? 0} सेशन) ${shortAgo(input.now, input.pollLastAt ?? 0)}`
+            : 'अभी चला नहीं';
+        lines.push(`${icon('timer')} पोल: ${input.pollMs}ms · ${pollLast} · p95 ${input.pollP95Ms ?? 0}ms · त्रुटियाँ ${input.pollErrors ?? 0}`);
+    }
+    if (input.watcher) {
+        const watch = input.watcher.lastWatchAt > 0 ? shortAgo(input.now, input.watcher.lastWatchAt) : 'केवल पोल';
+        lines.push(`${icon('timer')} वॉचर: ${escapeHtml(input.watcher.mode)} · watch ${watch} · टिक ${shortAgo(input.now, input.watcher.lastTickAt)}`);
+    }
+    if (input.health) {
+        const err = input.health.error ? ` · ${escapeHtml(input.health.error)}` : '';
+        lines.push(`${icon('active')} हेल्थ: ${input.health.ok ? 'ठीक' : 'विफल'} · ${shortAgo(input.now, input.health.at)}${err}`);
+    }
+    if (typeof input.watchedCount === 'number') {
+        lines.push(`${icon('queued')} सेशन ${input.activeCount ?? 0}/${input.watchedCount} सक्रिय · लंबित ${input.pendingEvents ?? 0} · प्रोसेस में ${input.inFlightEvents ?? 0}`);
     }
     lines.push(`${icon('toolbox')} Whisper: ${whisperLine} (${whisper?.threads ?? 0} थ्रेड, ${whisper?.language ?? 'स्वतः'})`);
     if (input.voice) {

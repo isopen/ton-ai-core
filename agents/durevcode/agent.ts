@@ -3,6 +3,59 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, promises as fsPr
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { ChatMutationClass, ChatPacerOptions, ChatPacerPriority, TelegramChatPacer, TelegramRateGovernor } from './governor';
+import { SSE_RECONCILE_MULTIPLIER, WAKE_DEBOUNCE_MS, pendingWakeDelayMs, sessionPollDelayMs } from './poll-scheduler';
+import { ENGINE_RESYNC_EVENT } from './engine-sse';
+import { openEngineEventSource, type EngineEventState, type EngineEventSubscription } from './engine-event-source';
+import { CORE_GATED_PERMISSION_NAMES, gatedPermissionRules } from './permission-policy';
+import {
+    backoffGateError,
+    errorText,
+    eventSignature,
+    getRetryAfterSec,
+    hasMediaMessage,
+    hasSessionWork,
+    hasUnfinishedLiveTool,
+    instantResolveQuestion,
+    isAbnormalStepFinish,
+    isAbortedServerError,
+    isAmbiguousDeliveryError,
+    isBackoffGateSignal,
+    isFileModifyingTool,
+    isMessageGoneError,
+    isMessageNotModifiedError,
+    isPermanentPromptError,
+    isPinRightsError,
+    isRateLimitError,
+    isReplyGoneError,
+    isStaleEmptyWatch,
+    isSubagentSession,
+    isThreadClosedError,
+    isThreadGoneError,
+    isTopicNotModifiedError,
+    isUpstreamServerError,
+    isUserActiveWatch,
+    normalizeEventSignature,
+    questionDoneRow,
+    questionPicksComplete,
+    rankSessionIds,
+    reasoningEventSeq,
+    selectSessionIds,
+    serverErrorIsDuplicate,
+    serverErrorText,
+    serverEventAssistantMessageId,
+    serverEventError,
+    serverEventSessionId,
+    serverPartToRadarEvent,
+    signatureHash,
+    stepFinishText,
+    tagFromTopicName,
+    unwrapServerPartEvent,
+    withCaption,
+    LIVE_TOOL_ABANDON_MS,
+    SERVER_PART_UPDATED_EVENT,
+    SERVER_PART_UPDATED_SYNC_EVENT,
+} from './session-projection';
+export * from './session-projection';
 import { DUREV_SEARCH_ENDPOINTS } from './search-endpoints';
 import { BaseAgent, AgentConfig } from '@ton-ai/core';
 import { TelegramBotPlugin, TelegramBotConfig, Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, SendMessageParams, EditMessageTextParams, EditMessageReplyMarkupParams, PinChatMessageParams, EditForumTopicParams, PollAnswer } from '@ton-ai/telegram-bot-api';
@@ -100,6 +153,14 @@ export function botLangOf(): string {
 }
 
 const LANG_DIRECTIVES: string[] = [enPack, ruPack, zhPack, hiPack].map((pack) => pack.promptLangDirective());
+const HANDOFF_BLOCK_RE = /\n?\[durevcode-handoff[^\]]*\]\n[\s\S]*?\n\[\/durevcode-handoff\]\n?/g;
+const HANDOFF_MAX_CHARS = 6000;
+const HANDOFF_MAX_ENTRIES = 40;
+const HANDOFF_ENTRY_CHARS = 500;
+
+export function stripEngineHandoff(text: string): string {
+    return text.replace(HANDOFF_BLOCK_RE, '').trim();
+}
 
 export function stripPromptDirectiveEcho(text: string): string {
     let out = text.trimEnd().replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '');
@@ -170,77 +231,11 @@ function normalizeEngineProvider(value: unknown): DurevengineProvider | undefine
     return isEngineProvider(value) ? value : undefined;
 }
 
-export function selectSessionIds(
-    explicitIds: string[],
-    latestIds: string[],
-    maxSessions: number,
-): string[] {
-    const explicit = [...new Set(explicitIds.map((id) => id.trim()).filter((id) => id.length > 0))];
-    if (explicit.length > 0) return explicit;
-    return latestIds.slice(0, Math.max(0, maxSessions));
-}
-
-export function hasSessionWork(session: SessionRow): boolean {
-    if (session.tokens_input + session.tokens_output + session.tokens_reasoning > 0) return true;
-    return session.time_updated !== session.time_created;
-}
-
 function variantForModel(model: ModelApiInfo, current: string): string {
     const available = modelVariantIds(model);
     if (available.length === 0) return '';
     if (current && available.includes(current)) return current;
     return '';
-}
-
-export function isSubagentSession(session: SessionRow): boolean {
-    return typeof session.parent_id === 'string' && session.parent_id.length > 0;
-}
-
-export function tagFromTopicName(name: string): string | null {
-    const cleaned = (name || '').replace(/\s+/g, ' ').trim();
-    const idx = cleaned.lastIndexOf(' · ');
-    if (idx < 0) return null;
-    const tag = cleaned.slice(idx + 3).trim();
-    return /^[A-Za-z0-9]{4,12}$/.test(tag) ? tag : null;
-}
-
-export function rankSessionIds(sessions: SessionRow[], maxSessions: number): string[] {
-    return sessions
-        .filter((session) => !isSubagentSession(session))
-        .filter(hasSessionWork)
-        .slice(0, Math.max(0, maxSessions))
-        .map((s) => s.id);
-}
-
-export function isStaleEmptyWatch(
-    state: Pick<WatchedSession, 'toolCalls' | 'lastText' | 'promptQueue' | 'startedAt'>,
-    now: number,
-): boolean {
-    if (state.toolCalls > 0) return false;
-    if (state.lastText !== '') return false;
-    if (state.promptQueue.length > 0) return false;
-    return now - state.startedAt >= EMPTY_SESSION_GRACE_MS;
-}
-
-export function isUserActiveWatch(
-    state: Pick<WatchedSession, 'finalizedAt' | 'lastPromptAt'>,
-    now: number,
-): boolean {
-    if (state.finalizedAt !== 0 && now - state.finalizedAt < FINALIZED_GRACE_MS) return true;
-    if (state.lastPromptAt !== 0 && now - state.lastPromptAt < USER_ACTIVE_MS) return true;
-    return false;
-}
-
-export function instantResolveQuestion(questions: QuestionRequest['questions']): boolean {
-    return questions.length === 1 && !questions[0].multiple;
-}
-
-export function questionDoneRow(questions: QuestionRequest['questions']): boolean {
-    return questions.some((item) => item.multiple) || questions.length > 1;
-}
-
-export function questionPicksComplete(picks: string[][]): boolean {
-    return picks.every((picked) => picked.length > 0);
 }
 
 const EVENT_THROTTLE_MS = 3000;
@@ -261,12 +256,9 @@ const THINKING_TYPE_SPEED_CPS = 16;
 const THINKING_TYPE_STEP_HEADROOM = 1.15;
 const THINKING_CATCHUP_CHARS = 800;
 const SLOW_TICK_MS = 3000;
-const SESSION_TICK_BATCH_TIMEOUT_MS = 15000;
 const SESSION_TICK_TIMEOUT_MS = 120000;
 const WORKING_RECENCY_MS = 15000;
 const PROMPT_LAND_GRACE_MS = 90000;
-const USER_ACTIVE_MS = 300000;
-const FINALIZED_GRACE_MS = 120000;
 const STOP_QUIET_MS = 10000;
 const STOP_DEDUP_MS = 30 * 60_000;
 const FINISH_DEDUP_MS = 15 * 1000;
@@ -281,7 +273,6 @@ const ENGINE_RATE_SCOPES: ReadonlySet<string> = new Set(['prompt-send', 'model-s
 const TYPING_COOLDOWN_MS = 4000;
 const TYPING_TICK_MS = 4000;
 const TYPING_BUDGET_PER_MIN = 14;
-const LIVE_TOOL_ABANDON_MS = 30 * 60 * 1000;
 const UPSTREAM_BACKOFF_MAX_MS = 60000;
 const DELIVERY_DEDUP_MS = 45000;
 const DELIVERY_DEDUP_KEEP = 8;
@@ -300,7 +291,6 @@ const AUTO_PICK_WINDOW_MULT = 5;
 const BOUND_REVIEW_MULT = 3;
 const BOUND_VERIFY_TTL_MS = 10 * 60 * 1000;
 const BOUND_VERIFY_CACHE_CAP = 64;
-const EMPTY_SESSION_GRACE_MS = 10 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const CONFIRM_TIMEOUT_MS = 20000;
 const SERVER_ERROR_DEDUP_MS = 60000;
@@ -316,8 +306,6 @@ const SERVER_ERROR_EVENTS = new Set([
     SERVER_STEP_FAILED_EVENT_V2,
     SERVER_EXECUTION_FAILED_EVENT_V2,
 ]);
-const SERVER_PART_UPDATED_EVENT = 'message.part.updated';
-const SERVER_PART_UPDATED_SYNC_EVENT = 'message.part.updated.1';
 const SERVER_REASONING_DELTA_EVENT = 'session.reasoning.delta';
 const SERVER_REASONING_STARTED_EVENT = 'session.reasoning.started';
 const MAX_QUEUED_PROMPTS = 5;
@@ -348,24 +336,11 @@ const PROMPT_TRACK_TTL_MS = 30 * 60_000;
 
 const PERSISTED_SAVE_COALESCE_MS = 1500;
 
-const FILE_MODIFYING_PERMISSIONS = new Set(['edit', 'write']);
-
-export function isFileModifyingTool(action: string): boolean {
-    return FILE_MODIFYING_PERMISSIONS.has(action.trim().toLowerCase());
-}
-
 const PROVIDER_PAGE_SIZE = 20;
 const MODEL_PAGE_SIZE = 19;
 const ENGINE_MENU_MODEL_PAGE = 8;
 const ENGINE_SWITCH_DEBOUNCE_MS = 350;
 
-const DUREVCODE_GATED_PERMISSIONS: SessionPermissionRule[] = [
-    { permission: 'edit', pattern: '*', action: 'ask' },
-    { permission: 'external_directory', pattern: '*', action: 'ask' },
-    { permission: 'bash', pattern: '*', action: 'ask' },
-    { permission: 'webfetch', pattern: '*', action: 'ask' },
-];
-const GATED_PERMISSION_CORE = new Set(['edit', 'external_directory', 'bash']);
 const GATED_PERMISSION_TTL_MS = 30 * 60 * 1000;
 const THREAD_RETRY_MS = 60 * 1000;
 const THREAD_NOTICE_MS = 60 * 60 * 1000;
@@ -432,6 +407,7 @@ const SETTINGS_DEFS: SettingDef[] = [
     { key: 'leadMention', bool: true },
     { key: 'quoteReplies', bool: true },
     { key: 'autoFinish', bool: true },
+    { key: 'finishNotices', bool: true },
     { key: 'answerFanout', bool: true },
     { key: 'subagentUsers', bool: true },
     { key: 'newTopics', bool: true },
@@ -469,49 +445,11 @@ const INBOX_DIR = 'tmp/.durevcode-inbox';
 const INBOX_MAX_FILES = 200;
 const INBOX_MAX_BYTES = 512 * 1024 * 1024;
 
-export function hasMediaMessage(message: Message): boolean {
-    return Boolean(
-        message.document ||
-        (message.photo && message.photo.length > 0) ||
-        message.voice ||
-        message.video ||
-        message.video_note ||
-        message.audio ||
-        message.animation ||
-        message.sticker,
-    );
-}
-
 function sanitizeInboxName(raw: string, fallback: string): string {
     const base = basename(String(raw || '')).replace(/^[.]+/, '');
     const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_+/g, '_').slice(0, 100);
     const name = cleaned.replace(/^[._-]+|[._-]+$/g, '') || fallback;
     return name.includes('.') ? name : `${name}.bin`;
-}
-
-export function isMessageNotModifiedError(error: unknown): boolean {
-    return error instanceof Error && error.message.includes('message is not modified');
-}
-
-export function errorText(error: unknown): unknown {
-    if (error instanceof Error) return error.message;
-    return error;
-}
-
-export function withCaption(caption: string, body: string): string {
-    return caption ? `${caption}\n\n${body}` : body;
-}
-
-export function isThreadClosedError(error: unknown): boolean {
-    return error instanceof Error && /TOPIC_CLOSED|topic closed|thread is closed/i.test(error.message);
-}
-
-export function isThreadGoneError(error: unknown): boolean {
-    if (isThreadClosedError(error)) return false;
-    return (
-        error instanceof Error &&
-        /message thread (not found|does not exist|deleted|invalid)|TOPIC_DELETED|TOPIC_ID_INVALID|thread deleted/i.test(error.message)
-    );
 }
 
 function providerCallbackToken(id: string): string {
@@ -525,10 +463,6 @@ function providerCallbackId(token: string): string | null {
     } catch {
         return null;
     }
-}
-
-export function isReplyGoneError(error: unknown): boolean {
-    return String(errorText(error)).includes('message to be replied not found');
 }
 
 function isStoredRadarEvent(value: unknown): value is RadarEvent {
@@ -554,15 +488,6 @@ function isStoredRadarEvent(value: unknown): value is RadarEvent {
         return Array.isArray(event.files) && event.files.every((file) => typeof file === 'string');
     }
     return false;
-}
-
-export function hasUnfinishedLiveTool(
-    state: Pick<WatchedSession, 'liveTool'>,
-    now: number,
-): boolean {
-    const live = state.liveTool;
-    if (!live || live.done) return false;
-    return now - live.startedAt < LIVE_TOOL_ABANDON_MS;
 }
 
 function legacyDeliverySignature(text: string): string {
@@ -596,206 +521,6 @@ function optionalPositiveInt(raw: string | undefined, fallback: number): number 
     if (raw === undefined) return fallback;
     const parsed = Number.parseInt(raw.trim(), 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function isAmbiguousDeliveryError(error: unknown): boolean {
-    if (!error) return false;
-    const name = (error as { name?: unknown }).name;
-    if (name === 'TimeoutError' || name === 'AbortError') return true;
-    return /\b50[0-4]\b|bad gateway|gateway timeout|timed out|timeout/i.test(String(errorText(error)));
-}
-
-export function isUpstreamServerError(error: unknown): boolean {
-    if (!error) return false;
-    const code = (error as { errorCode?: unknown }).errorCode;
-    if (typeof code === 'number' && code >= 500) return true;
-    const message = error instanceof Error ? error.message : String(error);
-    return /bad gateway|gateway timeout|service unavailable|internal server error|socket hang up|fetch failed|econnreset|upstream backoff active/i.test(message);
-}
-
-export function backoffGateError(message: string): Error & { gate?: boolean } {
-    const error: Error & { gate?: boolean } = new Error(message);
-    error.gate = true;
-    return error;
-}
-
-export function isBackoffGateSignal(error: unknown): boolean {
-    return error instanceof Error && (error as { gate?: boolean }).gate === true;
-}
-
-export function isTopicNotModifiedError(error: unknown): boolean {
-    return error instanceof Error && /TOPIC_NOT_MODIFIED|topic (is )?not modified/i.test(error.message);
-}
-
-export function isRateLimitError(error: unknown): boolean {
-    return error instanceof Error && /too many requests|retry after|flood/i.test(error.message);
-}
-
-export function isMessageGoneError(error: unknown): boolean {
-    return (
-        error instanceof Error &&
-        /message (to edit |to delete |to pin )?not found|message_id_invalid|message can't be edited|message is deleted/i.test(
-            error.message,
-        )
-    );
-}
-
-export function isPinRightsError(error: unknown): boolean {
-    return (
-        error instanceof Error &&
-        /not enough rights|need administrator|chat_admin_required|bot_not_admin|bot is not an admin/i.test(error.message)
-    );
-}
-
-export function getRetryAfterSec(error: unknown): number | null {
-    if (error instanceof Error) {
-        const structured = (error as { retryAfterSec?: unknown }).retryAfterSec;
-        if (typeof structured === 'number' && Number.isFinite(structured)) {
-            return Math.max(0, Math.floor(structured));
-        }
-        const match = error.message.match(/retry after (\d+)/i);
-        if (match) {
-            const parsed = Number.parseInt(match[1], 10);
-            if (Number.isFinite(parsed)) return Math.max(0, parsed);
-        }
-    }
-    return null;
-}
-
-export function isPermanentPromptError(error: unknown): boolean {
-    const status = (error as { status?: unknown })?.status;
-    if (typeof status === 'number' && (status === 400 || status === 401 || status === 403 || status === 404)) {
-        return true;
-    }
-    return (
-        error instanceof Error &&
-        /session (not found|is gone|does not exist)|message_id_invalid/i.test(error.message)
-    );
-}
-
-export function serverErrorText(error: unknown): string {
-    if (typeof error === 'string') return error.trim();
-    if (!error || typeof error !== 'object' || Array.isArray(error)) return '';
-    const record = error as Record<string, unknown>;
-    const data = record.data;
-    if (data && typeof data === 'object' && !Array.isArray(data)) {
-        const nested = (data as Record<string, unknown>).message;
-        if (typeof nested === 'string' && nested.trim()) return nested.trim();
-    }
-    const message = record.message;
-    if (typeof message === 'string' && message.trim()) return message.trim();
-    const name = record.name;
-    if (typeof name === 'string' && name.trim()) return name.trim();
-    return '';
-}
-
-export function isAbortedServerError(error: unknown): boolean {
-    if (!error || typeof error !== 'object' || Array.isArray(error)) return false;
-    const record = error as Record<string, unknown>;
-    return record.name === 'MessageAbortedError' || record.type === 'aborted';
-}
-
-export function unwrapServerPartEvent(event: OpencodeServerEvent): { sessionID: string; part: unknown } | null {
-    if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
-    const record = event as unknown as Record<string, unknown>;
-    if (record.type === 'sync') {
-        const sync = record.syncEvent as Record<string, unknown> | undefined;
-        if (!sync || sync.type !== SERVER_PART_UPDATED_SYNC_EVENT) return null;
-        const data = sync.data as Record<string, unknown> | undefined;
-        const sessionID = data?.sessionID;
-        const part = data?.part;
-        if (typeof sessionID !== 'string' || !part || typeof part !== 'object' || Array.isArray(part)) return null;
-        return { sessionID, part };
-    }
-    if (record.type !== SERVER_PART_UPDATED_EVENT) return null;
-    const properties = record.properties as Record<string, unknown> | undefined;
-    const sessionID = properties?.sessionID;
-    const part = properties?.part;
-    if (typeof sessionID !== 'string' || !part || typeof part !== 'object' || Array.isArray(part)) return null;
-    return { sessionID, part };
-}
-
-export function serverEventSessionId(event: OpencodeServerEvent): string | null {
-    const candidates = [event?.properties?.sessionID, event?.sessionID, event?.data?.sessionID];
-    for (const candidate of candidates) {
-        if (typeof candidate === 'string' && candidate.length > 0) return candidate;
-    }
-    return null;
-}
-
-export function serverEventError(event: OpencodeServerEvent): OpencodeServerError | string | undefined {
-    const candidates = [event?.properties?.error, event?.error, event?.data?.error];
-    for (const candidate of candidates) {
-        if (candidate !== undefined && candidate !== null) return candidate;
-    }
-    return undefined;
-}
-
-export function serverEventAssistantMessageId(event: OpencodeServerEvent): string | null {
-    const data = event?.data as Record<string, unknown> | undefined;
-    const properties = event?.properties as Record<string, unknown> | undefined;
-    const candidates = [data?.assistantMessageID, properties?.assistantMessageID, (event as unknown as Record<string, unknown>)?.assistantMessageID];
-    for (const candidate of candidates) {
-        if (typeof candidate === 'string' && candidate.length > 0) return candidate;
-    }
-    return null;
-}
-
-export function serverErrorIsDuplicate(
-    state: { serverErrorText: string | null; serverErrorAt: number; serverErrorMsgId: string | null },
-    text: string,
-    messageId: string | null,
-    now: number,
-    windowMs: number,
-): boolean {
-    if (state.serverErrorText !== text || now - state.serverErrorAt >= windowMs) return false;
-    return messageId === null || state.serverErrorMsgId === null || messageId === state.serverErrorMsgId;
-}
-
-const NORMAL_STEP_FINISHES = new Set(['stop', 'tool-calls']);
-
-export function isAbnormalStepFinish(finish: string): boolean {
-    return !NORMAL_STEP_FINISHES.has(finish.trim().toLowerCase());
-}
-
-export function stepFinishText(finish: string): string {
-    if (finish === 'length' || finish === 'max_tokens') return 'output limit reached';
-    if (finish === 'max-turns') return 'turn limit reached';
-    if (finish === 'refusal') return 'model refused';
-    if (finish === 'error') return 'model error';
-    return `stop reason: ${truncate(finish, 40)}`;
-}
-
-export function signatureHash(text: string): string {
-    return createHash('sha256').update(text).digest('hex').slice(0, 32);
-}
-
-export function normalizeEventSignature(value: string): string {
-    return /^[0-9a-f]{32}$/.test(value) ? value : signatureHash(value);
-}
-
-export function reasoningEventSeq(key: string): number | null {
-    const match = /^ev_\d+_(\d+)$/.exec(key);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isSafeInteger(value) ? value : null;
-}
-
-export function eventSignature(event: RadarEvent): string {
-    switch (event.kind) {
-        case 'text':
-            return signatureHash(`text:${event.text}`);
-        case 'user':
-            return signatureHash(`user:${event.text}`);
-        case 'tool':
-            return signatureHash(`tool:${event.tool}|${event.status}|${event.summary}|${event.output}`);
-        case 'files':
-            return signatureHash(`files:${event.files.join('\n')}`);
-        case 'reasoning':
-            return signatureHash(`reasoning:${event.text}`);
-        case 'step':
-            return signatureHash(`step:${event.tokens}|${event.cost}|${event.finish}`);
-    }
 }
 
 const BENCH_PROGRESS_READ_MS = 1000;
@@ -860,6 +585,8 @@ export interface PersistedSession {
     promptLane?: Array<{ replyTo: number | null; mention: string; uid?: number; chatId?: number }>;
     confirming?: { messageId: string; text: string; since: number; notified: boolean; lane?: PromptAttribution; key?: string; at?: number };
     questMsgs?: Array<{ msgId: number; reqId: string; questions?: string[]; pollId?: string; pollLabels?: string[]; finToken?: string; pollMultiple?: boolean; authorUid?: number; votersTracked?: boolean; voters?: Array<[number, number[]]>; votes?: number[] }>;
+    handoff?: string;
+    handoffFrom?: DurevengineKind;
 }
 
 const PERSISTED_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -905,6 +632,7 @@ export interface DurevcodeWatchConfig {
     nativeQuestions?: boolean;
     subagentUsers?: boolean;
     perTopicEngine?: boolean;
+    engineHandoff?: boolean;
     lang?: 'en' | 'ru' | 'zh' | 'hi';
     chatLang?: 'bot' | 'en' | 'ru' | 'zh' | 'hi';
     whipSticker?: string;
@@ -917,6 +645,7 @@ export interface DurevcodeWatchConfig {
     autoContinueSec?: number;
     autoContinueMax?: number;
     autoFinish?: boolean;
+    finishNotices?: boolean;
     deleteOnTopicGone?: boolean;
     watchOnly?: boolean;
     twoColumns?: boolean;
@@ -1048,10 +777,12 @@ interface WatchedSession {
     replayFloorAt: number;
     replayFloorSealed: boolean;
     lastEventAt: number;
+    lastReconciliationAt: number;
     nativeActive: boolean;
     nativeActiveAt: number;
     lastPromptAt: number;
     finalizedAt: number;
+    nextPollAt: number;
     lastContextRendered: string;
     lastContextStamp: string;
     lastContextEditAt: number;
@@ -1065,6 +796,8 @@ interface WatchedSession {
     limitRetryAt: number;
     pending: RadarEvent[];
     pendingKeys: Map<string, number>;
+    engineHandoff: string | null;
+    engineHandoffFrom: DurevengineKind | null;
     liveTool: { key: string; messageId: number | null; event: RadarEvent; done: boolean; lastText: string; lastEditAt: number; startedAt: number; failCount: number; progressText?: string; progressKey?: string; progressAt?: number; progressDirty?: boolean; contentDirty?: boolean; lastContentSig?: string; posting?: boolean } | null;
     liveCandidates: Map<string, { event: Extract<RadarEvent, { kind: 'tool' }>; at: number }>;
     pendingTodos: boolean;
@@ -1124,6 +857,7 @@ interface WatchedSession {
     stopping: boolean;
     lastStopMsgAt: number;
     lastFinishMsgAt: number;
+    lastFinishNoticeTurn: number;
     priorityReplies: Array<{ text: string; markup: InlineKeyboardMarkup | null }>;
     confirming: { messageId: string; text: string; since: number; notified: boolean; lane?: PromptAttribution; key?: string; at?: number } | null;
     promptNextAttemptAt: number;
@@ -1138,6 +872,8 @@ interface WatchedSession {
     lastNudgeAt: number;
     whipArmedAt: number;
     turnComplete: boolean;
+    turnFinishedAt: number;
+    lastAutoFinishBlock: string;
     lastStepErrorAt: number;
     lastStepNoticeAt: number;
     stoppedByUser: boolean;
@@ -1242,12 +978,26 @@ export class DurevcodeAgent extends BaseAgent {
     private serverOutageNoticed: boolean = false;
     private storeOutageNoticed: boolean = false;
     private pollInFlight: boolean = false;
+    private pollRuns: number = 0;
+    private pollLastAt: number = 0;
+    private pollLastMs: number = 0;
+    private pollLastSessions: number = 0;
+    private wakeTimers = new Map<string, NodeJS.Timeout>();
+    private liveWakeTimers = new Map<string, NodeJS.Timeout>();
+    private maintenanceInFlight = new Map<string, Promise<void>>();
+    private backgroundTasks = new Set<Promise<void>>();
+    private serverEventChains = new Map<string, Promise<void>>();
     private inboundSub: string | null = null;
     private callbackSub: string | null = null;
     private pollSub: string | null = null;
     private pollAnswerSub: string | null = null;
     private inboundChains = new Map<string, Promise<void>>();
     private eventUnsubs: Array<() => void> = [];
+    private eventSources = new Map<DurevengineKind, EngineEventSubscription>();
+    private reconcileTimers = new Map<DurevengineKind, NodeJS.Timeout>();
+    private pollDurations: number[] = [];
+    private pollErrorCount = 0;
+    private engineHealth = new Map<DurevengineKind, { ok: boolean; at: number; error: string | null }>();
     private callbackInFlight = new Set<Promise<void>>();
     private serverEventInFlight = new Set<Promise<void>>();
     private pollAnswerInFlight = new Set<Promise<void>>();
@@ -1344,7 +1094,9 @@ export class DurevcodeAgent extends BaseAgent {
     private isSelfSubmitted(sessionId: string, text: string, now: number): boolean {
         const fresh = this.submittedPrompts.filter((entry) => now - entry.at < SUBMITTED_WINDOW_MS);
         if (fresh.length !== this.submittedPrompts.length) this.submittedPrompts = fresh;
-        return fresh.some((entry) => entry.session === sessionId && (entry.text === text || stripPromptDirectiveEcho(text) === entry.text));
+        return fresh.some((entry) =>
+            entry.session === sessionId
+            && (entry.text === text || stripPromptDirectiveEcho(stripEngineHandoff(text)) === entry.text));
     }
 
     constructor(config: DurevcodeConfig) {
@@ -1517,6 +1269,10 @@ export class DurevcodeAgent extends BaseAgent {
             allowedTools: configured.allowedTools
                 || process.env.DUREVCODE_CLAUDECODE_ALLOWED_TOOLS
                 || 'Read,Write,Edit,Glob,Grep,Bash,Skill',
+            disallowedTools: configured.disallowedTools
+                || process.env.DUREVCODE_CLAUDECODE_DISALLOWED_TOOLS
+                || undefined,
+            secretGuard: configured.secretGuard ?? (process.env.DUREVCODE_CLAUDECODE_SECRET_GUARD !== '0'),
             timeoutMs: configured.timeoutMs
                 ?? this.config.engineTimeoutMs
                 ?? this.numericEnv('DUREVCODE_CLAUDECODE_TIMEOUT_MS', 300000, 1000, 1800000),
@@ -2241,6 +1997,14 @@ export class DurevcodeAgent extends BaseAgent {
         this.sessionTickStuck.clear();
         this.sessionTickAt.clear();
         this.sessionTickSeq.clear();
+        this.serverEventChains.clear();
+        this.eventSources.clear();
+        for (const timer of this.wakeTimers.values()) clearTimeout(timer);
+        this.wakeTimers.clear();
+        for (const timer of this.liveWakeTimers.values()) clearTimeout(timer);
+        this.liveWakeTimers.clear();
+        for (const timer of this.reconcileTimers.values()) clearTimeout(timer);
+        this.reconcileTimers.clear();
         this.gatedPermissionsAt.clear();
         this.interactiveThreads.clear();
         this.boundVerifyCache.clear();
@@ -2428,6 +2192,13 @@ export class DurevcodeAgent extends BaseAgent {
                 || state.thinkingActive
                 || this.isTurnStreaming(state));
             if (busy) throw new Error('engine switch blocked: a turn is still running');
+            const handoffs = await this.collectEngineHandoffs(previousEngine);
+            for (const [id, handoff] of handoffs) {
+                const entry = this.persisted[id];
+                if (!entry) continue;
+                entry.handoff = handoff.text;
+                entry.handoffFrom = handoff.from;
+            }
             this.resetEngineRuntimeState({ invalidatePersisted: true, previousEngineKey });
         }
         const now = Date.now();
@@ -2461,9 +2232,37 @@ export class DurevcodeAgent extends BaseAgent {
         this.setSessionRows(target, this.mergeSessionRows(targetListed ?? [], rows.filter((row) => carried.has(row.id))));
     }
 
+    private eventStreamHealthyFor(state: WatchedSession): boolean {
+        const status = this.eventSources.get(this.engineKindOf(state))?.status();
+        return status?.transport === 'sse' && status.state === 'connected';
+    }
+
+    private sessionPollDelay(state: WatchedSession): number {
+        return sessionPollDelayMs(state, this.config.durevcode.pollMs, {
+            eventStreamConnected: this.eventStreamHealthyFor(state),
+        });
+    }
+
+    private requestEngineReconciliation(kind: DurevengineKind): void {
+        if (this.agentStopping) return;
+        for (const state of this.watched.values()) {
+            if (this.engineKindOf(state) !== kind) continue;
+            state.nextPollAt = 0;
+        }
+        if (this.reconcileTimers.has(kind)) return;
+        const timer = setTimeout(() => {
+            this.reconcileTimers.delete(kind);
+            if (this.agentStopping) return;
+            void this.pollSchedule().catch((error) => console.error('Durevcode reconcile poll failed:', error));
+        }, 25);
+        timer.unref?.();
+        this.reconcileTimers.set(kind, timer);
+    }
+
     private bindEngineEvents(): void {
         for (const unsub of this.eventUnsubs) unsub();
         this.eventUnsubs = [];
+        this.eventSources.clear();
         const kinds = this.perTopicEngineEnabled() ? this.perTopicEngineKinds() : [this.activeEngine];
         for (const kind of kinds) {
             let engine: OpencodePlugin | null = null;
@@ -2472,22 +2271,69 @@ export class DurevcodeAgent extends BaseAgent {
             } catch (error) {
                 console.error('Durevcode engine event binding failed:', errorText(error));
             }
-            if (!engine || typeof engine.subscribeEvents !== 'function') continue;
+            if (!engine) continue;
+            const source = engine;
             const epoch = this.engineEpoch;
-            const unsub = engine.subscribeEvents((event) => {
+            const handleEvent = (event: OpencodeServerEvent): void => {
                 if (this.engineEpoch !== epoch || this.agentStopping) return;
+                if (event.type === ENGINE_RESYNC_EVENT) {
+                    this.requestEngineReconciliation(kind);
+                    return;
+                }
                 const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
                 if (!telegram) return;
-                const task = this.handleServerEvent(telegram, event)
-                    .catch((error) => console.error('Durevcode server event failed:', error));
-                this.serverEventInFlight.add(task);
-                void task.then(
-                    () => this.serverEventInFlight.delete(task),
-                    () => this.serverEventInFlight.delete(task),
-                );
+                this.queueServerEvent(telegram, epoch, event);
+                this.wakeSessionForEvent(event);
+            };
+            let reportedAt = 0;
+            const subscription = openEngineEventSource(source, {
+                onEvent: handleEvent,
+                onStatusChange: (status, previousState: EngineEventState) => {
+                    if (this.engineEpoch !== epoch || this.agentStopping) return;
+                    if (status.state === 'reconnecting'
+                        || (status.state === 'connected' && previousState === 'reconnecting')) {
+                        this.requestEngineReconciliation(kind);
+                    }
+                },
+                onError: (error) => {
+                    const now = Date.now();
+                    if (now - reportedAt < 30000) return;
+                    reportedAt = now;
+                    console.debug(
+                        'Durevcode engine event source unavailable, polling stays active:',
+                        errorText(error),
+                    );
+                },
             });
-            this.eventUnsubs.push(unsub);
+            this.eventSources.set(kind, subscription);
+            this.eventUnsubs.push(subscription.close);
         }
+    }
+
+    private queueServerEvent(telegram: TelegramBotPlugin, epoch: number, event: OpencodeServerEvent): void {
+        const sessionId = serverEventSessionId(event);
+        const deliver = (): Promise<void> => {
+            if (this.engineEpoch !== epoch || this.agentStopping) return Promise.resolve();
+            return this.handleServerEvent(telegram, event);
+        };
+        let task: Promise<void>;
+        if (sessionId) {
+            const previous = this.serverEventChains.get(sessionId) ?? Promise.resolve();
+            task = previous.then(deliver)
+                .catch((error) => console.error('Durevcode server event failed:', error));
+            this.serverEventChains.set(sessionId, task);
+            void task.then(() => {
+                if (this.serverEventChains.get(sessionId) === task) this.serverEventChains.delete(sessionId);
+            });
+        } else {
+            task = deliver()
+                .catch((error) => console.error('Durevcode server event failed:', error));
+        }
+        this.serverEventInFlight.add(task);
+        const cleanup = (): void => {
+            this.serverEventInFlight.delete(task);
+        };
+        void task.then(cleanup, cleanup);
     }
 
     private async switchEngine(
@@ -2827,6 +2673,14 @@ export class DurevcodeAgent extends BaseAgent {
             await note(pack.ENGINE_NOT_READY);
             return false;
         }
+        const oldId = state.session.id;
+        const oldEngine = state.engine;
+        let handoff: { from: DurevengineKind; text: string } | null = null;
+        if (this.config.durevcode.engineHandoff !== false) {
+            const oldPlugin = this.engineOrNull({ engine: oldEngine });
+            const handoffText = await this.collectEngineHandoff(oldPlugin, oldId, oldEngine);
+            if (handoffText) handoff = { from: oldEngine, text: handoffText };
+        }
         const directory = state.session.directory || this.config.durevcode.directory;
         let created: SessionRow | null = null;
         try {
@@ -2850,8 +2704,6 @@ export class DurevcodeAgent extends BaseAgent {
                 console.debug('Durevcode engine switch rename failed:', errorText(error));
             });
         }
-        const oldId = state.session.id;
-        const oldEngine = state.engine;
         const oldEntry = this.persisted[oldId];
         const engineKey = this.engineKeyOf(target, provider);
         const entry: PersistedSession = {
@@ -2867,6 +2719,7 @@ export class DurevcodeAgent extends BaseAgent {
             engine: target,
             engineProvider: provider,
             userNamed: true,
+            ...(handoff ? { handoff: handoff.text, handoffFrom: handoff.from } : {}),
         };
         this.stripPersistedReplayState(entry, engineKey);
         entry.stopMessageId = undefined;
@@ -2933,6 +2786,10 @@ export class DurevcodeAgent extends BaseAgent {
             if (boundId === oldId) this.plainLanes.set(chatId, created.id);
         }
         next.userNamed = true;
+        if (handoff) {
+            next.engineHandoff = handoff.text;
+            next.engineHandoffFrom = handoff.from;
+        }
         this.watched.set(created.id, next);
         if (next.threadId !== null) {
             this.persistThreadBinding(created.id, next.threadId, true);
@@ -4325,7 +4182,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.bindEngineEvents();
 
         this.pollTimer = setInterval(() => {
-            void this.pollTick().catch((error) => console.error('Durevcode poll failed:', error));
+            void this.pollSchedule().catch((error) => console.error('Durevcode poll failed:', error));
         }, this.config.durevcode.pollMs);
         this.typingTimer = setInterval(() => {
             void this.typingTick().catch((error) => console.error('Durevcode typing tick failed:', error));
@@ -4356,6 +4213,7 @@ export class DurevcodeAgent extends BaseAgent {
             ...this.serverEventInFlight,
             ...this.pollAnswerInFlight,
             ...this.engineSwitchChains.values(),
+            ...this.backgroundTasks,
         ];
         await Promise.race([
             Promise.allSettled(pending).then(() => undefined),
@@ -4466,6 +4324,25 @@ export class DurevcodeAgent extends BaseAgent {
         this.sessionTicks.clear();
         this.sessionTickLive.clear();
         this.sessionTickStuck.clear();
+        this.sessionTickAt.clear();
+        this.sessionTickSeq.clear();
+        this.pollRuns = 0;
+        this.pollInFlight = false;
+        this.pollLastAt = 0;
+        this.pollLastMs = 0;
+        this.pollLastSessions = 0;
+        this.maintenanceInFlight.clear();
+        this.backgroundTasks.clear();
+        this.serverEventChains.clear();
+        for (const timer of this.wakeTimers.values()) clearTimeout(timer);
+        this.wakeTimers.clear();
+        for (const timer of this.liveWakeTimers.values()) clearTimeout(timer);
+        this.liveWakeTimers.clear();
+        for (const timer of this.reconcileTimers.values()) clearTimeout(timer);
+        this.reconcileTimers.clear();
+        this.pollDurations = [];
+        this.pollErrorCount = 0;
+        this.engineHealth.clear();
         if (this.inboundSub) {
             const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
             if (telegram) telegram.offUpdate(this.inboundSub);
@@ -4488,6 +4365,7 @@ export class DurevcodeAgent extends BaseAgent {
         }
         for (const unsub of this.eventUnsubs) unsub();
         this.eventUnsubs = [];
+        this.eventSources.clear();
         if (this.isPluginActive(PLUGIN_NAMES.TELEGRAM)) {
             await this.deactivatePlugin(PLUGIN_NAMES.TELEGRAM);
         }
@@ -4513,9 +4391,15 @@ export class DurevcodeAgent extends BaseAgent {
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
             try {
                 await opencode.health();
+                this.engineHealth.set('opencode', { ok: true, at: Date.now(), error: null });
                 return;
             } catch (error) {
                 lastError = error;
+                this.engineHealth.set('opencode', {
+                    ok: false,
+                    at: Date.now(),
+                    error: error instanceof Error ? error.message : String(error),
+                });
                 console.log(`opencode server not ready, attempt ${attempt}/${maxAttempts}`);
             }
             if (attempt < maxAttempts) {
@@ -4854,9 +4738,15 @@ export class DurevcodeAgent extends BaseAgent {
                     }
                     if (validQuests.length > 0) questRefs = validQuests;
                 }
+                const handoffFrom = record.handoffFrom === 'durevengine' || record.handoffFrom === 'opencode' || record.handoffFrom === 'claudecode'
+                    ? record.handoffFrom
+                    : undefined;
                 this.persisted[id] = {
                     ...(typeof record.engineKey === 'string' && record.engineKey.length > 0
                         ? { engineKey: record.engineKey.slice(0, 80) }
+                        : {}),
+                    ...(typeof record.handoff === 'string' && record.handoff.trim()
+                        ? { handoff: record.handoff.slice(0, HANDOFF_MAX_CHARS), ...(handoffFrom ? { handoffFrom } : {}) }
                         : {}),
                     threadId,
                     contextMessageId,
@@ -5063,6 +4953,12 @@ export class DurevcodeAgent extends BaseAgent {
             ...(cursor.length > 0 ? { knownParts: Object.fromEntries(cursor) } : {}),
             ...(sigCursor.length > 0 ? { knownEventSig: Object.fromEntries(sigCursor) } : {}),
             ...(state.knownPerms.length > 0 ? { knownPerms: state.knownPerms } : {}),
+            ...(state.engineHandoff
+                ? {
+                    handoff: state.engineHandoff.slice(0, HANDOFF_MAX_CHARS),
+                    ...(state.engineHandoffFrom ? { handoffFrom: state.engineHandoffFrom } : {}),
+                }
+                : {}),
             ...(state.stopMessageId !== null ? { stopMessageId: state.stopMessageId } : {}),
             ...(state.lastPromptAt > 0 ? { promptAt: state.lastPromptAt } : {}),
             ...(pendingPairs.length > 0 ? { pending: pendingPairs.slice(-PENDING_PERSIST_CAP) } : {}),
@@ -5685,14 +5581,19 @@ export class DurevcodeAgent extends BaseAgent {
         }
     }
 
-    private schedulePinRetry(telegram: TelegramBotPlugin, state: WatchedSession, attempt: number): void {
+    private schedulePinRetry(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        attempt: number,
+        targetLane: number | null = state.laneChatId,
+    ): void {
         if (attempt > 2) return;
-        const delay = Math.max(4000, this.chatBackoffMs(this.chatIdOf(state)) + 1000);
+        const delay = Math.max(4000, this.chatBackoffMs(targetLane ?? this.config.durevcode.chatId) + 1000);
         const timer = setTimeout(() => {
             if (state.pinSending) return;
             if (!this.watched.has(state.session.id) || state.contextMessageId === null) return;
-            void this.pinContextMessage(telegram, state).then((pinned) => {
-                if (pinned === 'failed') this.schedulePinRetry(telegram, state, attempt + 1);
+            void this.withInteractionLane(state, targetLane, () => this.pinContextMessage(telegram, state)).then((pinned) => {
+                if (pinned === 'failed') this.schedulePinRetry(telegram, state, attempt + 1, targetLane);
             }).catch((error) => console.debug('Durevcode context pin retry failed:', errorText(error)));
         }, delay);
         timer.unref();
@@ -5736,19 +5637,21 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async applyGatedPermissions(sessionId: string, kind: DurevengineKind = this.activeEngine): Promise<void> {
         if (!this.isEngineActive(kind)) return;
+        const ruleset = gatedPermissionRules(kind);
+        if (ruleset.length === 0) return;
         const opencode = this.engineOrNull({ engine: kind });
         if (!opencode || typeof opencode.setSessionPermissions !== 'function') return;
         const patchRules = async (rules: SessionPermissionRule[]): Promise<boolean> => {
             try {
                 return await opencode.setSessionPermissions(sessionId, rules);
             } catch (error) {
-                const core = rules.filter((rule) => GATED_PERMISSION_CORE.has(rule.permission));
+                const core = rules.filter((rule) => CORE_GATED_PERMISSION_NAMES.has(rule.permission));
                 if (core.length === rules.length) throw error;
                 return opencode.setSessionPermissions(sessionId, core);
             }
         };
         let current: SessionPermissionRule[] | null = null;
-        if (kind !== 'durevengine' && typeof opencode.getSessionPermissions === 'function') {
+        if (typeof opencode.getSessionPermissions === 'function') {
             try {
                 current = await opencode.getSessionPermissions(sessionId);
             } catch {
@@ -5756,14 +5659,14 @@ export class DurevcodeAgent extends BaseAgent {
             }
         }
         const missing = current
-            ? DUREVCODE_GATED_PERMISSIONS.filter((rule) => !current?.some((existing) => (
+            ? ruleset.filter((rule) => !current?.some((existing) => (
                 existing.permission === rule.permission
                 && existing.pattern === rule.pattern
                 && existing.action === rule.action
             )))
-            : DUREVCODE_GATED_PERMISSIONS;
+            : ruleset;
         if (missing.length === 0) return;
-        if (!current && kind !== 'durevengine') {
+        if (!current) {
             const appliedAt = this.gatedPermissionsAt.get(sessionId) ?? 0;
             if (Date.now() - appliedAt < GATED_PERMISSION_TTL_MS) return;
         }
@@ -5892,10 +5795,12 @@ export class DurevcodeAgent extends BaseAgent {
             replayFloorAt: external ? 0 : Math.max(session.time_updated, session.time_created),
             replayFloorSealed: false,
             lastEventAt: 0,
+            lastReconciliationAt: 0,
             nativeActive: false,
             nativeActiveAt: 0,
             lastPromptAt: stored?.promptAt ?? 0,
             finalizedAt: 0,
+            nextPollAt: 0,
             lastContextRendered: '',
             lastContextStamp: '',
             lastContextEditAt: 0,
@@ -5909,6 +5814,10 @@ export class DurevcodeAgent extends BaseAgent {
             limitRetryAt: 0,
             pending: [],
             pendingKeys: new Map(),
+            engineHandoff: typeof stored?.handoff === 'string' && stored.handoff.trim() ? stored.handoff : null,
+            engineHandoffFrom: stored?.handoffFrom === 'durevengine' || stored?.handoffFrom === 'opencode' || stored?.handoffFrom === 'claudecode'
+                ? stored.handoffFrom
+                : null,
             liveTool: null,
             liveCandidates: new Map(),
             pendingTodos: false,
@@ -5964,6 +5873,7 @@ export class DurevcodeAgent extends BaseAgent {
             stopping: false,
             lastStopMsgAt: 0,
             lastFinishMsgAt: 0,
+            lastFinishNoticeTurn: 0,
             priorityReplies: [],
             confirming: null,
             promptNextAttemptAt: 0,
@@ -5978,6 +5888,8 @@ export class DurevcodeAgent extends BaseAgent {
             lastNudgeAt: 0,
             whipArmedAt: 0,
             turnComplete: false,
+            turnFinishedAt: 0,
+            lastAutoFinishBlock: '',
             stoppedByUser: false,
             sessionAgent: '',
             modeSynced: false,
@@ -6272,6 +6184,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async syncSessions(): Promise<void> {
+        if (this.agentStopping) return;
         const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
         const opencode = this.engineOrNull();
         if (!telegram || !opencode) return;
@@ -6309,6 +6222,7 @@ export class DurevcodeAgent extends BaseAgent {
         const explicit = new Set(this.explicitSessionIds());
         let attachedThisPass = 0;
         for (const id of ids) {
+            if (this.agentStopping) return;
             seen.add(id);
             if (this.retiredSessions.has(id)) continue;
             if (this.watched.has(id)) continue;
@@ -6418,6 +6332,7 @@ export class DurevcodeAgent extends BaseAgent {
                     continue;
                 }
                 for (const row of rows) {
+                    if (this.agentStopping) return;
                     const entry = this.persisted[row.id];
                     if (!entry) continue;
                     const laneChat = this.plainLaneChatOfSession(row.id);
@@ -6541,20 +6456,26 @@ export class DurevcodeAgent extends BaseAgent {
             state.finalized = false;
             state.finalizedAt = 0;
         }
+        if (
+            (event.kind === 'text' || event.kind === 'tool' || event.kind === 'reasoning')
+            && state.turnComplete
+            && event.time > state.turnFinishedAt
+        ) {
+            state.turnComplete = false;
+            state.turnFinishedAt = 0;
+        }
         switch (event.kind) {
             case 'text': {
                 const cleaned = stripDirectiveLines(event.text);
                 if (cleaned !== event.text) event.text = cleaned;
                 state.turnPending = false;
                 state.turnTextSeen = event.text !== '';
-                state.turnComplete = false;
                 state.lastText = event.text;
                 state.answerSinceTool = event.text !== '';
                 break;
             }
             case 'tool': {
                 state.turnPending = false;
-                state.turnComplete = false;
                 state.answerSinceTool = false;
                 const toolState = toToolState(event.status);
                 state.recentTools.push({ text: event.summary, state: toolState });
@@ -6575,19 +6496,30 @@ export class DurevcodeAgent extends BaseAgent {
                         state.answerSinceTool = false;
                     }
                     state.turnComplete = true;
+                    state.turnFinishedAt = event.time > 0 ? event.time : Date.now();
                     state.lastStepErrorAt = 0;
-                } else if (finish === 'tool-calls') {
-                    state.answerSinceTool = false;
+                    if (state.liveTool && !state.liveTool.done) {
+                        state.liveTool.done = true;
+                        if (state.liveTool.event.kind === 'tool') {
+                            state.liveTool.event = { ...state.liveTool.event, status: 'stopped' };
+                        }
+                    }
+                    state.liveCandidates.clear();
+                } else {
+                    state.turnComplete = false;
+                    state.turnFinishedAt = 0;
+                    if (finish === 'tool-calls') state.answerSinceTool = false;
                 }
                 break;
             }
             case 'reasoning':
                 state.turnPending = false;
-                state.turnComplete = false;
                 break;
             case 'user':
                 state.turnPending = false;
                 state.turnComplete = false;
+                state.turnFinishedAt = 0;
+                state.lastAutoFinishBlock = '';
                 state.answerSinceTool = false;
 
                 state.stoppedByUser = false;
@@ -6667,6 +6599,11 @@ export class DurevcodeAgent extends BaseAgent {
         if (renderTimer) {
             clearTimeout(renderTimer);
             this.thinkingRenderTimers.delete(sessionId);
+        }
+        const liveTimer = this.liveWakeTimers.get(sessionId);
+        if (liveTimer) {
+            clearTimeout(liveTimer);
+            this.liveWakeTimers.delete(sessionId);
         }
         const paintRetry = this.thoughtPaintRetryTimers.get(`p${sessionId}`);
         if (paintRetry) {
@@ -6823,6 +6760,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async safeReply(telegram: TelegramBotPlugin, state: WatchedSession, text: string, depth = 0): Promise<void> {
+        const targetLane = state.laneChatId;
         try {
             await this.deliverMessage(telegram, state, text);
         } catch (error) {
@@ -6841,7 +6779,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (isRateLimitError(error)) this.governor.note429('topic-send', getRetryAfterSec(error) ?? 5);
             const timer = setTimeout(() => {
                 if (this.watched.get(state.session.id) !== state) return;
-                void this.safeReply(telegram, state, text, depth + 1);
+                void this.withInteractionLane(state, targetLane, () => this.safeReply(telegram, state, text, depth + 1));
             }, retryMs);
             timer.unref?.();
         }
@@ -7050,10 +6988,18 @@ export class DurevcodeAgent extends BaseAgent {
         state: WatchedSession,
         now = Date.now(),
     ): Promise<void> {
-        const en = this.lp(this.stateScope(state));
+        const scope = this.stateScope(state);
+        if (!this.settingBool('finishNotices', scope)) return;
+        const en = this.lp(scope);
         if (this.stopQuiet(state)) return;
         if (now - this.engineSwitchedAt < DurevcodeAgent.ENGINE_SWITCH_SETTLE_MS) return;
-        if (now - state.lastFinishMsgAt < FINISH_DEDUP_MS) return;
+        const turn = state.turnFinishedAt;
+        if (turn > 0) {
+            if (state.lastFinishNoticeTurn === turn) return;
+        } else if (now - state.lastFinishMsgAt < FINISH_DEDUP_MS) {
+            return;
+        }
+        state.lastFinishNoticeTurn = turn;
         state.lastFinishMsgAt = now;
         this.endFanoutGroup(state);
         await this.safePriorityReply(telegram, state, en.FINISHED_AGAIN);
@@ -9239,10 +9185,14 @@ export class DurevcodeAgent extends BaseAgent {
         announce: boolean,
         unlandedSec: number | null,
         promptKey = '',
+        promptText = '',
     ): Promise<boolean> {
         const en = this.lp(this.stateScope(state));
         if (typeof opencode.spawnRun !== 'function') return false;
-        const child = opencode.spawnRun(state.session.id, this.promptWithLang(this.stateScope(state), text, promptKey));
+        const child = opencode.spawnRun(
+            state.session.id,
+            promptText || this.promptWithLang(this.stateScope(state), text, promptKey),
+        );
         state.cliRun = child;
         state.lastPromptAt = Date.now();
         child.on('exit', (code: unknown) => {
@@ -9269,6 +9219,9 @@ export class DurevcodeAgent extends BaseAgent {
                 en.CLI_FALLBACK_NOTICE,
             );
         }
+        state.turnComplete = false;
+        state.turnFinishedAt = 0;
+        state.lastAutoFinishBlock = '';
         await this.ensureStopControl(telegram, state);
         return true;
     }
@@ -9364,11 +9317,19 @@ export class DurevcodeAgent extends BaseAgent {
                 }
             }
         }
+        const headKey = this.promptKeys(state)[0] ?? '';
+        const handoffText = this.handoffPrefix(state);
+        const headPrompt = this.promptWithLang(
+            this.stateScope(state),
+            handoffText ? `${handoffText}\n\n${head}` : head,
+            headKey,
+        );
         if (this.config.opencode.cliFirst === true && !state.promptPumping) {
             const cliPostedAt = Date.now();
             state.promptPumping = true;
             try {
-                if (await this.startCliRun(telegram, opencode, state, head, false, null, this.promptKeys(state)[0] ?? '')) {
+                if (await this.startCliRun(telegram, opencode, state, head, false, null, headKey, headPrompt)) {
+                    this.clearEngineHandoff(state);
                     const attached = this.completeQueueHead(state, head, laneBefore);
                     state.promptHeld = false;
                     state.turnReplyTo = attached.replyTo;
@@ -9390,11 +9351,10 @@ export class DurevcodeAgent extends BaseAgent {
         state.promptPumping = true;
         try {
             const postedAt = Date.now();
-            const headKey = this.promptKeys(state)[0] ?? '';
             const headAt = this.promptTimes(state)[0] ?? postedAt;
             const receipt: Awaited<ReturnType<OpencodePlugin['sendPrompt']>> = await opencode.sendPrompt(
                 state.session.id,
-                this.promptWithLang(this.stateScope(state), head, headKey),
+                headPrompt,
             );
             if (receipt.busy) {
                 this.endFanoutGroup(state, false);
@@ -9409,8 +9369,12 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.safeReply(telegram, state, en.promptFailed('the session is not available'));
                 return;
             }
+            this.clearEngineHandoff(state);
             const attached = this.completeQueueHead(state, head, laneBefore);
             state.promptHeld = false;
+            state.turnComplete = false;
+            state.turnFinishedAt = 0;
+            state.lastAutoFinishBlock = '';
             state.turnReplyTo = attached.replyTo;
             state.turnMention = attached.mention;
             state.turnUserId = attached.uid ?? 0;
@@ -9993,12 +9957,15 @@ export class DurevcodeAgent extends BaseAgent {
             const pairs = await opencode.readEvents(row.id, 40);
             const last = pairs.length > 0 ? pairs[pairs.length - 1].event : null;
             if (!last) return fresh;
+            const lastTime = typeof last.time === 'number' ? last.time : 0;
+            const stale = Date.now() - Math.max(row.time_updated || 0, lastTime) > SUBAGENT_STALE_MS;
             if (last.kind === 'step') {
-                return last.finish.trim().toLowerCase() === 'tool-calls'
-                    && Date.now() - row.time_updated < SUBAGENT_RETENTION_MS;
+                return last.finish.trim().toLowerCase() === 'tool-calls' && fresh;
             }
-            if (last.kind === 'tool') return toToolState(last.status) === 'running' || Date.now() - row.time_updated < SUBAGENT_RETENTION_MS;
-            return Date.now() - row.time_updated < SUBAGENT_RETENTION_MS;
+            if (last.kind === 'tool') {
+                return toToolState(last.status) === 'running' ? !stale : fresh;
+            }
+            return fresh;
         } catch {
             return fresh;
         }
@@ -10213,7 +10180,7 @@ export class DurevcodeAgent extends BaseAgent {
             await this.foldSubagentThinking(telegram, run);
             const runScope = this.runScopeOf(run);
             const en = this.lp(runScope);
-            if (this.settingBool('autoFinish', runScope)) {
+            if (this.settingBool('finishNotices', runScope)) {
                 await this.subagentSend(telegram, run, en.SUBAGENT_FINISHED);
             }
             await this.pumpPrompts(telegram, opencode, state);
@@ -10412,10 +10379,41 @@ export class DurevcodeAgent extends BaseAgent {
     private statusCardText(state: WatchedSession): string {
         const en = this.lp(this.stateScope(state));
         const session = state.session;
+        const kind = this.engineKindOf(state);
+        const source = this.eventSources.get(kind)?.status();
+        const eventSource = source
+            ? {
+                transport: source.transport,
+                state: source.state,
+                reconnects: source.reconnects,
+                replayedEvents: source.replayedEvents,
+                resyncs: source.resyncs,
+                serverEpoch: source.serverEpoch,
+                lastEventAt: source.lastEventAt,
+                lastEventType: source.lastEventType,
+                lastError: source.lastError ? truncate(source.lastError, 100) : null,
+                lastErrorAt: source.lastErrorAt,
+            }
+            : null;
+        let watcher: { mode: string; lastTickAt: number; lastWatchAt: number } | null = null;
+        try {
+            const engine = this.engineOrNull({ engine: kind }) as
+                | { watcherStatus?: () => { mode: string; lastTickAt: number; lastWatchAt: number } | null }
+                | null;
+            watcher = engine?.watcherStatus?.() ?? null;
+        } catch {
+            watcher = null;
+        }
+        const health = this.engineHealth.get(kind) ?? null;
+        let activeCount = 0;
+        for (const item of this.watched.values()) {
+            if (!item.turnComplete) activeCount += 1;
+        }
         return en.statusCardText({
             now: Date.now(),
             bootAt: this.bootAt,
             rateLimitedUntil: Math.max(this.rateLimitedUntil, Date.now() + this.chatPacer.penaltyMsLeft(this.chatIdOf(state))),
+            upstreamBackoffUntil: this.upstreamBackoffUntil,
             opencodeBaseUrl: this.config.opencode.baseUrl,
             whisper: this.config.whisper,
             voice: this.lastVoiceStats.get(session.id) ?? null,
@@ -10431,6 +10429,19 @@ export class DurevcodeAgent extends BaseAgent {
             cost: session.cost,
             snapshot: state.snapshot,
             contextLimit: state.contextLimit,
+            eventSource,
+            pollMs: this.config.durevcode.pollMs,
+            pollLastAt: this.pollLastAt,
+            pollLastMs: this.pollLastMs,
+            pollLastSessions: this.pollLastSessions,
+            pollP95Ms: this.pollP95Ms(),
+            pollErrors: this.pollErrorCount,
+            watchedCount: this.watched.size,
+            activeCount,
+            pendingEvents: state.pending.length,
+            inFlightEvents: this.serverEventInFlight.size,
+            watcher,
+            health: health ? { ok: health.ok, at: health.at, error: health.error } : null,
         });
     }
 
@@ -10626,6 +10637,96 @@ export class DurevcodeAgent extends BaseAgent {
         return marker ? `${base}\n\n${marker}` : base;
     }
 
+    private handoffPrefix(state: WatchedSession): string {
+        if (!state.engineHandoff) return '';
+        const from = state.engineHandoffFrom ?? 'engine';
+        return `[durevcode-handoff from=${from}]\n${state.engineHandoff}\n[/durevcode-handoff]`;
+    }
+
+    private clearEngineHandoff(state: WatchedSession): void {
+        if (!state.engineHandoff) return;
+        state.engineHandoff = null;
+        state.engineHandoffFrom = null;
+        const entry = this.persisted[state.session.id];
+        if (entry) {
+            delete entry.handoff;
+            delete entry.handoffFrom;
+        }
+        this.savePersistedCoalesced();
+    }
+
+    private async collectEngineHandoff(
+        plugin: Pick<OpencodePlugin, 'readEvents'> | null,
+        sessionId: string,
+        from: DurevengineKind,
+    ): Promise<string | null> {
+        if (this.config.durevcode.engineHandoff === false) return null;
+        if (!plugin || typeof plugin.readEvents !== 'function') return null;
+        let pairs: SessionEvent[];
+        try {
+            pairs = await plugin.readEvents(sessionId, 200);
+        } catch (error) {
+            console.debug(`Durevcode handoff read failed (session=${sessionId}, engine=${from}):`, errorText(error));
+            return null;
+        }
+        const entries: Array<{ role: 'user' | 'assistant' | 'tool' | 'files'; text: string; at: number }> = [];
+        for (const { event } of pairs) {
+            if (event.kind === 'user') {
+                entries.push({ role: 'user', text: event.text, at: event.time });
+            } else if (event.kind === 'text') {
+                const last = entries[entries.length - 1];
+                if (last && last.role === 'assistant') last.text += event.text;
+                else entries.push({ role: 'assistant', text: event.text, at: event.time });
+            } else if (event.kind === 'tool') {
+                if (event.tool === 'question') continue;
+                const detail = event.summary || event.output;
+                entries.push({
+                    role: 'tool',
+                    text: `${event.tool} [${event.status}]${detail ? `: ${detail}` : ''}`,
+                    at: event.time,
+                });
+            } else if (event.kind === 'files' && event.files.length > 0) {
+                entries.push({ role: 'files', text: event.files.slice(0, 12).join(', '), at: event.time });
+            }
+        }
+        const lines: string[] = [];
+        let chars = 0;
+        let count = 0;
+        for (let index = entries.length - 1; index >= 0 && count < HANDOFF_MAX_ENTRIES; index -= 1) {
+            const entry = entries[index];
+            const body = entry.text.replace(/\s+/g, ' ').trim();
+            if (!body) continue;
+            const clipped = body.length > HANDOFF_ENTRY_CHARS ? `${body.slice(0, HANDOFF_ENTRY_CHARS - 1)}…` : body;
+            const label = entry.role === 'user'
+                ? 'User'
+                : entry.role === 'assistant'
+                    ? 'Assistant'
+                    : entry.role === 'tool'
+                        ? 'Tool'
+                        : 'Files';
+            const line = `${label}: ${clipped}`;
+            if (chars + line.length + 1 > HANDOFF_MAX_CHARS) break;
+            lines.unshift(line);
+            chars += line.length + 1;
+            count += 1;
+        }
+        if (lines.length === 0) return null;
+        return lines.join('\n');
+    }
+
+    private async collectEngineHandoffs(previousKind: DurevengineKind): Promise<Map<string, { from: DurevengineKind; text: string }>> {
+        const result = new Map<string, { from: DurevengineKind; text: string }>();
+        if (this.config.durevcode.engineHandoff === false) return result;
+        const states = [...this.watched.values()];
+        for (const state of states) {
+            const from = state.engine ?? previousKind;
+            const plugin = this.engineOrNull({ engine: from });
+            const text = await this.collectEngineHandoff(plugin, state.session.id, from);
+            if (text) result.set(state.session.id, { from, text });
+        }
+        return result;
+    }
+
     private settingRawValue(key: string): boolean | number | string {
         const voice = this.config.whisper;
         switch (key) {
@@ -10639,6 +10740,7 @@ export class DurevcodeAgent extends BaseAgent {
             case 'leadMention': return this.config.durevcode.leadMention !== false;
             case 'quoteReplies': return this.config.durevcode.quoteReplies !== false;
             case 'autoFinish': return this.config.durevcode.autoFinish !== false;
+            case 'finishNotices': return this.config.durevcode.finishNotices !== false;
             case 'answerFanout': return this.config.durevcode.answerFanout === true;
             case 'subagentUsers': return this.config.durevcode.subagentUsers !== false;
             case 'newTopics': return this.config.durevcode.newTopics !== false;
@@ -10699,6 +10801,9 @@ export class DurevcodeAgent extends BaseAgent {
                 break;
             case 'autoFinish':
                 this.config.durevcode.autoFinish = value !== false;
+                break;
+            case 'finishNotices':
+                this.config.durevcode.finishNotices = value !== false;
                 break;
             case 'answerFanout':
                 this.config.durevcode.answerFanout = value === true;
@@ -10812,7 +10917,11 @@ export class DurevcodeAgent extends BaseAgent {
         const buttons = this.settingButtons(scope);
         if (this.settingBool('twoColumns', scope)) {
             const rows: InlineKeyboardButton[][] = [];
-            for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+            const last = buttons.length > 0 && buttons[buttons.length - 1].callback_data === 'set:reset'
+                ? buttons.slice(0, -1)
+                : buttons;
+            for (let i = 0; i < last.length; i += 2) rows.push(last.slice(i, i + 2));
+            if (last.length !== buttons.length) rows.push([buttons[buttons.length - 1]]);
             return { inline_keyboard: rows };
         }
         return { inline_keyboard: buttons.map((button) => [button]) };
@@ -11192,7 +11301,6 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async ensureStopControl(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
-        if (this.isSideBotLane(state)) return;
         if (state.stopMessageId !== null || state.stopControlSending) return;
         if (state.finalized) return;
         if (Date.now() - state.stopControlAttemptAt < STOP_CONTROL_REPOST_MS) return;
@@ -11554,6 +11662,35 @@ export class DurevcodeAgent extends BaseAgent {
             return;
         }
         const controlId = state.stopMessageId;
+        if (typeof telegram.deleteMessage === 'function') {
+            try {
+                await telegram.deleteMessage({
+                    chat_id: this.chatIdOf(state),
+                    message_id: controlId,
+                });
+                this.clearStopControlState(state);
+                console.log(`Durevcode stop control deleted (session=${state.session.id} control=${controlId}).`);
+                return;
+            } catch (error) {
+                if (isMessageNotModifiedError(error) || isMessageGoneError(error)) {
+                    this.clearStopControlState(state);
+                    console.log(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
+                    return;
+                }
+                if (isRateLimitError(error)) {
+                    const waitSec = this.absorbRateLimit('topic-markup', error, 'stop control retire', state.session.id);
+                    state.stopRetireRetryAt = Date.now() + this.delayAfterRateLimit(waitSec, 300);
+                    return;
+                }
+                console.debug('Durevcode stop control delete failed:', errorText(error));
+                const retryMs = this.quietRetryDelay(STOP_RETIRE_FAIL_RETRY_MS, 400);
+                state.stopRetireRetryAt = Date.now() + retryMs;
+                console.debug(
+                    `Durevcode stop control retire deferred (session=${state.session.id} control=${controlId} retryMs=${retryMs}).`,
+                );
+                return;
+            }
+        }
         try {
             await telegram.editMessageReplyMarkup({
                 chat_id: this.chatIdOf(state),
@@ -11588,7 +11725,6 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async syncStopKeyboard(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
-        if (this.isSideBotLane(state)) return;
         const want = this.wantStopButton(state);
         if (want) {
             await this.ensureStopControl(telegram, state);
@@ -11641,6 +11777,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.stoppedAt = now;
             state.stoppedByUser = true;
             state.turnComplete = false;
+            state.turnFinishedAt = 0;
             state.turnPending = false;
             state.turnTextSeen = false;
             const queued = state.promptQueue.length;
@@ -11706,9 +11843,10 @@ export class DurevcodeAgent extends BaseAgent {
         messageIds: number[],
         label: string,
         sessionId: string,
+        targetChatId?: number,
     ): Promise<boolean> {
         if (messageIds.length === 0) return true;
-        const chatId = this.watched.get(sessionId)?.laneChatId ?? this.config.durevcode.chatId;
+        const chatId = targetChatId ?? this.watched.get(sessionId)?.laneChatId ?? this.config.durevcode.chatId;
         if (this.chatBackoffMs(chatId) > 0) return false;
         let settled = true;
         for (const messageId of messageIds) {
@@ -11887,7 +12025,8 @@ export class DurevcodeAgent extends BaseAgent {
             if (state.knownQuestions.includes(request.id)) continue;
             const draft = this.nativeQuestionsOn() ? this.questionPollDraft(request) : null;
             const finToken = String((this.questSeq += 1));
-            const authorUid = state.turnUserId > 0 ? state.turnUserId : state.laneUserId;
+            const attribution = this.timelineAttribution(state, Date.now());
+            const authorUid = state.turnUserId > 0 ? state.turnUserId : (attribution.uid ?? 0);
             let sentId = 0;
             let pollId: string | null = null;
             try {
@@ -11928,7 +12067,6 @@ export class DurevcodeAgent extends BaseAgent {
                 ...(authorUid > 0 ? { authorUid } : {}),
             });
             if (draft && pollId) {
-                const authorUid = state.turnUserId > 0 ? state.turnUserId : this.timelineAttribution(state, Date.now()).uid ?? 0;
                 this.questPolls.set(pollId, {
                     sessionId: state.session.id,
                     reqId: request.id,
@@ -12217,21 +12355,33 @@ export class DurevcodeAgent extends BaseAgent {
         return true;
     }
 
-    private scheduleStaleQuestionDisarm(telegram: TelegramBotPlugin, state: WatchedSession, messageIds: number[], attempt: number): void {
+    private scheduleStaleQuestionDisarm(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        messageIds: number[],
+        attempt: number,
+        targetChatId = this.chatIdOf(state),
+    ): void {
         if (messageIds.length === 0 || attempt >= QUESTION_DISARM_RETRIES) return;
         const timer = setTimeout(() => {
-            void this.settleStaleQuestionDisarm(telegram, state, messageIds, attempt + 1)
+            void this.settleStaleQuestionDisarm(telegram, state, messageIds, attempt + 1, targetChatId)
                 .catch((error) => console.debug('Durevcode stale question disarm failed:', errorText(error)));
         }, QUESTION_DISARM_RETRY_MS);
         timer.unref?.();
     }
 
-    private async settleStaleQuestionDisarm(telegram: TelegramBotPlugin, state: WatchedSession, messageIds: number[], attempt: number): Promise<void> {
+    private async settleStaleQuestionDisarm(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        messageIds: number[],
+        attempt: number,
+        targetChatId: number,
+    ): Promise<void> {
         if (this.watched.get(state.session.id) !== state) return;
         const freshIds = messageIds.filter((msgId) => this.questReplies.has(msgId));
         if (freshIds.length === 0) return;
-        if (!(await this.disarmReplyKeyboards(telegram, freshIds, 'stale question replace', state.session.id))) {
-            this.scheduleStaleQuestionDisarm(telegram, state, freshIds, attempt);
+        if (!(await this.disarmReplyKeyboards(telegram, freshIds, 'stale question replace', state.session.id, targetChatId))) {
+            this.scheduleStaleQuestionDisarm(telegram, state, freshIds, attempt, targetChatId);
             return;
         }
         for (const msgId of freshIds) this.questReplies.delete(msgId);
@@ -12734,7 +12884,19 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async handleServerEvent(telegram: TelegramBotPlugin, event: OpencodeServerEvent): Promise<void> {
         if (!event) return;
-        if (event.type === SERVER_PART_UPDATED_EVENT || event.type === SERVER_PART_UPDATED_SYNC_EVENT || event.type === 'sync' || event.type === SERVER_REASONING_DELTA_EVENT || event.type === SERVER_REASONING_STARTED_EVENT) {
+        if (event.type === SERVER_PART_UPDATED_EVENT || event.type === SERVER_PART_UPDATED_SYNC_EVENT || event.type === 'sync'
+            || event.type === SERVER_REASONING_DELTA_EVENT || event.type === SERVER_REASONING_STARTED_EVENT) {
+            if (event.type === SERVER_PART_UPDATED_EVENT || event.type === SERVER_PART_UPDATED_SYNC_EVENT || event.type === 'sync') {
+                const payload = unwrapServerPartEvent(event);
+                const state = payload ? this.watched.get(payload.sessionID) : undefined;
+                const pair = payload ? serverPartToRadarEvent(payload.part) : null;
+                if (state && pair) {
+                    const applied = await this.processSessionEvent(telegram, state, pair.key, pair.event);
+                    this.syncLiveReasoning(event);
+                    if (applied) this.scheduleLiveSessionTick(state);
+                    return;
+                }
+            }
             this.syncLiveReasoning(event);
             return;
         }
@@ -13671,19 +13833,98 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async typingTick(): Promise<void> {
         const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
-        if (!telegram) return;
+        if (!telegram || this.agentStopping) return;
         if (this.typingTickBusy) return;
         this.typingTickBusy = true;
         try {
-            for (const state of [...this.watched.values()]) {
+            await Promise.allSettled([...this.watched.values()].map(async (state) => {
+                if (this.agentStopping) return;
                 try {
                     await this.sendProgressTyping(telegram, state);
                 } catch (error) {
                     console.debug('Durevcode typing tick failed:', errorText(error));
                 }
-            }
+            }));
         } finally {
             this.typingTickBusy = false;
+        }
+    }
+
+    private wakeSessionForEvent(event: OpencodeServerEvent): void {
+        if (this.agentStopping) return;
+        const sessionId = serverEventSessionId(event);
+        if (!sessionId) return;
+        const state = this.watched.get(sessionId);
+        if (!state || this.wakeTimers.has(sessionId)) return;
+        const now = Date.now();
+        const delay = pendingWakeDelayMs(state.nextPollAt, now, this.config.durevcode.pollMs);
+        if (delay === null) return;
+        const timer = setTimeout(() => {
+            this.wakeTimers.delete(sessionId);
+            if (this.agentStopping || this.watched.get(sessionId) !== state) return;
+            const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
+            const opencode = this.engineOrNull(state);
+            if (!telegram || !opencode) return;
+            const at = Date.now();
+            state.nextPollAt = at + this.sessionPollDelay(state);
+            void this.pollSession(telegram, opencode, state)
+                .catch((error) => console.error('Durevcode wake poll failed:', error));
+        }, delay);
+        timer.unref?.();
+        this.wakeTimers.set(sessionId, timer);
+    }
+
+    private scheduleLiveSessionTick(state: WatchedSession): void {
+        if (this.agentStopping) return;
+        const sessionId = state.session.id;
+        if (this.liveWakeTimers.has(sessionId) || this.wakeTimers.has(sessionId)) return;
+        if (pendingWakeDelayMs(state.nextPollAt, Date.now(), this.config.durevcode.pollMs) !== null) return;
+        const timer = setTimeout(() => {
+            this.liveWakeTimers.delete(sessionId);
+            if (this.agentStopping || this.watched.get(sessionId) !== state) return;
+            if (this.sessionTicks.has(sessionId)) {
+                this.scheduleLiveSessionTick(state);
+                return;
+            }
+            const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
+            const opencode = this.engineOrNull(state);
+            if (!telegram || !opencode) return;
+            const staleAfter = Math.max(this.config.durevcode.pollMs * SSE_RECONCILE_MULTIPLIER, 5000);
+            const stale = this.eventStreamHealthyFor(state)
+                && Date.now() - state.lastReconciliationAt >= staleAfter;
+            void this.pollSession(telegram, opencode, state, stale ? undefined : { skipEventRead: true })
+                .catch((error) => console.error('Durevcode live render failed:', error));
+        }, WAKE_DEBOUNCE_MS);
+        timer.unref?.();
+        this.liveWakeTimers.set(sessionId, timer);
+    }
+
+    private async pollSchedule(): Promise<void> {
+        const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
+        const opencode = this.engineOrNull();
+        if (!telegram || !opencode) return;
+        if (this.agentStopping) return;
+        if (Date.now() - this.engineSwitchedAt < DurevcodeAgent.ENGINE_SWITCH_SETTLE_MS) return;
+        this.startPollMaintenance(telegram, opencode);
+        const now = Date.now();
+        const due = [...this.watched.values()].filter((state) => state.nextPollAt <= now);
+        if (due.length === 0) return;
+        const startedAt = Date.now();
+        this.pollRuns += 1;
+        this.pollInFlight = true;
+        try {
+            const ticks = due.map((state) => {
+                state.nextPollAt = now + this.sessionPollDelay(state);
+                return this.pollSession(telegram, opencode, state);
+            });
+            await Promise.allSettled(ticks);
+        } finally {
+            this.pollRuns -= 1;
+            this.pollInFlight = this.pollRuns > 0;
+            this.pollLastAt = Date.now();
+            this.pollLastMs = this.pollLastAt - startedAt;
+            this.pollLastSessions = due.length;
+            this.recordPollDuration(this.pollLastMs);
         }
     }
 
@@ -13691,48 +13932,66 @@ export class DurevcodeAgent extends BaseAgent {
         const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
         const opencode = this.engineOrNull();
         if (!telegram || !opencode) return;
-        if (this.agentStopping || this.pollInFlight) return;
+        if (this.agentStopping) return;
         if (Date.now() - this.engineSwitchedAt < DurevcodeAgent.ENGINE_SWITCH_SETTLE_MS) return;
-        const batchTimeoutMs = optionalPositiveInt(process.env.DUREVCODE_POLL_BATCH_TIMEOUT_MS, SESSION_TICK_BATCH_TIMEOUT_MS);
+        const states = [...this.watched.values()];
+        const startedAt = Date.now();
+        this.pollRuns += 1;
         this.pollInFlight = true;
         try {
-            await this.checkServerHealth(opencode);
-            await this.probeWatchedTopics(telegram);
-            await this.syncSessions();
-            const fanout = Math.max(1, Math.floor(this.config.durevcode.pollFanout ?? 3));
-            const states = [...this.watched.values()];
-            let staggered = false;
-            for (let i = 0; i < states.length; i += fanout) {
-                if (staggered) {
-                    await new Promise((resolve) => setTimeout(resolve, 500));
-                }
-                staggered = true;
-                const batch = Promise.allSettled(
-                    states.slice(i, i + fanout).map((state) => this.pollSession(telegram, opencode, state)),
-                );
-                if (batchTimeoutMs > 0) {
-                    let timer: NodeJS.Timeout | null = null;
-                    const timeout = new Promise<'timeout'>((resolve) => {
-                        timer = setTimeout(() => resolve('timeout'), batchTimeoutMs);
-                        timer.unref?.();
-                    });
-                    const winner = await Promise.race([batch.then(() => 'done' as const), timeout]);
-                    if (winner === 'timeout') {
-                        console.warn(
-                            `Durevcode poll batch exceeded ${batchTimeoutMs}ms, moving on (sessions=${states.slice(i, i + fanout).map((s) => s.session.id).join(',')}).`,
-                        );
-                        await Promise.race([batch, new Promise<void>((resolve) => {
-                            const t = setTimeout(resolve, 2000);
-                            t.unref?.();
-                        })]);
-                    }
-                    if (timer) clearTimeout(timer);
-                } else {
-                    await batch;
-                }
-            }
+            const now = Date.now();
+            const ticks = states.map((state) => {
+                state.nextPollAt = now + this.sessionPollDelay(state);
+                return this.pollSession(telegram, opencode, state);
+            });
+            this.startPollMaintenance(telegram, opencode);
+            await Promise.allSettled(ticks);
         } finally {
-            this.pollInFlight = false;
+            this.pollRuns -= 1;
+            this.pollInFlight = this.pollRuns > 0;
+            this.pollLastAt = Date.now();
+            this.pollLastMs = this.pollLastAt - startedAt;
+            this.pollLastSessions = states.length;
+            this.recordPollDuration(this.pollLastMs);
+        }
+    }
+
+    private recordPollDuration(ms: number): void {
+        if (!Number.isFinite(ms) || ms < 0) return;
+        this.pollDurations.push(Math.round(ms));
+        if (this.pollDurations.length > 100) this.pollDurations.splice(0, this.pollDurations.length - 100);
+    }
+
+    private pollP95Ms(): number {
+        if (this.pollDurations.length === 0) return 0;
+        const sorted = [...this.pollDurations].sort((a, b) => a - b);
+        const index = Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1);
+        return sorted[Math.max(0, index)];
+    }
+
+    private startPollMaintenance(telegram: TelegramBotPlugin, opencode: OpencodePlugin): void {
+        this.launchBackgroundTask('health', 'health check', () => this.checkServerHealth(opencode));
+        this.launchBackgroundTask('probe', 'topic probe', () => this.probeWatchedTopics(telegram));
+        this.launchBackgroundTask('sync', 'session sync', () => this.syncSessions());
+    }
+
+    private launchBackgroundTask(key: string, label: string, run: () => Promise<void>): void {
+        if (this.agentStopping || this.maintenanceInFlight.has(key)) return;
+        const task = run().catch((error) => {
+            console.error(`Durevcode ${label} failed:`, error);
+        });
+        this.maintenanceInFlight.set(key, task);
+        this.backgroundTasks.add(task);
+        const cleanup = (): void => {
+            if (this.maintenanceInFlight.get(key) === task) this.maintenanceInFlight.delete(key);
+            this.backgroundTasks.delete(task);
+        };
+        void task.then(cleanup, cleanup);
+    }
+
+    private async settleBackgroundTasks(): Promise<void> {
+        while (this.backgroundTasks.size > 0) {
+            await Promise.allSettled([...this.backgroundTasks]);
         }
     }
 
@@ -13740,6 +13999,7 @@ export class DurevcodeAgent extends BaseAgent {
         telegram: TelegramBotPlugin,
         _opencode: OpencodePlugin,
         state: WatchedSession,
+        options?: { skipEventRead?: boolean },
     ): Promise<void> {
         if (this.agentStopping) return;
         const sessionId = state.session.id;
@@ -13774,7 +14034,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.sessionTickLive.set(sessionId, seq);
         this.sessionTickAt.set(sessionId, Date.now());
         try {
-            await this.runSessionTick(telegram, this.engineForState(state, _opencode), state);
+            await this.runSessionTick(telegram, this.engineForState(state, _opencode), state, options);
         } finally {
             if (this.sessionTickLive.get(sessionId) === seq) this.sessionTickLive.delete(sessionId);
             if (this.sessionTickSeq.get(sessionId) === seq) {
@@ -13788,6 +14048,7 @@ export class DurevcodeAgent extends BaseAgent {
         telegram: TelegramBotPlugin,
         opencode: OpencodePlugin,
         state: WatchedSession,
+        options?: { skipEventRead?: boolean },
     ): Promise<void> {
         if (this.agentStopping) return;
         if (this.isStaleEngineState(state)) return;
@@ -13802,28 +14063,33 @@ export class DurevcodeAgent extends BaseAgent {
         }
         const tickMark = Date.now();
         try {
-            if (state.threadId === null) {
-                await this.ensureThreadId(telegram, state, Date.now() >= this.attachSuppressedUntil);
-            }
-            await this.updateSession(telegram, state);
-            if (Date.now() - state.nativeActiveAt >= 5000) {
-                await this.hasActiveNativeSubagents(state).catch((error) => {
-                    console.debug('Durevcode native subagent activity check failed:', errorText(error));
-                });
-            }
-            await this.flushContendedRuns(telegram, state);
-            if (![...this.watched.values()].includes(state)) return;
-            await this.pumpPrompts(telegram, opencode, state);
-            await this.syncStopKeyboard(telegram, state);
-            await this.pollPermissions(telegram, opencode, state);
-            await this.pollQuestions(telegram, opencode, state);
-            if (!state.modeSynced) await this.syncSessionMode(telegram, state);
-            if (Date.now() - (this.gatedPermissionsAt.get(state.session.id) ?? 0) > GATED_PERMISSION_TTL_MS) {
-                void this.applyGatedPermissions(state.session.id, state.engine).catch((error) => {
-                    console.debug('Durevcode permission refresh failed:', errorText(error));
-                });
+            if (options?.skipEventRead) {
+                await this.updateLiveSession(telegram, state);
+            } else {
+                if (state.threadId === null) {
+                    await this.ensureThreadId(telegram, state, Date.now() >= this.attachSuppressedUntil);
+                }
+                await this.updateSession(telegram, state, options);
+                if (Date.now() - state.nativeActiveAt >= 5000) {
+                    await this.hasActiveNativeSubagents(state).catch((error) => {
+                        console.debug('Durevcode native subagent activity check failed:', errorText(error));
+                    });
+                }
+                await this.flushContendedRuns(telegram, state);
+                if (![...this.watched.values()].includes(state)) return;
+                await this.pumpPrompts(telegram, opencode, state);
+                await this.syncStopKeyboard(telegram, state);
+                await this.pollPermissions(telegram, opencode, state);
+                await this.pollQuestions(telegram, opencode, state);
+                if (!state.modeSynced) await this.syncSessionMode(telegram, state);
+                if (Date.now() - (this.gatedPermissionsAt.get(state.session.id) ?? 0) > GATED_PERMISSION_TTL_MS) {
+                    void this.applyGatedPermissions(state.session.id, state.engine).catch((error) => {
+                        console.debug('Durevcode permission refresh failed:', errorText(error));
+                    });
+                }
             }
         } catch (error) {
+            if (!options?.skipEventRead) this.pollErrorCount += 1;
             console.error(`Durevcode update failed for session ${state.session.id}:`, error);
         }
         const tickMs = Date.now() - tickMark;
@@ -13834,10 +14100,19 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async checkServerHealth(
         opencode: Pick<OpencodePlugin, 'health' | 'storeError'>,
+        kind: DurevengineKind = this.activeEngine,
     ): Promise<void> {
+        if (this.agentStopping) return;
         try {
             await opencode.health();
-        } catch {
+            if (this.agentStopping) return;
+            this.engineHealth.set(kind, { ok: true, at: Date.now(), error: null });
+        } catch (error) {
+            this.engineHealth.set(kind, {
+                ok: false,
+                at: Date.now(),
+                error: String(errorText(error)),
+            });
             if (this.serverOutageNoticed) return;
             console.warn(`Durevcode opencode server unreachable, retrying (source=${opencodeSourceDisplay(this.config.opencode.baseUrl)}).`);
             this.logServiceNotice(
@@ -13851,6 +14126,11 @@ export class DurevcodeAgent extends BaseAgent {
             this.logServiceNotice(`${checkIcon()} opencode server is back, streaming resumed.`);
         }
         const storeErr = typeof opencode.storeError === 'function' ? opencode.storeError() : null;
+        if (storeErr) {
+            this.engineHealth.set(kind, { ok: true, at: Date.now(), error: storeErr });
+        } else {
+            this.engineHealth.set(kind, { ok: true, at: Date.now(), error: null });
+        }
         if (storeErr) {
             if (!this.storeOutageNoticed) {
                 this.storeOutageNoticed = true;
@@ -14062,7 +14342,133 @@ export class DurevcodeAgent extends BaseAgent {
         }
     }
 
-    private async updateSession(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
+    private async updateLiveSession(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
+        if (this.agentStopping || this.isStaleEngineState(state) || this.plainLaneOnly(state)) return;
+        if (this.isForumLane(state) && state.threadId === null) return;
+        if (state.finalized) {
+            await this.flushEvents(telegram, state);
+            if ((state.stopMessageId !== null || state.stopButtonOn) && this.chatBackoffMs(this.chatIdOf(state)) <= 0) {
+                await this.syncStopKeyboard(telegram, state);
+            }
+            return;
+        }
+        await this.flushEvents(telegram, state);
+        await this.syncLiveTool(telegram, state);
+        if (this.chatBackoffMs(this.chatIdOf(state)) <= 0) await this.updateContext(telegram, state);
+        if (state.turnComplete && await this.autoFinishIfDone(telegram, state)) return;
+        await this.freeLimitNagTick(telegram, state);
+        if (state.freeLimitGated) {
+            await this.sendProgressTyping(telegram, state);
+            await this.syncStopKeyboard(telegram, state);
+            return;
+        }
+        await this.sendProgressTyping(telegram, state);
+        await this.syncStopKeyboard(telegram, state);
+        await this.syncThinkingMessage(telegram, state);
+    }
+
+    private async processSessionEvent(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        key: string,
+        event: RadarEvent,
+    ): Promise<boolean> {
+        const known = state.knownParts.get(key);
+        if (known !== undefined && known >= event.time) return false;
+        const sig = eventSignature(event);
+        const firstSeen = known === undefined;
+        const wasEverSeen = state.seenPartKeys.has(key);
+        state.seenPartKeys.add(key);
+        if (state.seenPartKeys.size > 5000) {
+            for (const stale of [...state.seenPartKeys].slice(0, 1000)) state.seenPartKeys.delete(stale);
+        }
+        state.knownParts.set(key, event.time);
+        if (state.knownParts.size > 2000) {
+            const oldest = [...state.knownParts.keys()].slice(0, 500);
+            for (const stale of oldest) {
+                state.knownParts.delete(stale);
+                state.knownEventSig.delete(stale);
+            }
+        }
+        if (this.engineReplayFloorAt > 0 && event.time <= this.engineReplayFloorAt) {
+            state.knownEventSig.set(key, sig);
+            return false;
+        }
+        if (this.stopQuiet(state)) return false;
+        if (state.needsEventBaseline && event.time <= state.baselineAt) {
+            state.knownEventSig.set(key, sig);
+            return false;
+        }
+        if (state.replayFloorSealed && event.time <= state.replayFloorAt
+            && (wasEverSeen || state.finalized)) {
+            state.knownEventSig.set(key, sig);
+            return false;
+        }
+        if (state.finalized && event.time <= state.finalizedAt) {
+            state.knownEventSig.set(key, sig);
+            return false;
+        }
+        const prevSig = state.knownEventSig.get(key);
+        state.knownEventSig.set(key, sig);
+        if (!firstSeen && prevSig === sig) {
+            state.lastEventAt = Date.now();
+            return false;
+        }
+        if (event.kind === 'reasoning') {
+            this.applyEvent(state, event);
+            state.thinkingActive = true;
+            if (state.thinkingSince === null) state.thinkingSince = Date.now();
+            const seq = reasoningEventSeq(key);
+            const covered = event.delta && state.reasoningSnapshotSeq !== null
+                && (seq ?? Number.MAX_SAFE_INTEGER) <= state.reasoningSnapshotSeq;
+            if (!covered) {
+                state.thinkingText = event.delta ? `${state.thinkingText}${event.text}` : event.text;
+            }
+            if (seq !== null) state.reasoningStoreSeq = Math.max(state.reasoningStoreSeq ?? 0, seq);
+            state.thinkingDeltaAt = Date.now();
+            this.armThinkingType(state);
+            return true;
+        }
+        if (event.kind === 'tool') {
+            if (firstSeen && !wasEverSeen) state.toolCalls += 1;
+            if (event.tool === 'question') return false;
+        }
+        if (event.kind === 'user') {
+            if (this.handleUserEvent(state, event)) return false;
+        }
+        this.applyEvent(state, event);
+        if (event.kind === 'step') {
+            if (isAbnormalStepFinish(event.finish)) await this.reportStepFailure(telegram, state, event.finish);
+            return true;
+        }
+        if (event.kind === 'tool' && (event.status === 'running' || state.liveTool?.key === key || state.liveCandidates.has(key))) {
+            this.routeLiveTool(state, key, event);
+            return true;
+        }
+        if (event.kind === 'tool' && event.status !== 'running' && state.liveTool
+            && state.liveTool.event.kind === 'tool'
+            && event.tool === state.liveTool.event.tool
+            && event.summary === state.liveTool.event.summary) {
+            if (
+                this.activeEngine === 'durevengine'
+                && state.liveTool.messageId === null
+                && !state.liveTool.done
+            ) {
+                state.liveTool.event = event;
+                state.liveTool.done = true;
+                return true;
+            }
+            state.liveTool = null;
+        }
+        this.requeueToolEvent(state, key, event);
+        return true;
+    }
+
+    private async updateSession(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+        options?: { skipEventRead?: boolean },
+    ): Promise<void> {
         if (this.plainLaneOnly(state)) return;
         const opencode = this.engineOrNull(state);
         if (!opencode) return;
@@ -14097,11 +14503,15 @@ export class DurevcodeAgent extends BaseAgent {
         await this.checkConfirm(telegram, opencode, state);
 
         let pairs: SessionEvent[] = [];
-        try {
-            pairs = await opencode.readEvents(state.session.id, EVENT_READ_LIMIT);
-        } catch (error) {
-            console.debug('Durevcode parts read failed:', errorText(error));
-            return;
+        if (!options?.skipEventRead) {
+            try {
+                pairs = await opencode.readEvents(state.session.id, EVENT_READ_LIMIT);
+                state.lastReconciliationAt = Date.now();
+            } catch (error) {
+                this.pollErrorCount += 1;
+                console.debug('Durevcode parts read failed:', errorText(error));
+                return;
+            }
         }
 
         let newestEventTime = state.replayFloorAt;
@@ -14109,99 +14519,24 @@ export class DurevcodeAgent extends BaseAgent {
             const known = state.knownParts.get(key);
             if (known !== undefined && known >= event.time) continue;
             if (event.time > newestEventTime) newestEventTime = event.time;
-            const sig = eventSignature(event);
-            const firstSeen = known === undefined;
-            const wasEverSeen = state.seenPartKeys.has(key);
-            state.seenPartKeys.add(key);
-            if (state.seenPartKeys.size > 5000) {
-                for (const stale of [...state.seenPartKeys].slice(0, 1000)) state.seenPartKeys.delete(stale);
-            }
-            state.knownParts.set(key, event.time);
-            if (state.knownParts.size > 2000) {
-                const oldest = [...state.knownParts.keys()].slice(0, 500);
-                for (const stale of oldest) {
-                    state.knownParts.delete(stale);
-                    state.knownEventSig.delete(stale);
-                }
-            }
-            if (this.engineReplayFloorAt > 0 && event.time <= this.engineReplayFloorAt) {
-                state.knownEventSig.set(key, sig);
-                continue;
-            }
-            if (this.stopQuiet(state)) continue;
-            if (state.needsEventBaseline && event.time <= state.baselineAt) {
-                state.knownEventSig.set(key, sig);
-                continue;
-            }
-            if (state.replayFloorSealed && event.time <= state.replayFloorAt
-                && (wasEverSeen || state.finalized)) {
-                state.knownEventSig.set(key, sig);
-                continue;
-            }
-            if (state.finalized && event.time <= state.finalizedAt) {
-                state.knownEventSig.set(key, sig);
-                continue;
-            }
-            const prevSig = state.knownEventSig.get(key);
-            state.knownEventSig.set(key, sig);
-            if (!firstSeen && prevSig === sig) {
-                state.lastEventAt = Date.now();
-                continue;
-            }
-            if (event.kind === 'reasoning') {
-                this.applyEvent(state, event);
-                state.thinkingActive = true;
-                if (state.thinkingSince === null) state.thinkingSince = Date.now();
-                const seq = reasoningEventSeq(key);
-                const covered = event.delta && state.reasoningSnapshotSeq !== null
-                    && (seq ?? Number.MAX_SAFE_INTEGER) <= state.reasoningSnapshotSeq;
-                if (!covered) {
-                    state.thinkingText = event.delta ? `${state.thinkingText}${event.text}` : event.text;
-                }
-                if (seq !== null) state.reasoningStoreSeq = Math.max(state.reasoningStoreSeq ?? 0, seq);
-                state.thinkingDeltaAt = Date.now();
-                this.armThinkingType(state);
-                continue;
-            }
-            if (event.kind === 'tool') {
-                if (firstSeen && !wasEverSeen) state.toolCalls += 1;
-                if (event.tool === 'question') continue;
-            }
-            if (event.kind === 'user') {
-                if (this.handleUserEvent(state, event)) continue;
-            }
-            this.applyEvent(state, event);
-            if (event.kind === 'step') {
-                if (isAbnormalStepFinish(event.finish)) await this.reportStepFailure(telegram, state, event.finish);
-                continue;
-            }
-            if (event.kind === 'tool' && (event.status === 'running' || state.liveTool?.key === key || state.liveCandidates.has(key))) {
-                this.routeLiveTool(state, key, event);
-                continue;
-            }
-            if (event.kind === 'tool' && event.status !== 'running' && state.liveTool
-                && state.liveTool.event.kind === 'tool'
-                && event.tool === state.liveTool.event.tool
-                && event.summary === state.liveTool.event.summary) {
-                if (
-                    this.activeEngine === 'durevengine'
-                    && state.liveTool.messageId === null
-                    && !state.liveTool.done
-                ) {
-                    state.liveTool.event = event;
-                    state.liveTool.done = true;
-                    continue;
-                }
-                state.liveTool = null;
-            }
-            this.requeueToolEvent(state, key, event);
+            await this.processSessionEvent(telegram, state, key, event);
         }
-        if (newestEventTime > state.replayFloorAt) state.replayFloorAt = newestEventTime;
-        state.replayFloorSealed = true;
-        state.needsEventBaseline = false;
+        if (!options?.skipEventRead) {
+            if (newestEventTime > state.replayFloorAt) state.replayFloorAt = newestEventTime;
+            state.replayFloorSealed = true;
+            state.needsEventBaseline = false;
+        }
 
         if (state.finalized) {
             await this.flushEvents(telegram, state);
+            if ((state.stopMessageId !== null || state.stopButtonOn) && this.chatBackoffMs(this.chatIdOf(state)) <= 0) {
+                const stopBefore = state.stopMessageId;
+                const buttonBefore = state.stopButtonOn;
+                await this.syncStopKeyboard(telegram, state);
+                if (state.stopMessageId !== stopBefore || state.stopButtonOn !== buttonBefore) {
+                    this.savePersistedCoalesced();
+                }
+            }
             return;
         }
 
@@ -14252,7 +14587,7 @@ export class DurevcodeAgent extends BaseAgent {
 
         if (!state.finalized && !state.turnPending && !canNudge && idleFor >= this.config.durevcode.idleSec * 1000 && hasWork && state.promptQueue.length === 0) {
             if (this.chatBackoffMs(this.chatIdOf(state)) > 0 || Date.now() < this.upstreamBackoffUntil) return;
-            if (state.liveTool || state.liveCandidates.size > 0) return;
+            if (hasUnfinishedLiveTool(state, Date.now()) || state.liveCandidates.size > 0) return;
             if (this.contendedRuns.some((run) => run.ownerId === state.session.id && !run.finished)) return;
             if (await this.hasActiveNativeSubagents(state)) return;
             await this.finalizeSession(telegram, state);
@@ -14275,10 +14610,11 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async probeWatchedTopics(telegram: TelegramBotPlugin): Promise<void> {
-        if (!this.threadsEnabled) return;
+        if (this.agentStopping || !this.threadsEnabled) return;
         if (Date.now() < this.rateLimitedUntil) return;
         const now = Date.now();
         for (const [sessionId, state] of [...this.watched]) {
+            if (this.agentStopping) return;
             if (state.threadId === null) continue;
             if (!this.isForumLane(state)) continue;
             if (this.chatBackoffMs(this.chatIdOf(state)) > 0) continue;
@@ -14981,6 +15317,7 @@ export class DurevcodeAgent extends BaseAgent {
         state.autoNudges += 1;
         state.lastNudgeAt = Date.now();
         state.turnComplete = false;
+        state.turnFinishedAt = 0;
         if (!armed) {
             state.whipArmedAt = Date.now();
             state.laneReplyTo = null;
@@ -15058,20 +15395,32 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async autoFinishIfDone(telegram: TelegramBotPlugin, state: WatchedSession): Promise<boolean> {
-        if (!this.settingBool('autoFinish', this.stateScope(state))) return false;
-        if (Date.now() - this.engineSwitchedAt < DurevcodeAgent.ENGINE_SWITCH_SETTLE_MS) return false;
-        if (state.turnPending) return false;
-        if (!state.turnComplete) return false;
-        if (state.lastText === '') return false;
-        if (this.engineKindOf(state) === 'durevengine' && !state.answerSinceTool) return false;
-        if (state.finalized || state.stopping) return false;
-        if (state.promptQueue.length > 0 || state.confirming || state.cliRun) return false;
-        if (state.pending.length > 0 || state.pendingTodos || state.liveTool) return false;
-        if (state.knownQuestions.length > 0 || state.knownPerms.length > 0) return false;
-        if (this.contendedRuns.some((run) => run.ownerId === state.session.id && !run.finished)) return false;
-        if (await this.hasActiveNativeSubagents(state)) return false;
-        if (this.stopQuiet(state)) return false;
-        if (this.chatBackoffMs(this.chatIdOf(state)) > 0) return false;
+        const block = (reason: string): false => {
+            if (state.turnComplete && state.lastAutoFinishBlock !== reason) {
+                state.lastAutoFinishBlock = reason;
+                this.logger.debug(`Durevcode auto-finish waiting (session=${state.session.id} reason=${reason}).`);
+            }
+            return false;
+        };
+        if (!this.settingBool('autoFinish', this.stateScope(state))) return block('disabled');
+        if (Date.now() - this.engineSwitchedAt < DurevcodeAgent.ENGINE_SWITCH_SETTLE_MS) return block('engine-settle');
+        if (state.turnPending) return block('turn-pending');
+        if (!state.turnComplete) {
+            state.lastAutoFinishBlock = '';
+            return false;
+        }
+        if (state.lastText === '') return block('no-answer');
+        if (this.engineKindOf(state) === 'durevengine' && !state.answerSinceTool) return block('no-answer-after-tool');
+        if (state.finalized || state.stopping) return block('already-closed');
+        if (state.promptQueue.length > 0 || state.confirming || state.cliRun) return block('active-dispatch');
+        if (state.pending.length > 0 || state.pendingTodos) return block('pending-delivery');
+        if (hasUnfinishedLiveTool(state, Date.now())) return block('live-tool');
+        if (state.knownQuestions.length > 0 || state.knownPerms.length > 0) return block('user-input');
+        if (this.contendedRuns.some((run) => run.ownerId === state.session.id && !run.finished)) return block('subagent-run');
+        if (await this.hasActiveNativeSubagents(state)) return block('native-subagent');
+        if (this.stopQuiet(state)) return block('stop-quiet');
+        if (this.chatBackoffMs(this.chatIdOf(state)) > 0) return block('chat-backoff');
+        state.lastAutoFinishBlock = '';
         this.logger.info(`Durevcode finished a turn on its own (session=${state.session.id} thread=${state.threadId}).`);
         await this.finalizeSession(telegram, state);
         await this.finishNotice(telegram, state);

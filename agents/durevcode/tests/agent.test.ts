@@ -1,10 +1,11 @@
 import { strict as assert } from 'assert';
+import * as http from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Message, CallbackQuery } from '@ton-ai/telegram-bot-api';
 import { PermissionDecision, SessionRow } from '@ton-ai/opencode';
-import { DurevcodeAgent, PLUGIN_NAMES, normalizeEventSignature, eventSignature, signatureHash, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, isFileModifyingTool, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho } from '../agent';
+import { DurevcodeAgent, PLUGIN_NAMES, normalizeEventSignature, eventSignature, signatureHash, isSubagentSession, isMessageNotModifiedError, isThreadGoneError, isThreadClosedError, isTopicNotModifiedError, hasUnfinishedLiveTool, isUpstreamServerError, isRateLimitError, isBackoffGateSignal, backoffGateError, getRetryAfterSec, isMessageGoneError, isPinRightsError, isPermanentPromptError, hasSessionWork, rankSessionIds, isStaleEmptyWatch, selectSessionIds, serverErrorText, isAbortedServerError, isFileModifyingTool, explainModelError, modelErrorNotice, serverEventSessionId, unwrapServerPartEvent, serverEventError, serverEventAssistantMessageId, serverErrorIsDuplicate, DUREVCODE_THREAD_TIMINGS, instantResolveQuestion, questionDoneRow, questionPicksComplete, setBotLang, botLangOf, stripPromptDirectiveEcho, stripEngineHandoff } from '../agent';
 import { DUREVENGINE_PROVIDERS } from '@ton-ai/durevengine';
 import * as enPack from '../langs/en';
 import * as ruPack from '../langs/ru';
@@ -26,6 +27,7 @@ function stubTelegram() {
     let pinImpl: ((params: Record<string, unknown>) => Promise<unknown>) | null = null;
     let typingImpl: ((params: Record<string, unknown>) => Promise<boolean>) | null = null;
     let markupImpl: ((params: Record<string, unknown>) => Promise<unknown>) | null = null;
+    let deleteImpl: ((params: Record<string, unknown>) => Promise<unknown>) | null = null;
     let ackImpl: ((params: Record<string, unknown>) => Promise<boolean>) | null = null;
     let nextThreadId = 7;
     let sentId = 100;
@@ -82,6 +84,7 @@ function stubTelegram() {
         },
         deleteMessage: async (params: Record<string, unknown>) => {
             calls.push({ op: 'delete', params, at: stamp() });
+            if (deleteImpl) return deleteImpl(params);
             return true;
         },
         setMyCommands: async (params: Record<string, unknown>) => {
@@ -133,6 +136,7 @@ function stubTelegram() {
         setPinImpl: (fn: typeof pinImpl) => { pinImpl = fn; },
         setTypingImpl: (fn: typeof typingImpl) => { typingImpl = fn; },
         setMarkupImpl: (fn: typeof markupImpl) => { markupImpl = fn; },
+        setDeleteImpl: (fn: typeof deleteImpl) => { deleteImpl = fn; },
         setDownloadImpl: (fn: typeof downloadImpl) => { downloadImpl = fn; },
         setDraftImpl: (fn: typeof draftImpl) => { draftImpl = fn; },
         setTopicNameImpl: (fn: typeof topicNameImpl) => { topicNameImpl = fn; },
@@ -1783,7 +1787,32 @@ describe('durevcode forum control', () => {
             { permission: 'external_directory', pattern: '*', action: 'ask' },
             { permission: 'bash', pattern: '*', action: 'ask' },
             { permission: 'webfetch', pattern: '*', action: 'ask' },
+            { permission: 'read', pattern: '*.env', action: 'deny' },
+            { permission: 'read', pattern: '*.env.*', action: 'deny' },
+            { permission: 'read', pattern: '*.env.example', action: 'allow' },
+            { permission: 'edit', pattern: '*.env', action: 'deny' },
+            { permission: 'edit', pattern: '*.env.*', action: 'deny' },
+            { permission: 'edit', pattern: '*.env.example', action: 'allow' },
         ]);
+    });
+
+    test('engines without path-scoped session permissions are not patched as if gated', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            isEngineActive: () => boolean;
+            getPlugin: () => unknown;
+            applyGatedPermissions: (sessionId: string, kind: string) => Promise<void>;
+        };
+        let calls = 0;
+        agent.isEngineActive = () => true;
+        agent.getPlugin = () => ({
+            setSessionPermissions: async () => {
+                calls += 1;
+                return true;
+            },
+        });
+        await agent.applyGatedPermissions('ses_test01', 'claudecode');
+        await agent.applyGatedPermissions('ses_test01', 'durevengine');
+        assert.equal(calls, 0, 'ClaudeCode uses CLI permissions and DurevEngine uses its native guard');
     });
 
     test('gated permissions are not patched twice when the server already reports them', async () => {
@@ -1795,6 +1824,12 @@ describe('durevcode forum control', () => {
             { permission: 'external_directory', pattern: '*', action: 'ask' },
             { permission: 'bash', pattern: '*', action: 'ask' },
             { permission: 'webfetch', pattern: '*', action: 'ask' },
+            { permission: 'read', pattern: '*.env', action: 'deny' },
+            { permission: 'read', pattern: '*.env.*', action: 'deny' },
+            { permission: 'read', pattern: '*.env.example', action: 'allow' },
+            { permission: 'edit', pattern: '*.env', action: 'deny' },
+            { permission: 'edit', pattern: '*.env.*', action: 'deny' },
+            { permission: 'edit', pattern: '*.env.example', action: 'allow' },
         ];
         (agent as unknown as { isPluginActive: () => boolean }).isPluginActive = () => true;
         (agent as unknown as { getPlugin: () => unknown }).getPlugin = () => ({
@@ -1828,6 +1863,12 @@ describe('durevcode forum control', () => {
         assert.deepEqual(applied, [[
             { permission: 'external_directory', pattern: '*', action: 'ask' },
             { permission: 'webfetch', pattern: '*', action: 'ask' },
+            { permission: 'read', pattern: '*.env', action: 'deny' },
+            { permission: 'read', pattern: '*.env.*', action: 'deny' },
+            { permission: 'read', pattern: '*.env.example', action: 'allow' },
+            { permission: 'edit', pattern: '*.env', action: 'deny' },
+            { permission: 'edit', pattern: '*.env.*', action: 'deny' },
+            { permission: 'edit', pattern: '*.env.example', action: 'allow' },
         ]]);
     });
 
@@ -1846,7 +1887,10 @@ describe('durevcode forum control', () => {
         });
         await attachWatched(agent, telegram);
         assert.equal(applied.length, 1);
-        assert.deepEqual(applied[0].map((rule) => rule.permission), ['edit', 'external_directory', 'bash']);
+        assert.deepEqual(
+            applied[0].map((rule) => rule.permission),
+            ['edit', 'external_directory', 'bash', 'edit', 'edit', 'edit'],
+        );
     });
 
     test('failing to gate permissions does not break the attach', async () => {
@@ -3501,15 +3545,16 @@ describe('durevcode forum control', () => {
         const reopened = calls.slice(fresh.length).filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Settings')).pop();
         assert.ok(reopened, 'a fresh settings card is posted');
         const wideRows = (reopened.params as { reply_markup?: { inline_keyboard?: Array<Array<unknown>> } } | undefined)?.reply_markup?.inline_keyboard ?? [];
-        assert.equal(wideRows.length, 7, 'thirteen buttons land in seven rows');
+        assert.equal(wideRows.length, 8, 'fourteen buttons land in eight rows with reset on its own');
         assert.ok(wideRows.slice(0, 6).every((row) => row.length === 2), 'the fresh card pairs two buttons per row');
-        assert.equal((wideRows[6] as Array<unknown> | undefined)?.length, 1, 'the odd reset button owns the last row');
+        assert.equal((wideRows[6] as Array<unknown> | undefined)?.length, 1, 'the odd setting owns the extra row');
+        assert.equal((wideRows[7] as Array<unknown> | undefined)?.length, 1, 'the reset button owns the last row');
         const wideCard = markup.call(agent, topic).inline_keyboard;
         await agent.handleCallback(telegram, fake.opencode, queryFor('cb-twocols-2', 'set:twoColumns', wideCard) as never);
         assert.ok(markup.call(agent, topic).inline_keyboard.every((row) => row.length === 1), 'the value is back to baseline');
         const edit2 = [...calls].reverse().find((c) => c.op === 'edit');
         const editedRows2 = (edit2?.params as { reply_markup?: { inline_keyboard?: Array<Array<unknown>> } } | undefined)?.reply_markup?.inline_keyboard ?? [];
-        assert.equal(editedRows2.length, 7, 'the wide card keeps its paired layout while the toggle is off');
+        assert.equal(editedRows2.length, 8, 'the wide card keeps its paired layout while the toggle is off');
         assert.ok(editedRows2.slice(0, 6).every((row) => row.length === 2), 'the wide card still pairs buttons in place');
     });
 
@@ -4658,12 +4703,16 @@ describe('durevcode forum control', () => {
         assert.equal(forum.threadId, 8, 'the dm turn keeps the forum topic binding');
         assert.equal(forum.laneChatId, 7, 'the dm turn routes the same session into the bot chat');
         assert.deepEqual(fake.prompts, [{ sessionId: 'ses_test01', text: 'hello dm' }]);
-        assert.equal(
-            calls.filter((c) => c.op === 'send' && (c.params as Record<string, unknown>).chat_id === 7).length,
-            0,
-            'the bot chat gets no context card or stop control',
+        const dmControl = calls.filter((c) => c.op === 'send' && (c.params as Record<string, unknown>).chat_id === 7);
+        assert.ok(
+            dmControl.some((c) => JSON.stringify((c.params as Record<string, unknown>).reply_markup ?? '').includes('stop:ses_test01')),
+            'the bot chat gets a stop control while the task runs',
         );
-        assert.equal(calls.filter((c) => c.op === 'send').length, 0, 'nothing is posted while no answer events exist');
+        assert.ok(
+            dmControl.every((c) => !String((c.params as Record<string, unknown>).text ?? '').startsWith('Context')),
+            'the bot chat still gets no context card',
+        );
+        assert.equal(calls.filter((c) => c.op === 'send').length, dmControl.length, 'nothing else is posted while no answer events exist');
         assert.equal(calls.filter((c) => c.op === 'create').length, 0, 'the dm lane never creates a topic');
         const dmState = forum as unknown as {
             pending: Array<Record<string, unknown>>;
@@ -4681,6 +4730,16 @@ describe('durevcode forum control', () => {
             calls.every((c) => c.op !== 'send' || (c.params as Record<string, unknown>).chat_id === 7),
             'dm answers never touch the forum chat',
         );
+        (forum as unknown as { finalized: boolean; lastPromptAt: number; stopMessageId: number | null }).finalized = true;
+        (forum as unknown as { lastPromptAt: number }).lastPromptAt = 0;
+        await agent.syncStopKeyboard(telegram, forum);
+        assert.equal(
+            (forum as unknown as { stopMessageId: number | null }).stopMessageId,
+            null,
+            'the dm stop control retires when the turn closes',
+        );
+        assert.ok(calls.some((c) => c.op === 'delete' && (c.params as Record<string, unknown>).chat_id === 7), 'the dm stop control message is deleted');
+        (forum as unknown as { finalized: boolean }).finalized = false;
         const saved = JSON.parse(readFileSync(
             (agent as unknown as { config: { durevcode: { statePath: string } } }).config.durevcode.statePath,
             'utf8',
@@ -6836,11 +6895,13 @@ describe('durevcode thread binding survival', () => {
         live.promptQueue = ['next hammer prompt'];
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, live);
         assert.equal(live.stopMessageId, 4242, 'the control survives a boundary while the backlog is deep');
-        const midRetires = calls.filter((c) => c.op === 'markup' && Array.isArray((c.params as Record<string, unknown>).inline_keyboard) && ((c.params as Record<string, unknown>).inline_keyboard as unknown[]).length === 0).length;
+        const midRetires = calls.filter((c) => c.op === 'delete' && (c.params as Record<string, unknown>).message_id === 4242).length;
         live.promptQueue = [];
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, live);
         assert.equal(live.stopMessageId, null, 'the control retires once the backlog drains');
-        assert.ok(midRetires === 0 && calls.some((c) => c.op === 'markup'), 'exactly one retired markup after the drain');
+        const deletes = calls.filter((c) => c.op === 'delete' && (c.params as Record<string, unknown>).message_id === 4242).length;
+        assert.equal(midRetires, 0, 'no retire happens while the backlog is deep');
+        assert.equal(deletes, 1, 'the control message is removed exactly once after the drain');
     }, 12000);
 
     test('a stop control 429 feeds the governor markup class', async () => {
@@ -7097,11 +7158,11 @@ describe('durevcode thread binding survival', () => {
         assert.ok(finalizeAt > 0, 'the thinking finalize edit landed');
         assert.ok(pinAt > 0, 'the pinned context refresh landed');
         assert.ok(pinAt - finalizeAt >= 350, `the pin refresh waits its jittered gap (${pinAt - finalizeAt}ms)`);
-        assert.equal(calls.filter((c) => c.op === 'markup').length, 0, 'a deep backlog keeps the control up, no retire at the boundary');
+        assert.equal(calls.filter((c) => c.op === 'delete').length, 0, 'a deep backlog keeps the control up, no retire at the boundary');
         state.promptQueue.length = 0;
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, state);
-        const retireAt = calls.find((c) => c.op === 'markup')?.at ?? 0;
-        assert.ok(retireAt > 0, 'the control retires once the backlog drains');
+        const retireAt = calls.find((c) => c.op === 'delete' && (c.params as Record<string, unknown>).message_id === 990)?.at ?? 0;
+        assert.ok(retireAt > 0, 'the control is deleted once the backlog drains');
         assert.equal(state.stopMessageId, null, 'the retired control releases its id');
     }, 10000);
 
@@ -7815,7 +7876,7 @@ describe('durevcode poll fanout', () => {
         assert.equal((agent as unknown as { pollInFlight: boolean }).pollInFlight, false);
     });
 
-    test('fanout limit caps parallel sessions', async () => {
+    test('watched sessions tick independently in one poll round', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
             getPlugin: (name: string) => unknown;
         };
@@ -7841,7 +7902,172 @@ describe('durevcode poll fanout', () => {
                 });
         await agent.pollTick(telegram);
         assert.equal(reads, 4);
-        assert.ok(maxActive <= 3);
+        assert.equal(maxActive, 4);
+        await (agent as unknown as { settleBackgroundTasks: () => Promise<void> }).settleBackgroundTasks();
+    });
+
+    test('a slow session tick does not hold another session', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+        };
+        const { telegram } = stubTelegram();
+        await attachMany(agent, telegram, ['ses_slowA', 'ses_fastB']);
+        let releaseSlow!: () => void;
+        const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+        let slowEntered!: () => void;
+        const slowStart = new Promise<void>((resolve) => { slowEntered = resolve; });
+        let fastDone!: () => void;
+        const fastFinished = new Promise<void>((resolve) => { fastDone = resolve; });
+        agent.getPlugin = (name: string) =>
+            name === 'telegram-bot-api'
+                ? telegram
+                : fanoutOpencode({
+                    readEvents: async (sessionId: string) => {
+                        if (sessionId === 'ses_slowA') {
+                            slowEntered();
+                            await slowGate;
+                        } else if (sessionId === 'ses_fastB') {
+                            fastDone();
+                        }
+                        return [];
+                    },
+                });
+        const tick = agent.pollTick(telegram);
+        await slowStart;
+        await fastFinished;
+        releaseSlow();
+        await tick;
+        await (agent as unknown as { settleBackgroundTasks: () => Promise<void> }).settleBackgroundTasks();
+    });
+
+    test('a stuck session does not block the next poll of another session', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+        };
+        const { telegram } = stubTelegram();
+        await attachMany(agent, telegram, ['ses_stuckA', 'ses_fastB']);
+        let releaseSlow!: () => void;
+        const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+        let slowEntered!: () => void;
+        const slowStart = new Promise<void>((resolve) => { slowEntered = resolve; });
+        let fastRuns = 0;
+        let firstFastDone!: () => void;
+        const firstFast = new Promise<void>((resolve) => { firstFastDone = resolve; });
+        agent.getPlugin = (name: string) =>
+            name === 'telegram-bot-api'
+                ? telegram
+                : fanoutOpencode({
+                    readEvents: async (sessionId: string) => {
+                        if (sessionId === 'ses_stuckA') {
+                            slowEntered();
+                            await slowGate;
+                            return [];
+                        }
+                        if (sessionId === 'ses_fastB') {
+                            fastRuns += 1;
+                            if (fastRuns === 1) firstFastDone();
+                        }
+                        return [];
+                    },
+                });
+        const first = agent.pollTick(telegram);
+        await slowStart;
+        await firstFast;
+        for (let i = 0; i < 100; i += 1) {
+            if (!(agent as unknown as { sessionTicks: Set<string> }).sessionTicks.has('ses_fastB')) break;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        const second = agent.pollTick(telegram);
+        await second;
+        assert.equal(fastRuns, 2, 'the second tick must update the fast session while the first session is still stuck');
+        releaseSlow();
+        await first;
+        await (agent as unknown as { settleBackgroundTasks: () => Promise<void> }).settleBackgroundTasks();
+    });
+
+    test('slow maintenance does not delay session ticks', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+            syncSessions: () => Promise<void>;
+            settleBackgroundTasks: () => Promise<void>;
+        };
+        const { telegram } = stubTelegram();
+        await attachMany(agent, telegram, ['ses_maintA']);
+        let releaseSync!: () => void;
+        const syncGate = new Promise<void>((resolve) => { releaseSync = resolve; });
+        agent.syncSessions = () => syncGate;
+        let reads = 0;
+        agent.getPlugin = (name: string) =>
+            name === 'telegram-bot-api'
+                ? telegram
+                : fanoutOpencode({
+                    readEvents: async () => {
+                        reads += 1;
+                        return [];
+                    },
+                });
+        await agent.pollTick(telegram);
+        assert.equal(reads, 1, 'session ticks must not wait for background maintenance');
+        releaseSync();
+        await agent.settleBackgroundTasks();
+    });
+
+    test('poll schedule backs off settled sessions and keeps active ones on the base cadence', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+            pollSchedule: () => Promise<void>;
+            settleBackgroundTasks: () => Promise<void>;
+            watched: Map<string, {
+                finalized: boolean;
+                stopMessageId: number | null;
+                stopButtonOn: boolean;
+                promptQueue: string[];
+                confirming: unknown;
+                cliRun: unknown;
+                thinkingActive: boolean;
+                pending: unknown[];
+                pendingTodos: boolean;
+                knownQuestions: string[];
+                knownPerms: string[];
+                turnPending: boolean;
+                liveTool: unknown;
+                liveCandidates: Map<string, unknown>;
+                priorityReplies: unknown[];
+                nextPollAt: number;
+            }>;
+        };
+        const { telegram } = stubTelegram();
+        await attachMany(agent, telegram, ['ses_idle01', 'ses_live01']);
+        const idle = agent.watched.get('ses_idle01')!;
+        idle.finalized = true;
+        idle.stopMessageId = null;
+        idle.stopButtonOn = false;
+        idle.promptQueue = [];
+        idle.nextPollAt = 0;
+        const live = agent.watched.get('ses_live01')!;
+        live.nextPollAt = 0;
+        const reads: string[] = [];
+        agent.getPlugin = (name: string) =>
+            name === 'telegram-bot-api'
+                ? telegram
+                : fanoutOpencode({
+                    readEvents: async (sessionId: string) => {
+                        reads.push(sessionId);
+                        return [];
+                    },
+                });
+        await agent.pollSchedule();
+        assert.deepEqual(reads.sort(), ['ses_idle01', 'ses_live01']);
+        await agent.pollSchedule();
+        assert.equal(reads.length, 2, 'nothing is due again at the same instant');
+        now += 1000;
+        await agent.pollSchedule();
+        assert.equal(reads.filter((id) => id === 'ses_live01').length, 2, 'the active session keeps the base cadence');
+        assert.equal(reads.filter((id) => id === 'ses_idle01').length, 1, 'the settled session stays on the slower backup interval');
+        now += 4000;
+        await agent.pollSchedule();
+        assert.equal(reads.filter((id) => id === 'ses_idle01').length, 2, 'the settled session is still polled as a backup');
+        await agent.settleBackgroundTasks();
     });
 
     test('one failing session does not stop the round', async () => {
@@ -9571,6 +9797,80 @@ describe('durevcode stop control', () => {
         assert.equal(state.stopButtonOn, false, 'the button must stay hidden while the session stays finished');
     });
 
+    test('a late text update after stop keeps the turn complete until a new prompt', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            turnComplete: boolean;
+            turnTextSeen: boolean;
+            lastText: string;
+            promptQueue: string[];
+        };
+        const applyEvent = (s: unknown, event: unknown) =>
+            (agent as unknown as { applyEvent: (state: unknown, event: unknown) => void }).applyEvent(s, event);
+        applyEvent(state, { kind: 'text', text: 'final report', time: now });
+        applyEvent(state, { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: now + 10 });
+        assert.equal(state.turnComplete, true);
+        applyEvent(state, { kind: 'text', text: 'final report', time: now + 5 });
+        assert.equal(state.turnComplete, true, 'a late text part from the completed turn must not reopen it');
+        assert.equal(state.lastText, 'final report');
+        applyEvent(state, { kind: 'text', text: 'synthetic follow-up', time: now + 20 });
+        assert.equal(state.turnComplete, false, 'assistant output after the finished turn starts a fresh turn');
+        applyEvent(state, { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: now + 30 });
+        assert.equal(state.turnComplete, true);
+        applyEvent(state, { kind: 'user', text: 'external task', time: now + 40 });
+        assert.equal(state.turnComplete, false, 'a new user prompt starts a fresh turn');
+    });
+
+    test('a finalized tick retries a stop control left behind by a failed finalize', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+        };
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as StopState & {
+            finalized: boolean;
+            stopMessageId: number | null;
+            stopButtonOn: boolean;
+            contextMessageId: number | null;
+            lastPromptAt: number;
+            turnComplete: boolean;
+            lastText: string;
+        };
+        state.finalized = true;
+        state.turnComplete = true;
+        state.lastText = 'done';
+        state.stopMessageId = 900;
+        state.stopButtonOn = true;
+        state.contextMessageId = 5;
+        state.lastPromptAt = 0;
+        state.stoppedAt = 0;
+        calls.length = 0;
+        agent.getPlugin = (name: string) =>
+            name === 'telegram-bot-api'
+                ? telegram
+                : {
+                    getSession: async () => ({ ...SESSION }),
+                    readEvents: async () => [],
+                    readTodos: async () => [],
+                    getModelLimit: async () => null,
+                    readContextSnapshot: async () => null,
+                    listSessions: async () => [],
+                    renameSession: async () => true,
+                    listPermissions: async () => [],
+                    listQuestions: async () => [],
+                };
+        await (agent as unknown as { updateSession: (t: unknown, s: unknown) => Promise<void> }).updateSession(telegram, state);
+        assert.equal(state.stopMessageId, null, 'the residual stop control must retire on a later tick');
+        assert.equal(state.stopButtonOn, false, 'the pinned card must drop its stop button');
+        assert.ok(calls.some((c) => c.op === 'delete' && (c.params as Record<string, unknown>).message_id === 900), 'the stop control message must be removed');
+        const retired = calls.filter(
+            (c) => c.op === 'markup'
+                && JSON.stringify((c.params as { reply_markup?: unknown }).reply_markup) === '{"inline_keyboard":[]}',
+        );
+        assert.equal(retired.length, 1, 'the pinned card markup must be cleared');
+        assert.equal((retired[0].params as Record<string, unknown>).message_id, 5);
+    });
+
     test('finish notices are deduped only within a short window', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls } = stubTelegram();
@@ -9585,6 +9885,50 @@ describe('durevcode stop control', () => {
         assert.equal(finishSends(), 1, 'a second notice inside the window is suppressed');
         await finishNotice(telegram, state, now + 40_000);
         assert.equal(finishSends(), 2, 'the next completion posts its own notice');
+        const tracked = state as unknown as { turnFinishedAt: number };
+        tracked.turnFinishedAt = now + 50_000;
+        await finishNotice(telegram, state, now + 41_000);
+        assert.equal(finishSends(), 3, 'a new finished turn gets its notice even inside the short window');
+        await finishNotice(telegram, state, now + 42_000);
+        assert.equal(finishSends(), 3, 'the same finished turn is not announced twice');
+    });
+
+    test('finish notices can be disabled without disabling auto-finish', async () => {
+        const agent = makeAgent({ finishNotices: false }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            lastText: string;
+            turnComplete: boolean;
+            finalized: boolean;
+            turnFinishedAt: number;
+        };
+        state.lastText = 'done';
+        state.turnComplete = true;
+        state.turnFinishedAt = now;
+        await (agent as unknown as { autoFinishIfDone: (t: unknown, s: unknown) => Promise<boolean> }).autoFinishIfDone(telegram, state);
+        assert.equal(state.finalized, true, 'auto-finish still closes the turn');
+        assert.equal(
+            calls.some((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes(enPack.FINISHED_AGAIN)),
+            false,
+            'the finish notice is suppressed by its own setting',
+        );
+    });
+
+    test('disabling auto-finish keeps the turn open until idle without suppressing notices', async () => {
+        const agent = makeAgent({ autoFinish: false }) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            lastText: string;
+            turnComplete: boolean;
+            turnFinishedAt: number;
+            finalized: boolean;
+        };
+        state.lastText = 'done';
+        state.turnComplete = true;
+        state.turnFinishedAt = now;
+        const result = await (agent as unknown as { autoFinishIfDone: (t: unknown, s: unknown) => Promise<boolean> }).autoFinishIfDone(telegram, state);
+        assert.equal(result, false, 'auto-finish is off');
+        assert.equal(state.finalized, false);
     });
 
     test('updateSession finalizes an idle session with a finish notice', async () => {
@@ -9696,7 +10040,8 @@ describe('durevcode stop control', () => {
         (state as unknown as { finalized: boolean }).finalized = true;
         await agent.syncStopKeyboard(telegram, state);
         assert.equal(state.stopMessageId, null);
-        assert.equal(calls.filter((c) => c.op === 'markup').length, 3);
+        assert.equal(calls.filter((c) => c.op === 'markup').length, 2, 'the pinned card button is cleared');
+        assert.ok(calls.some((c) => c.op === 'delete'), 'the stop control message is removed');
     });
 
     test('stop control survives idle gaps without finalize', async () => {
@@ -10681,10 +11026,10 @@ const MODE_AGENTS = [
         (state as unknown as { lastPromptAt: number }).lastPromptAt = Date.now() - 10000;
         await agent.syncStopKeyboard(telegram, state);
         assert.equal(state.stopMessageId, null);
+        assert.ok(calls.some((c) => c.op === 'delete' && (c.params as Record<string, unknown>).message_id === controlId), 'the control message is deleted');
         const clears = calls.filter((c) => c.op === 'markup');
-        assert.equal(clears.length, 2);
-        assert.ok(clears.some((c) => (c.params as Record<string, unknown>).message_id === controlId));
-        assert.ok(clears.some((c) => (c.params as Record<string, unknown>).message_id === state.contextMessageId));
+        assert.equal(clears.length, 1);
+        assert.equal((clears[0].params as Record<string, unknown>).message_id, state.contextMessageId);
     });
 
     test('reattach clears a stale stop button', async () => {
@@ -10752,10 +11097,10 @@ const MODE_AGENTS = [
 
     test('a 429 retire keeps the control and paces its retry', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
-        const { telegram, calls, setMarkupImpl } = stubTelegram() as unknown as {
+        const { telegram, calls, setDeleteImpl } = stubTelegram() as unknown as {
             telegram: unknown;
             calls: Array<{ op: string; params: Record<string, unknown> }>;
-            setMarkupImpl: (fn: (params: Record<string, unknown>) => Promise<unknown>) => void;
+            setDeleteImpl: (fn: (params: Record<string, unknown>) => Promise<unknown>) => void;
         };
         const state = (await attachWatched(agent, telegram)) as unknown as StopState & {
             stopMessageId: number | null;
@@ -10771,10 +11116,10 @@ const MODE_AGENTS = [
         state.lastPromptAt = 0;
         calls.length = 0;
         let retireAttempts = 0;
-        setMarkupImpl(async () => {
+        setDeleteImpl(async () => {
             retireAttempts += 1;
             if (retireAttempts === 1) throw new Error('Telegram API error: Too Many Requests: retry after 23');
-            return {};
+            return true;
         });
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, state);
         assert.equal(state.stopMessageId, 4242, 'a failed retire keeps the id so no orphan keyboards spawn');
@@ -10782,26 +11127,26 @@ const MODE_AGENTS = [
         assert.ok(state.stopRetireRetryAt > Date.now(), 'the retry is deferred past the 429 window');
         const governor = (agent as unknown as { governor: { penaltyMsLeft: (scope: string) => number } }).governor;
         assert.ok(governor.penaltyMsLeft('topic-markup') > 20000, 'the retire 429 feeds the markup class');
-        const guarded = calls.filter((c) => c.op === 'markup');
+        const guarded = calls.filter((c) => c.op === 'delete');
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, state);
         assert.equal(
-            calls.filter((c) => c.op === 'markup').length,
+            calls.filter((c) => c.op === 'delete').length,
             guarded.length,
             'the retry waits for its scheduled slot',
         );
         state.stopRetireRetryAt = 0;
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, state);
         assert.equal(state.stopMessageId, null, 'the paced retry retires the control');
-        const retires = calls.filter((c) => c.op === 'markup' && (c.params as Record<string, unknown>).message_id === 4242);
+        const retires = calls.filter((c) => c.op === 'delete' && (c.params as Record<string, unknown>).message_id === 4242);
         assert.equal(retires.length, 2, 'the two attempts reused the same control id');
     }, 10000);
 
     test('a network-failed retire keeps the control and retries quietly', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
-        const { telegram, calls, setMarkupImpl } = stubTelegram() as unknown as {
+        const { telegram, calls, setDeleteImpl } = stubTelegram() as unknown as {
             telegram: unknown;
             calls: Array<{ op: string; params: Record<string, unknown> }>;
-            setMarkupImpl: (fn: (params: Record<string, unknown>) => Promise<unknown>) => void;
+            setDeleteImpl: (fn: (params: Record<string, unknown>) => Promise<unknown>) => void;
         };
         const state = (await attachWatched(agent, telegram)) as unknown as StopState & {
             stopMessageId: number | null;
@@ -10817,10 +11162,10 @@ const MODE_AGENTS = [
         state.lastPromptAt = 0;
         calls.length = 0;
         let retireAttempts = 0;
-        setMarkupImpl(async () => {
+        setDeleteImpl(async () => {
             retireAttempts += 1;
             if (retireAttempts === 1) throw new Error('fetch failed');
-            return {};
+            return true;
         });
         await (agent as unknown as { syncStopKeyboard: (t: unknown, s: unknown) => Promise<void> }).syncStopKeyboard(telegram, state);
         assert.equal(state.stopMessageId, 46346);
@@ -11001,14 +11346,13 @@ const MODE_AGENTS = [
         await agent.sendFreshPin(telegram, state);
 
         const retired = calls.filter(
-            (c) => c.op === 'markup' && (c.params as { message_id: number }).message_id === firstControl,
+            (c) => c.op === 'delete' && (c.params as { message_id: number }).message_id === firstControl,
         );
-        assert.equal(retired.length, 1, 'the old control must lose its button exactly once');
-        assert.deepEqual((retired[0].params as { reply_markup: unknown }).reply_markup, { inline_keyboard: [] });
+        assert.equal(retired.length, 1, 'the old control message must be removed exactly once');
         assert.equal(
             calls.filter((c) => c.op === 'markup').length,
-            1,
-            'the fresh pin carries its keyboard inline, so only the retired control needs a markup call',
+            0,
+            'the fresh pin carries its keyboard inline and the old control is deleted',
         );
         const freshPin = calls.find(
             (c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).startsWith('Context'),
@@ -11024,12 +11368,10 @@ const MODE_AGENTS = [
         );
         assert.ok(typeof state.stopMessageId === 'number', 'a working session gets a fresh control');
         assert.notEqual(state.stopMessageId, firstControl, 'the fresh control is a new message');
-        const stillButtoned = calls.filter(
-            (c) => c.op === 'markup'
-                && (c.params as { message_id: number }).message_id === firstControl
-                && JSON.stringify((c.params as { reply_markup: unknown }).reply_markup) !== '{"inline_keyboard":[]}',
+        assert.ok(
+            calls.some((c) => c.op === 'send' && JSON.stringify((c.params as Record<string, unknown>).reply_markup ?? '').includes('stop:ses_test01')),
+            'the fresh control carries a live Stop button',
         );
-        assert.equal(stillButtoned.length, 0, 'no live Stop button may stay on the retired control');
     });
 
     test('a finalized session paints no fresh stop control even when a prompt lands', async () => {
@@ -11853,6 +12195,259 @@ describe('durevcode poll resilience', () => {
         assert.equal(agent.sessionTickSeq.get(state.session.id), 2);
     });
 
+    test('async server events are ordered per session and independent across sessions', async () => {
+        const agent = makeAgent() as unknown as {
+            engineEpoch: number;
+            queueServerEvent: (telegram: unknown, epoch: number, event: unknown) => void;
+            handleServerEvent: (telegram: unknown, event: Record<string, unknown>) => Promise<void>;
+            serverEventInFlight: Set<Promise<void>>;
+        };
+        const { telegram } = stubTelegram();
+        const events: string[] = [];
+        let releaseA!: () => void;
+        const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+        let aStarted!: () => void;
+        const aStart = new Promise<void>((resolve) => { aStarted = resolve; });
+        let bFinished!: () => void;
+        const bDone = new Promise<void>((resolve) => { bFinished = resolve; });
+        agent.handleServerEvent = async (_telegram, event) => {
+            const sid = serverEventSessionId(event as never);
+            const label = String((event as { properties?: { error?: string } }).properties?.error ?? '');
+            events.push(`${sid}:${label}:start`);
+            if (sid === 'ses_a' && label === 'one') {
+                aStarted();
+                await gateA;
+            }
+            events.push(`${sid}:${label}:end`);
+            if (sid === 'ses_b') bFinished();
+        };
+        const epoch = agent.engineEpoch;
+        const mk = (sid: string, label: string) => ({
+            type: 'session.error',
+            properties: { sessionID: sid, error: label },
+        });
+        agent.queueServerEvent(telegram, epoch, mk('ses_a', 'one'));
+        agent.queueServerEvent(telegram, epoch, mk('ses_b', 'only'));
+        agent.queueServerEvent(telegram, epoch, mk('ses_a', 'two'));
+        await aStart;
+        await bDone;
+        assert.deepEqual(events, [
+            'ses_a:one:start',
+            'ses_b:only:start',
+            'ses_b:only:end',
+        ], 'another session must not wait behind the slow event');
+        releaseA();
+        await Promise.allSettled([...agent.serverEventInFlight]);
+        assert.deepEqual(events, [
+            'ses_a:one:start',
+            'ses_b:only:start',
+            'ses_b:only:end',
+            'ses_a:one:end',
+            'ses_a:two:start',
+            'ses_a:two:end',
+        ], 'events of one session must stay ordered');
+    });
+
+    test('durevengine events are consumed over SSE instead of in-process subscriptions', async () => {
+        const agent = makeAgent({}, { engine: 'durevengine' });
+        const { telegram } = stubTelegram();
+        let subscribeCalls = 0;
+        let connections = 0;
+        const server = http.createServer((req, res) => {
+            connections += 1;
+            res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+            res.write(': connected\n\n');
+            res.write(`data: ${JSON.stringify({
+                type: 'message.part.updated',
+                properties: { sessionID: SESSION.id, part: { type: 'reasoning', text: 'streamed' } },
+            })}\n\n`);
+        });
+        const port = await new Promise<number>((resolve) => {
+            server.listen(0, '127.0.0.1', () => {
+                resolve((server.address() as { port: number }).port);
+            });
+        });
+        const url = `http://127.0.0.1:${port}/api/event`;
+        const engine = {
+            eventStreamUrl: () => url,
+            subscribeEvents: () => {
+                subscribeCalls += 1;
+                return () => undefined;
+            },
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            handleServerEvent: (t: unknown, e: Record<string, unknown>) => Promise<void>;
+            bindEngineEvents: () => void;
+            eventUnsubs: Array<() => void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM ? telegram : name === PLUGIN_NAMES.DUREVENGINE ? engine : null;
+        const received: Array<Record<string, unknown>> = [];
+        internals.handleServerEvent = async (_t, event) => {
+            received.push(event);
+        };
+        internals.bindEngineEvents();
+        try {
+            const deadline = Date.now() + 3000;
+            while (received.length === 0 && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            assert.equal(connections, 1);
+            assert.equal(subscribeCalls, 0, 'the DurevEngine SSE stream replaces the in-process binding');
+            assert.equal(received[0]?.type, 'message.part.updated');
+        } finally {
+            for (const unsub of internals.eventUnsubs) unsub();
+            internals.eventUnsubs = [];
+            server.closeAllConnections?.();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    test('keyed SSE part events project directly and polling deduplicates them', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            pending: Array<{ kind: string; text?: string }>;
+            knownParts: Map<string, number>;
+            lastEventMessageAt: number;
+            nextPollAt: number;
+        };
+        const time = Date.now();
+        state.lastEventMessageAt = time;
+        state.nextPollAt = 0;
+        let reads = 0;
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM ? telegram : ({
+                getSession: async () => SESSION,
+                readEvents: async () => {
+                    reads += 1;
+                    return [{ key: 'ev_900_1', event: { kind: 'text', text: 'streamed', time } }];
+                },
+                readTodos: async () => [],
+                getModelLimit: async () => null,
+                readContextSnapshot: async () => null,
+            });
+        await (agent as unknown as { handleServerEvent: (t: unknown, e: unknown) => Promise<void> }).handleServerEvent(
+            telegram,
+            {
+                type: 'message.part.updated',
+                properties: {
+                    sessionID: SESSION.id,
+                    part: { type: 'text', text: 'streamed', key: 'ev_900_1', time },
+                },
+            },
+        );
+        assert.equal(state.pending.length, 1, 'the SSE part lands in the pending batch without polling');
+        assert.equal(state.pending[0].text, 'streamed');
+        assert.equal(state.knownParts.get('ev_900_1'), time);
+        await (agent as unknown as { updateSession: (t: unknown, s: unknown, o?: unknown) => Promise<void> }).updateSession(
+            telegram,
+            state,
+            { skipEventRead: true },
+        );
+        assert.equal(reads, 0, 'a live render tick does not read the event store');
+        await (agent as unknown as { updateSession: (t: unknown, s: unknown) => Promise<void> }).updateSession(
+            telegram,
+            state,
+        );
+        assert.equal(reads, 1, 'the reconciliation poll still reads the store');
+        assert.equal(state.pending.length, 1, 'the polled copy of the SSE event is deduplicated');
+    });
+
+    test('live render ticks skip session metadata and todo reads', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            pending: Array<{ kind: string; text?: string }>;
+            lastEventMessageAt: number;
+            nextPollAt: number;
+        };
+        const time = Date.now();
+        state.lastEventMessageAt = time;
+        state.nextPollAt = 0;
+        let sessionReads = 0;
+        let eventReads = 0;
+        let todoReads = 0;
+        let snapshotReads = 0;
+        const live = {
+            getSession: async () => {
+                sessionReads += 1;
+                return SESSION;
+            },
+            readEvents: async () => {
+                eventReads += 1;
+                return [];
+            },
+            readTodos: async () => {
+                todoReads += 1;
+                return [];
+            },
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => {
+                snapshotReads += 1;
+                return null;
+            },
+        };
+        (agent as unknown as { getPlugin: (name: string) => unknown }).getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM ? telegram : live;
+        await (agent as unknown as { handleServerEvent: (t: unknown, e: unknown) => Promise<void> }).handleServerEvent(
+            telegram,
+            {
+                type: 'message.part.updated',
+                properties: {
+                    sessionID: SESSION.id,
+                    part: { type: 'text', text: 'live only', key: 'ev_901_1', time },
+                },
+            },
+        );
+        await (agent as unknown as {
+            pollSession: (t: unknown, e: unknown, s: unknown, o?: unknown) => Promise<void>;
+        }).pollSession(telegram, live, state, { skipEventRead: true });
+        assert.equal(state.pending.length, 1);
+        assert.equal(sessionReads, 0, 'live render does not re-read session metadata');
+        assert.equal(eventReads, 0, 'live render does not read events');
+        assert.equal(todoReads, 0, 'live render does not read todos');
+        assert.equal(snapshotReads, 0, 'live render does not refresh the snapshot');
+    });
+
+    test('status card shows event source, poll and queue diagnostics', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+            bindEngineEvents: () => void;
+            eventUnsubs: Array<() => void>;
+            statusCardText: (state: unknown) => string;
+        };
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        agent.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM
+                ? telegram
+                : name === PLUGIN_NAMES.OPENCODE
+                    ? {
+                        subscribeEvents: () => () => undefined,
+                        watcherStatus: () => ({ mode: 'watch', lastTickAt: Date.now(), lastWatchAt: Date.now() }),
+                    }
+                    : null;
+        (agent as unknown as { engineHealth: Map<string, unknown> }).engineHealth.set('opencode', {
+            ok: true,
+            at: Date.now(),
+            error: null,
+        });
+        agent.bindEngineEvents();
+        try {
+            const text = agent.statusCardText(state);
+            assert.ok(text.includes('Events: push · connected'));
+            assert.ok(text.includes('Poll: 1000ms'));
+            assert.ok(text.includes('Watcher: watch'));
+            assert.ok(text.includes('Health: ok'));
+            assert.ok(text.includes('Sessions '));
+        } finally {
+            for (const unsub of agent.eventUnsubs) unsub();
+            agent.eventUnsubs = [];
+        }
+    });
+
     test('a cumulative reasoning snapshot is not duplicated by the delta it covers', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram } = stubTelegram();
@@ -11941,6 +12536,7 @@ describe('durevcode topic probe', () => {
         now += 10 * 60 * 1000;
         (agent as unknown as { goneStrikes: Map<string, number> }).goneStrikes.set('ses_probe', 1);
         await agent.pollTick(telegram);
+        await (agent as unknown as { settleBackgroundTasks: () => Promise<void> }).settleBackgroundTasks();
         assert.deepEqual(deleted, ['ses_probe'], 'the poll loop must detect the deleted topic by itself');
         assert.equal(agent.watched.has('ses_probe'), false);
     });
@@ -13383,15 +13979,15 @@ describe('durevcode priority lane', () => {
 
     test('a deleted stop control is retired instead of being retried forever', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
-        const { telegram, calls, setMarkupImpl } = stubTelegram();
-        setMarkupImpl(async () => {
-            throw new Error('Telegram API error: Bad Request: message to edit not found');
+        const { telegram, calls, setDeleteImpl } = stubTelegram();
+        setDeleteImpl(async () => {
+            throw new Error('Telegram API error: Bad Request: message to delete not found');
         });
         const state = (await attachWatched(agent, telegram)) as unknown as { stopMessageId: number | null };
         state.stopMessageId = 777;
         await agent.discardStopControl(telegram, state);
         assert.equal(state.stopMessageId, null, 'a gone control message is retired immediately');
-        assert.equal(calls.filter((c) => c.op === 'markup').length, 1);
+        assert.equal(calls.filter((c) => c.op === 'delete').length, 1);
     });
 
     test('event baseline uses the server clock of the attached row', async () => {
@@ -15815,5 +16411,122 @@ describe('durevcode per-topic engine discovery', () => {
         assert.ok(state, 'the bound topic session was restored');
         assert.equal(state!.engine, 'claudecode');
         assert.equal(state!.threadId, 55);
+    });
+});
+
+describe('durevcode engine handoff', () => {
+    test('collectEngineHandoff compacts recent conversation events', async () => {
+        const agent = makeAgent() as unknown as {
+            collectEngineHandoff: (plugin: unknown, sessionId: string, from: string) => Promise<string | null>;
+        };
+        const readEvents = async () => [
+            { key: 'u1', event: { kind: 'user', text: 'fix the build', time: 1 } },
+            { key: 't1', event: { kind: 'text', text: 'I will ', time: 2 } },
+            { key: 't2', event: { kind: 'text', text: 'fix it now', time: 3 } },
+            { key: 'tool1', event: { kind: 'tool', tool: 'bash', status: 'ok', summary: 'make', output: 'all green', time: 4 } },
+            { key: 's1', event: { kind: 'step', tokens: 1, cost: 0, finish: 'stop', time: 5 } },
+        ];
+        const text = await agent.collectEngineHandoff({ readEvents }, 'ses_test01', 'opencode');
+        assert.ok(text);
+        assert.match(text!, /User: fix the build/);
+        assert.match(text!, /Assistant: I will fix it now/);
+        assert.match(text!, /Tool: bash \[ok\]: make/);
+        assert.ok(text!.length <= 6000);
+    });
+
+    test('the first prompt after an engine switch carries the handoff once', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            enqueuePrompt: (state: unknown, text: string, lane?: number | null, key?: string) => void;
+            pumpPrompts: (telegram: unknown, engine: unknown, state: unknown) => Promise<void>;
+        };
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            engineHandoff: string | null;
+            engineHandoffFrom: string | null;
+            promptNextAttemptAt: number;
+            confirming: unknown;
+        };
+        state.engineHandoff = 'User: old task\nAssistant: earlier result';
+        state.engineHandoffFrom = 'opencode';
+        const prompts: string[] = [];
+        const fake = {
+            sendPrompt: async (_sessionId: string, text: string) => {
+                prompts.push(text);
+                return { admitted: true, busy: false };
+            },
+            ensureServer: async () => true,
+        };
+        agent.enqueuePrompt(state, 'next task', undefined, 'handoff-src-1');
+        state.promptNextAttemptAt = 0;
+        await agent.pumpPrompts(telegram, fake, state);
+        assert.equal(prompts.length, 1);
+        assert.ok(prompts[0].includes('[durevcode-handoff from=opencode]'));
+        assert.ok(prompts[0].includes('User: old task'));
+        assert.ok(prompts[0].includes('next task'));
+        assert.equal(state.engineHandoff, null, 'the handoff is consumed once');
+        state.confirming = null;
+        agent.enqueuePrompt(state, 'second task', undefined, 'handoff-src-2');
+        state.promptNextAttemptAt = 0;
+        await agent.pumpPrompts(telegram, fake, state);
+        assert.equal(prompts.length, 2);
+        assert.ok(!prompts[1].includes('durevcode-handoff'));
+        assert.ok(prompts[1].includes('second task'));
+    });
+
+    test('stripEngineHandoff removes the carried context from echoed user prompts', () => {
+        const prompt = '[durevcode-handoff from=opencode]\nUser: old\n[/durevcode-handoff]\n\nnew task';
+        assert.equal(stripEngineHandoff(prompt), 'new task');
+    });
+});
+
+describe('durevcode author binding and deferred callback lane', () => {
+    test('question cards take the author from prompt attribution instead of a stale lane user', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            turnUserId: number;
+            laneUserId: number;
+            questTick: number;
+        };
+        state.turnUserId = 0;
+        state.laneUserId = 99;
+        state.questTick = 2;
+        (agent as unknown as {
+            promptTracking: Map<string, Array<{ text: string; attribution: unknown; at: number }>>;
+        }).promptTracking.set(SESSION.id, [{
+            text: 'task',
+            attribution: { replyTo: null, mention: '', uid: 42, chatId: 1 },
+            at: 1,
+        }]);
+        const fake = {
+            listQuestions: async () => [{
+                id: 'q_attr_1',
+                questions: [{ question: 'Pick?', options: [{ label: 'A' }], multiple: false }],
+            }],
+        };
+        await agent.pollQuestions(telegram, fake as never, state as never);
+        const pick = [...(agent as unknown as {
+            questPicks: Map<string, { authorUid?: number }>;
+        }).questPicks.values()][0];
+        assert.equal(pick?.authorUid, 42);
+    });
+
+    test('deferred stale question cleanup keeps its captured callback chat', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as { laneChatId: number | null };
+        state.laneChatId = 999;
+        await (agent as unknown as {
+            disarmReplyKeyboards: (
+                t: unknown,
+                ids: number[],
+                label: string,
+                sessionId: string,
+                targetChatId?: number,
+            ) => Promise<boolean>;
+        }).disarmReplyKeyboards(telegram, [4242], 'stale question replace', SESSION.id, 111);
+        const edit = calls.find((call) => call.op === 'markup');
+        assert.ok(edit);
+        assert.equal((edit!.params as Record<string, unknown>).chat_id, 111);
     });
 });

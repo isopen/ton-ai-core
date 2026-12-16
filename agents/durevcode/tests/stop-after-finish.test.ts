@@ -347,6 +347,57 @@ test('auto-finish hides the Stop button in the pin', async () => {
         );
     });
 
+test('a final stop closes a lingering live tool and still auto-finishes', async () => {
+        const agent = makeAgent();
+        const calls: Array<{ op: string; text: string }> = [];
+        const telegram = telegramStub(calls);
+        const state = await attachFinalized(agent, telegram) as unknown as {
+            finalized: boolean;
+            turnComplete: boolean;
+            turnPending: boolean;
+            lastText: string;
+            toolCalls: number;
+            liveTool: unknown;
+            liveCandidates: Map<string, unknown>;
+            stoppedAt: number;
+        };
+        const old = Date.now() - 5000;
+        state.turnComplete = false;
+        state.turnPending = false;
+        state.lastText = '';
+        state.toolCalls = 1;
+        state.liveTool = {
+            key: 'db:tool1',
+            messageId: null,
+            event: { kind: 'tool', tool: 'bash', status: 'running', summary: 'bash sleep', output: '', time: old },
+            done: false,
+            lastText: '',
+            lastEditAt: 0,
+            startedAt: old,
+            failCount: 0,
+        };
+        state.liveCandidates = new Map([['db:cancel', { event: { kind: 'tool', tool: 'read', status: 'running', summary: 'read', output: '', time: old }, at: old }]]);
+        (agent as unknown as { getPlugin: (n: string) => unknown }).getPlugin = () => ({
+            getSession: async () => SESSION,
+            readEvents: async () => [
+                { key: 'srv:t2', event: { kind: 'text', text: 'All done.', time: Date.now() } },
+                { key: 'srv:s1', event: { kind: 'step', tokens: 5, cost: 0, finish: 'stop', time: Date.now() } },
+            ],
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+            sendPrompt: async () => ({ admitted: true, busy: false, messageId: 'm1' }),
+        });
+        await (agent as unknown as {
+            updateSession: (t: unknown, s: unknown) => Promise<void>;
+        }).updateSession(telegram, state);
+
+        assert.equal(state.liveTool, null, 'the lingering live tool must not stay open after the stop');
+        assert.equal(state.liveCandidates.size, 0, 'stale tool candidates must be released');
+        assert.equal(state.finalized, true, 'the turn must still close');
+        assert.ok(calls.some((c) => c.text.includes(enPack.FINISHED_AGAIN)), 'the finish notice must be sent');
+    });
+
     test('an agent-written trailing /stop splits the answer, posts the command, then stops', async () => {
         const agent = makeAgent();
         const calls: Array<{ op: string; text: string }> = [];
