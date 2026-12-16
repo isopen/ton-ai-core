@@ -2,10 +2,11 @@ import { BasePlugin } from '@ton-ai/core';
 import { OpencodeSkills } from './skills';
 import { OPENCODE_SERVER_DEFAULT_URL } from './types';
 import { SpawnedProcess } from './serve';
-import { ContextSnapshot, ModelApiInfo, OpencodeConfig, OpencodeServerEvent, PermissionDecision, PermissionRequest, PromptReceipt, QuestionRequest, RadarEvent, SessionAgentInfo, SessionEvent, SessionPermissionRule, SessionRow, TodoRow } from './types';
+import { ContextSnapshot, EventStatusListener, EventStreamStatus, ModelApiInfo, OpencodeConfig, OpencodeServerEvent, PermissionDecision, PermissionRequest, PromptReceipt, QuestionRequest, RadarEvent, SessionAgentInfo, SessionEvent, SessionPermissionRule, SessionRow, TodoRow } from './types';
 
 export * from './types';
 export * from './skills';
+export { opencodeChildEnv } from './skills';
 export * from './projector';
 export * from './store';
 export * from './serve';
@@ -214,9 +215,14 @@ export class OpencodePlugin extends BasePlugin<OpencodeConfig> {
         return this.skills.interruptSession(sessionId);
     }
 
-    subscribeEvents(handler: (event: OpencodeServerEvent) => void): () => void {
+    subscribeEvents(handler: (event: OpencodeServerEvent) => void, onState?: EventStatusListener): () => void {
         this.checkInitialized();
-        return this.skills.subscribeEvents(handler);
+        return this.skills.subscribeEvents(handler, onState);
+    }
+
+    eventStreamStatus(): EventStreamStatus {
+        this.checkInitialized();
+        return this.skills.eventStreamStatus();
     }
 
     async hasMessage(sessionId: string, messageId: string): Promise<boolean> {

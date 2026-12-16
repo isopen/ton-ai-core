@@ -324,6 +324,24 @@ export type PermissionDecision = 'once' | 'always' | 'reject';
 
 export type SessionPermissionAction = 'ask' | 'allow' | 'deny';
 
+export type EventStreamState = 'connecting' | 'connected' | 'reconnecting' | 'disabled' | 'stopped';
+
+export interface EventStreamStatus {
+    transport: 'sse' | 'push' | 'none';
+    state: EventStreamState;
+    reconnects: number;
+    replayedEvents: number;
+    resyncs: number;
+    serverEpoch: string;
+    connectedAt: number;
+    lastEventAt: number;
+    lastEventType: string;
+    lastError: string | null;
+    lastErrorAt: number;
+}
+
+export type EventStatusListener = (status: EventStreamStatus) => void;
+
 export interface SessionPermissionRule {
     permission: string;
     pattern: string;

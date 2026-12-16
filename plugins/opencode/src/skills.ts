@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { PluginContext } from '@ton-ai/core';
+import { PluginContext, sanitizedChildEnv } from '@ton-ai/core';
 import { OpencodeStore } from './store';
 import { OPENCODE_SERVER_DEFAULT_URL } from './types';
 import { parseServeTarget, serveArgs, ServeTarget, SpawnedProcess, SpawnFn } from './serve';
@@ -14,6 +14,8 @@ import {
     FormApiList,
     ModelApiInfo,
     ModelApiList,
+    EventStatusListener,
+    EventStreamStatus,
     OpencodeConfig,
     SessionAgentInfo,
     OpencodeServerEvent,
@@ -48,8 +50,41 @@ function isPermanentStatus(status: number): boolean {
     return status === 400 || status === 401 || status === 403 || status === 404;
 }
 
+const OPENCODE_CHILD_ENV_SECRET_ALLOW = [
+    'OPENAI_',
+    'ANTHROPIC_',
+    'GEMINI_',
+    'GOOGLE_',
+    'AWS_',
+    'AZURE_',
+    'GROQ_',
+    'MISTRAL_',
+    'DEEPSEEK_',
+    'OPENROUTER_',
+    'XAI_',
+    'TOGETHER_',
+    'PERPLEXITY_',
+    'COHERE_',
+    'FIREWORKS_',
+    'CEREBRAS_',
+    'SAMBANOVA_',
+    'OLLAMA_',
+    'LMSTUDIO_',
+    'MODELSDEV_',
+    'HF_',
+    'HUGGINGFACE_',
+];
+
+export function opencodeChildEnv(overrides?: Record<string, string | undefined>, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    return sanitizedChildEnv({
+        source,
+        allowSecretPrefixes: OPENCODE_CHILD_ENV_SECRET_ALLOW,
+        overrides,
+    });
+}
+
 function defaultSpawn(command: string, args: string[], opts?: { env?: Record<string, string | undefined> }): SpawnedProcess {
-    const child = spawn(command, args, { stdio: 'ignore', env: { ...process.env, ...opts?.env } });
+    const child = spawn(command, args, { stdio: 'ignore', env: opencodeChildEnv(opts?.env) });
     return {
         pid: child.pid,
         kill: (signal?: string) => child.kill(signal as NodeJS.Signals | undefined),
@@ -126,6 +161,21 @@ export class OpencodeSkills {
     private formKeys: Map<string, Array<{ key: string; multiple: boolean; values: Map<string, string>; kind: 'text' | 'boolean' | 'number' }>> = new Map();
     private cliRuns: Set<SpawnedProcess> = new Set();
     private eventSources: Set<AbortController> = new Set();
+    private eventStatusListeners = new Set<EventStatusListener>();
+    private eventAttempts = 0;
+    private eventStatus: EventStreamStatus = {
+        transport: 'sse',
+        state: 'disabled',
+        reconnects: 0,
+        replayedEvents: 0,
+        resyncs: 0,
+        serverEpoch: '',
+        connectedAt: 0,
+        lastEventAt: 0,
+        lastEventType: '',
+        lastError: null,
+        lastErrorAt: 0,
+    };
     private ensureInFlight: Promise<boolean> | null = null;
     private ready: boolean = false;
     private suspended: boolean = false;
@@ -456,29 +506,73 @@ export class OpencodeSkills {
         return true;
     }
 
-    subscribeEvents(handler: (event: OpencodeServerEvent) => void): () => void {
+    eventStreamStatus(): EventStreamStatus {
+        return { ...this.eventStatus };
+    }
+
+    private patchEventStatus(patch: Partial<EventStreamStatus>, notify = true): void {
+        this.eventStatus = { ...this.eventStatus, ...patch };
+        if (!notify) return;
+        const snapshot = this.eventStreamStatus();
+        for (const listener of this.eventStatusListeners) {
+            try {
+                listener(snapshot);
+            } catch {
+            }
+        }
+    }
+
+    subscribeEvents(handler: (event: OpencodeServerEvent) => void, onState?: EventStatusListener): () => void {
         const controller = new AbortController();
         this.eventSources.add(controller);
-        void this.runEventStream(handler, controller.signal).catch(() => undefined);
+        if (onState) {
+            this.eventStatusListeners.add(onState);
+            try {
+                onState(this.eventStreamStatus());
+            } catch {
+            }
+        }
+        const wrapped = (event: OpencodeServerEvent): void => {
+            this.eventStatus.lastEventAt = Date.now();
+            this.eventStatus.lastEventType = event && typeof event.type === 'string' ? event.type : '';
+            handler(event);
+        };
+        this.patchEventStatus({ state: 'connecting' });
+        void this.runEventStream(wrapped, controller.signal).catch(() => undefined);
         return () => {
             controller.abort();
             this.eventSources.delete(controller);
+            if (onState) this.eventStatusListeners.delete(onState);
+            if (this.eventSources.size === 0) {
+                this.eventAttempts = 0;
+                this.patchEventStatus({ state: 'disabled', reconnects: 0 });
+            }
         };
     }
 
     private async runEventStream(handler: (event: OpencodeServerEvent) => void, signal: AbortSignal): Promise<void> {
         let delay = 1000;
         while (!signal.aborted) {
+            this.eventAttempts += 1;
+            const reconnects = Math.max(0, this.eventAttempts - 1);
+            this.patchEventStatus({
+                state: this.eventAttempts > 1 ? 'reconnecting' : 'connecting',
+                reconnects,
+            });
             try {
                 await this.readEventStream(handler, signal);
                 delay = 1000;
             } catch (error) {
                 if (signal.aborted) return;
-                this.context.logger.debug(
-                    'opencode events failed, retrying:',
-                    error instanceof Error ? error.message : error,
-                );
+                const message = error instanceof Error ? error.message : String(error);
+                this.context.logger.debug('opencode events failed, retrying:', error);
+                this.patchEventStatus({
+                    state: 'reconnecting',
+                    lastError: message,
+                    lastErrorAt: Date.now(),
+                });
             }
+            if (signal.aborted) return;
             await new Promise<void>((resolve) => {
                 const timer = setTimeout(resolve, delay);
                 signal.addEventListener('abort', () => {
@@ -498,6 +592,7 @@ export class OpencodeSkills {
         if (!response.ok || !response.body) {
             throw new OpencodeApiError(`opencode events failed: HTTP ${response.status}`);
         }
+        this.patchEventStatus({ state: 'connected', connectedAt: Date.now(), lastError: null });
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -959,6 +1054,9 @@ async listAgents(): Promise<SessionAgentInfo[]> {
             }
         }
         this.eventSources.clear();
+        this.eventStatusListeners.clear();
+        this.eventAttempts = 0;
+        this.patchEventStatus({ state: 'disabled', reconnects: 0 });
     }
 
     storeError(): string | null {

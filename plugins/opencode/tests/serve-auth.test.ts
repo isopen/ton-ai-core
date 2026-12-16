@@ -1,5 +1,5 @@
 import { strict as assert } from 'assert';
-import { OpencodeSkills } from '../src/skills';
+import { OpencodeSkills, opencodeChildEnv } from '../src/skills';
 import { OpencodeConfig } from '../src/types';
 
 function stubContext() {
@@ -188,6 +188,31 @@ describe('opencode server auth', () => {
             'http://127.0.0.1:4096/api/session?limit=1',
         ]);
         skills.close();
+    });
+
+    test('opencode child env removes bot secrets and foreign provider keys', () => {
+        const env = opencodeChildEnv(undefined, {
+            PATH: '/usr/bin',
+            TELEGRAM_BOT_API_TOKEN: 'bot-secret',
+            DUREVCODE_STATE_PATH: '/tmp/state.json',
+            CLOUDRU_API_KEY: 'cloudru-secret',
+            GIGACHAT_API_KEY: 'gigachat-secret',
+            OPENAI_API_KEY: 'openai-ok',
+            ANTHROPIC_API_KEY: 'anthropic-ok',
+            HF_TOKEN: 'hf-ok',
+            OPENCODE_SERVER_PASSWORD: 'ambient-password',
+        });
+        assert.equal(env.PATH, '/usr/bin');
+        assert.equal(env.OPENAI_API_KEY, 'openai-ok');
+        assert.equal(env.ANTHROPIC_API_KEY, 'anthropic-ok');
+        assert.equal(env.HF_TOKEN, 'hf-ok');
+        assert.equal(env.TELEGRAM_BOT_API_TOKEN, undefined);
+        assert.equal(env.DUREVCODE_STATE_PATH, undefined);
+        assert.equal(env.CLOUDRU_API_KEY, undefined);
+        assert.equal(env.GIGACHAT_API_KEY, undefined);
+        assert.equal(env.OPENCODE_SERVER_PASSWORD, undefined);
+        const managed = opencodeChildEnv({ OPENCODE_SERVER_PASSWORD: 'managed-password' }, { PATH: '/usr/bin' });
+        assert.equal(managed.OPENCODE_SERVER_PASSWORD, 'managed-password');
     });
 
     test('health propagates non-404 failures instead of masking them', async () => {
