@@ -6,6 +6,7 @@ export interface PreviewStripHandle {
   getScroller: () => HTMLElement | null;
   scrollToChild: (child: HTMLElement | null, options?: { center?: boolean; animate?: boolean }) => void;
   reset: () => void;
+  cancelDrag: () => void;
 }
 
 export interface PreviewStripProps {
@@ -22,6 +23,8 @@ export interface PreviewStripProps {
   onFocus?: (scroller: HTMLElement) => void;
   onCenter?: (scroller: HTMLElement) => void;
   onScroll?: (scroller: HTMLElement) => void;
+  onKeyDown?: (e: any) => void;
+  attrs?: Record<string, any>;
   children?: any;
 }
 
@@ -120,8 +123,13 @@ export function PreviewStrip(props: PreviewStripProps) {
     notifyScroll();
   };
 
+  const cancelDrag = () => {
+    dragRef.current = null;
+    tagRef.current?.classList.remove('dragging');
+  };
+
   if (!handleRef.current) {
-    handleRef.current = { getScroller, scrollToChild, reset };
+    handleRef.current = { getScroller, scrollToChild, reset, cancelDrag };
   }
   if (controllerRef) controllerRef.current = handleRef.current;
 
@@ -246,6 +254,8 @@ export function PreviewStrip(props: PreviewStripProps) {
   };
   if (ariaLabel) tagProps['aria-label'] = ariaLabel;
   if (tabIndex !== undefined) tagProps.tabindex = tabIndex;
+  if (props.attrs) Object.assign(tagProps, props.attrs);
+  if (props.onKeyDown) tagProps.onKeyDown = props.onKeyDown;
   if (drag) {
     tagProps.onPointerDown = onPointerDown;
     tagProps.onDragStart = (e: any) => e.preventDefault();

@@ -12,6 +12,7 @@ import { PhotoLoader } from './photo-loader.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE, mediaFormatFromPhoto, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
 import { VideoMessage } from './video-message.js';
+import { VideoPreview } from './video-preview.js';
 import { MediaPlayer } from './media-player.js';
 import { buildImageSpec, isInlinePhotoSize } from './photo-spec.js';
 import { photoAvailability, bestSourceUrl, requestPhoto, requestDocument } from './media-source.js';
@@ -30,11 +31,6 @@ function toFileSize(bytes?: number): string {
 
 function pollAnswerKey(m: any, opt: string): string {
   return 'poll:' + String(m?.id ?? '') + ':' + opt;
-}
-
-function fmtDur(s: number): string {
-  s = Math.max(0, Math.round(s || 0));
-  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
 function animationsOff(): boolean {
@@ -437,14 +433,8 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
             const dur = vattr?.duration || doc?.duration || 0;
             const thumb = buildDocumentThumb(doc);
             optMedia = (
-              <div key="optvs" class="tgui-poll-optmedia_small" onClick={(e: any) => { e.stopPropagation(); setFullscreenOpt(key); }}>
-                {thumb?.url ? <img key="thumb" class="tgui-poll-optthumb" src={thumb.url} alt="" /> : <div key="thumb" class="tgui-poll-optthumb tgui-poll-optthumb_empty" />}
-                <div key="play" class="tgui-poll-optplay">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                    <polygon points="8,5 19,12 8,19" />
-                  </svg>
-                </div>
-                <span key="dur" class="MediaCollage__video-duration">{fmtDur(dur)}</span>
+              <div key="optvs" class="tgui-poll-optmedia_small tgui-poll-optmedia_video" onClick={(e: any) => { e.stopPropagation(); setFullscreenOpt(key); }}>
+                <VideoPreview posterUrl={thumb?.url || undefined} duration={dur} className="tgui-poll-optvideo" />
               </div>
             );
           } else if (getMediaType(am) === 'geo') {

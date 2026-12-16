@@ -7,37 +7,6 @@ function isAtBottomEl(el: HTMLElement): boolean {
   return el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
 }
 
-export function countNewBelow(rows: readonly { msgs?: readonly { id?: number }[] }[], lastVisibleId: number): number {
-  let total = 0;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const msgs = rows[i]?.msgs;
-    if (!msgs || msgs.length === 0) continue;
-    let below = 0;
-    for (const m of msgs) if ((m.id ?? 0) > lastVisibleId) below++;
-    if (below === 0) break;
-    if (below < msgs.length) return below;
-    total += below;
-  }
-  return total;
-}
-
-export function lastVisibleMessageId(list: HTMLElement | null): number {
-  if (!list) return 0;
-  const bottom = list.getBoundingClientRect().bottom;
-  let id = 0;
-  for (const row of Array.from(list.querySelectorAll<HTMLElement>('.tgui-msg-row[id^="msg-"]'))) {
-    if (row.getBoundingClientRect().top >= bottom) continue;
-    const rowId = Number(row.id.slice(4));
-    if (rowId > id) id = rowId;
-  }
-  return id;
-}
-
-export function countNewBelowViewport(list: HTMLElement | null, rows: readonly { msgs?: readonly { id?: number }[] }[]): number {
-  if (!list || isAtBottomEl(list) || rows.length === 0) return 0;
-  return countNewBelow(rows, lastVisibleMessageId(list));
-}
-
 export function listElement(): HTMLElement | null {
   return document.getElementById('tg-msg-list-content');
 }
@@ -59,12 +28,11 @@ export function holdBottom(el: HTMLElement, durationMs = 800): void {
   requestAnimationFrame(pin);
 }
 
-export function useShowGotoBottom(listId: string, active: boolean, onViewportTick?: () => void): boolean {
+export function useShowGotoBottom(listId: string, active: boolean, onAtBottomChange?: (atBottom: boolean) => void): boolean {
   const [show, setShow] = useState(false);
   const timerRef = useRef(0);
-  const tickRef = useRef(0);
-  const tickRefFn = useRef(onViewportTick);
-  tickRefFn.current = onViewportTick;
+  const atBottomFnRef = useRef(onAtBottomChange);
+  atBottomFnRef.current = onAtBottomChange;
   useEffect(() => {
     if (!active) return;
     setShow(false);
@@ -74,16 +42,25 @@ export function useShowGotoBottom(listId: string, active: boolean, onViewportTic
     }
     const el = listElement();
     if (!el) return;
-    const scheduleTick = () => {
-      if (tickRef.current) return;
-      tickRef.current = requestAnimationFrame(() => {
-        tickRef.current = 0;
-        tickRefFn.current?.();
-      });
+    const notifyAtBottom = (atBottom: boolean) => {
+      atBottomFnRef.current?.(atBottom);
+    };
+    const scheduleShow = () => {
+      if (timerRef.current) return;
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = 0;
+        if (!el.isConnected) return;
+        if (isAtBottomEl(el)) {
+          notifyAtBottom(true);
+          return;
+        }
+        setShow(true);
+      }, 200);
     };
     const onScroll = () => {
-      scheduleTick();
-      if (isAtBottomEl(el)) {
+      const atBottom = isAtBottomEl(el);
+      notifyAtBottom(atBottom);
+      if (atBottom) {
         if (timerRef.current) {
           clearTimeout(timerRef.current);
           timerRef.current = 0;
@@ -91,28 +68,14 @@ export function useShowGotoBottom(listId: string, active: boolean, onViewportTic
         setShow((v) => (v ? false : v));
         return;
       }
-      if (!timerRef.current) {
-        timerRef.current = window.setTimeout(() => {
-          timerRef.current = 0;
-          if (!el.isConnected) return;
-          if (!isAtBottomEl(el)) setShow(true);
-        }, 200);
-      }
+      scheduleShow();
     };
     el.addEventListener('scroll', onScroll, { passive: true });
-    if (!isAtBottomEl(el)) {
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = 0;
-        if (el.isConnected && !isAtBottomEl(el)) setShow(true);
-      }, 200);
-    }
-    scheduleTick();
+    const initialAtBottom = isAtBottomEl(el);
+    notifyAtBottom(initialAtBottom);
+    if (!initialAtBottom) scheduleShow();
     return () => {
       el.removeEventListener('scroll', onScroll);
-      if (tickRef.current) {
-        cancelAnimationFrame(tickRef.current);
-        tickRef.current = 0;
-      }
       if (timerRef.current) {
         clearTimeout(timerRef.current);
         timerRef.current = 0;
@@ -145,8 +108,8 @@ export function GotoBottomButton({ visible, newCount, onGo }: { visible: boolean
         aria-label={label ? `${t(S.CHAT_SCROLL_TO_BOTTOM)}, ${label}` : t(S.CHAT_SCROLL_TO_BOTTOM)}
         onClick={onGo}
       >
-        <svg class="tgui-goto-bottom-arrow" viewBox="0 0 18 11" width="18" height="11" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M1.4 1.2 9 8.9 16.6 1.2" />
+        <svg class="tgui-goto-bottom-arrow" viewBox="0 0 18 10" width="18" height="10" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M1.4 1.2 9 8.6 16.6 1.2" />
         </svg>
       </button>
     </div>

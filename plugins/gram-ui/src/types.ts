@@ -27,6 +27,30 @@ export interface Dialog {
     readInboxMaxId?: number;
     readOutboxMaxId?: number;
     folderId?: number;
+    pinned?: boolean;
+    muted?: boolean;
+    contact?: boolean;
+    bot?: boolean;
+    group?: boolean;
+    broadcast?: boolean;
+}
+
+export interface DialogFilterInfo {
+    id: number;
+    title: string;
+    emoticon?: string;
+    color?: number;
+    contacts?: boolean;
+    nonContacts?: boolean;
+    groups?: boolean;
+    broadcasts?: boolean;
+    bots?: boolean;
+    excludeMuted?: boolean;
+    excludeRead?: boolean;
+    excludeArchived?: boolean;
+    pinnedPeers?: string[];
+    includePeers?: string[];
+    excludePeers?: string[];
 }
 
 export interface ArchiveFolder {
@@ -153,6 +177,8 @@ export interface AppState {
     archiveLoaded: boolean;
     archiveLoading: boolean;
     archiveHasMore: boolean;
+    dialogFilters: DialogFilterInfo[];
+    selectedFolderId: number;
     stories: PeerStories[];
     storyViewer: StoryViewerState | null;
     storyMediaPending: Record<string, true>;
@@ -255,6 +281,9 @@ export type UIAction =
     | { type: 'SET_ARCHIVE_HAS_MORE'; hasMore: boolean }
     | { type: 'ARCHIVE_DIALOG'; peer: PeerInfo; archived: boolean }
     | { type: 'LOAD_MORE_ARCHIVE_DIALOGS' }
+    | { type: 'SET_DIALOG_FILTERS'; filters: DialogFilterInfo[] }
+    | { type: 'SET_SELECTED_FOLDER'; folderId: number }
+    | { type: 'REORDER_FOLDERS'; order: number[] }
     | { type: 'SET_STORIES'; stories: PeerStories[] }
     | { type: 'SET_STORY_VIEWER'; viewer: StoryViewerState | null }
     | { type: 'SET_STORY_MEDIA_PENDING'; key: string; pending: boolean }

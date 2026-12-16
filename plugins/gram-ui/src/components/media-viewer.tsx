@@ -5,6 +5,7 @@ import type { ImageSpec } from '../types.js';
 import { buildImageSpec, VIEWER_PHOTO_PRIO, getPhotoQuality } from './photo-spec.js';
 import { requestPhoto, requestDocument } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
+import { VideoPreview } from './video-preview.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { MediaDownloadButton } from './media-download-button.js';
 import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
@@ -343,7 +344,7 @@ function VideoViewerContent({ item, documentUrls, onReady }: { item: MediaViewer
   return (
     <div class="MediaViewer__container">
       {!url && item.thumbUrl ? (
-        <img class="MediaViewer__thumb" src={item.thumbUrl} />
+        <VideoPreview posterUrl={item.thumbUrl} showPlay={false} className="MediaViewer__preview" />
       ) : null}
       {url && !broken ? (
         <VideoPlayer variant="fullscreen"

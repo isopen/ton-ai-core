@@ -1,6 +1,6 @@
 export { TelegramUI } from './telegram-ui.js';
 export type { TelegramUICallbacks, CustomEmojiEntity } from './telegram-ui.js';
-export type { PeerInfo, Dialog, ArchiveFolder, Message, AppState, ImageSpec, ImageSource, ImageProps, ForumTopic, SelectedTopic, LocalMediaItem, LocalMediaState } from './types.js';
+export type { PeerInfo, Dialog, DialogFilterInfo, ArchiveFolder, Message, AppState, ImageSpec, ImageSource, ImageProps, ForumTopic, SelectedTopic, LocalMediaItem, LocalMediaState } from './types.js';
 export type { TguiImageProps } from './types.js';
 export { Image } from './primitives/image.js';
 export { CodeBlock, codeBlockLangClass } from './primitives/code-block.js';
@@ -16,7 +16,7 @@ export { getEmojiAlt, matchEmojiRuns, isEmojiAtTextOffset } from './components/e
 export { TgsPlayer } from './components/tgs-player.js';
 export { FpsMeter } from './components/fps-meter.js';
 export { startFpsLogging } from './utils/fps-log.js';
-export { buildPeerBlurThumb, isVoiceMessage } from './utils.js';
+export { buildPeerBlurThumb, isVoiceMessage, dialogFilterLabel, dialogMatchesFilter, filterDialogsForFolder } from './utils.js';
 export { encodeWaveformBytes, decodeWaveformBytes, buildWaveformBars } from './components/voice-format.js';
 export { VoiceBubble } from './components/voice-bubble.js';
 export type { VoiceBubbleProps } from './components/voice-bubble.js';
@@ -29,6 +29,8 @@ export { storiesFromAllStories, storyItemFromRaw, isEntryUnseen, firstUnseenInde
 export { sniffMp4VideoCodec } from './components/video-codec.js';
 export { VideoPlayer } from './components/video-player.js';
 export type { VideoPlayerProps } from './components/video-player.js';
+export { VideoPreview } from './components/video-preview.js';
+export type { VideoPreviewProps } from './components/video-preview.js';
 export type { StoryMediaKind, DialogStoryRing } from './components/stories-utils.js';
 export type { PeerStories, StoryItemView, StoryViewerState } from './types.js';
 export { requestPhoto, requestDocument, requestDocumentThumb, photoAvailability, bestSourceUrl, retainPhotoBlobUrl, releasePhotoBlobUrl } from './components/media-source.js';

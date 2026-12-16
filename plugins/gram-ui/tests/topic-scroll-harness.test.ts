@@ -141,26 +141,37 @@ describe('forum topic scroll harness', () => {
     expect(handle.read()).toBe(SH - CLIENT_H);
   });
 
-  test('the count above the button matches the messages below the viewport', async () => {
-    const host = mountChatArea({ ...baseState(42), messages: IDS_A.map((id) => topicMsg(id, 42)) });
+  test('the counter tracks newly arrived messages and ignores scrolling through old history', async () => {
+    const initial = { ...baseState(42), messages: IDS_A.map((id) => topicMsg(id, 42)) };
+    const host = mountChatArea(initial);
     await settle();
     const list = host.container.querySelector('#tg-msg-list-content') as HTMLElement;
     const handle = wireList(list, IDS_A);
     handle.write(0);
     await settle(320);
-    const count = host.container.querySelector('.tgui-goto-bottom-count');
-    expect(count).not.toBeNull();
-    const atTop = Number(count!.textContent);
-    expect(atTop).toBe(IDS_A.length - 3);
+    expect(host.container.querySelector('.tgui-goto-bottom')).not.toBeNull();
+    expect(host.container.querySelector('.tgui-goto-bottom-count')).toBeNull();
 
     handle.write(3 * ROW_H);
     await settle(120);
-    const lower = Number(host.container.querySelector('.tgui-goto-bottom-count')!.textContent);
-    expect(lower).toBe(IDS_A.length - 6);
+    expect(host.container.querySelector('.tgui-goto-bottom-count')).toBeNull();
+
+    host.update({ ...initial, messages: [...initial.messages, topicMsg(102, 42)] });
+    await settle(120);
+    expect(Number(host.container.querySelector('.tgui-goto-bottom-count')!.textContent)).toBe(1);
+
+    host.update({ ...initial, messages: [...initial.messages, topicMsg(102, 42), topicMsg(103, 42)] });
+    await settle(120);
+    expect(Number(host.container.querySelector('.tgui-goto-bottom-count')!.textContent)).toBe(2);
 
     handle.write(SH - CLIENT_H);
     await settle(320);
     expect(host.container.querySelector('.tgui-goto-bottom')).toBeNull();
+    expect(host.container.querySelector('.tgui-goto-bottom-count')).toBeNull();
+
+    handle.write(0);
+    await settle(320);
+    expect(host.container.querySelector('.tgui-goto-bottom')).not.toBeNull();
     expect(host.container.querySelector('.tgui-goto-bottom-count')).toBeNull();
   });
 });

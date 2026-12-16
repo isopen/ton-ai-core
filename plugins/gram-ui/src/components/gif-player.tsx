@@ -6,6 +6,7 @@ import { MediaDownloadButton } from './media-download-button.js';
 import { UNKNOWN_SOURCE, mediaFormatFromDocument, resolveMediaSource } from './emoji-source.js';
 import { requestDocument } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
+import { VideoPreview } from './video-preview.js';
 import { Spinner } from '../primitives/spinner.js';
 import type { MediaViewerItem } from './media-viewer.js';
 import type { ImageSpec } from '../types.js';
@@ -161,9 +162,7 @@ export function GifPlayer(props: GifPlayerProps) {
         </>
       ) : (
         <div class="tgui-media-preview tgui-media-preview_loading" style={containerStyle} onClick={isLoading ? undefined : triggerDownload}>
-          {thumb?.url ? (
-            <img class="tgui-media-thumb" src={thumb.url} alt="" />
-          ) : null}
+          <VideoPreview posterUrl={thumb?.url || undefined} showPlay={false} />
           <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
         </div>
       )}

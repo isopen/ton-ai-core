@@ -1,6 +1,7 @@
 import { getLogger } from '@ton-ai/gram-debug';
 import { t, S } from '@ton-ai/gram-lang';
 import { crypton } from '@ton-ai/crypton';
+import type { Dialog, DialogFilterInfo } from './types.js';
 
 const log = getLogger('gram-ui');
 
@@ -311,7 +312,7 @@ export function hexToDataUrl(hex: string, mime = 'image/jpeg'): string {
   return 'data:' + mime + ';base64,' + bytesToBase64(hexToBytes(hex));
 }
 
-const MINI_HEADER_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDACgcHiMeGSgjISMtKygwPGRBPDc3PHtYXUlkkYCZlo+AjIqgtObDoKrarYqMyP/L2u71////m8H///6/+b9//j/2wBDASstLTw1PHZBQXb4pYyl+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj/wAARCAAAAAADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwA=';
+const MINI_HEADER_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDACgcHiMeGSgjISMtKygwPGRBPDc3PHtYXUlkkYCZlo+AjIqgtObDoKrarYqMyP/L2u71////m8H////6/+b9//j/2wBDASstLTw1PHZBQXb4pYyl+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj/wAARCAAAAAADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwA=';
 const MINI_FOOTER_B64 = '/9k=';
 
 export function strippedToDataUrl(packed: string | Uint8Array, mime = 'image/jpeg'): string {
@@ -467,6 +468,47 @@ export function senderColor(name: string): string {
 export function peerKeyOf(p: any): string {
     if (!p || p.id == null) return '';
     return `${p.type || 'user'}_${p.id}`;
+}
+
+export function dialogFilterLabel(filter: DialogFilterInfo): string {
+  const title = String(filter.title || '').trim();
+  const emoticon = String(filter.emoticon || '').trim();
+  if (emoticon && title) return `${emoticon} ${title}`;
+  return title || emoticon || String(filter.id);
+}
+
+export function dialogMatchesFilter(d: Dialog, filter: DialogFilterInfo): boolean {
+  const key = peerKeyOf(d.peer);
+  if (filter.excludeArchived && Number(d.folderId) === 1) return false;
+  if ((filter.excludePeers || []).includes(key)) return false;
+  if (filter.excludeMuted && d.muted) return false;
+  if (filter.excludeRead && !(Number(d.unreadCount) > 0)) return false;
+  if ((filter.pinnedPeers || []).includes(key) || (filter.includePeers || []).includes(key)) return true;
+  const hasCategoryRules = !!(filter.contacts || filter.nonContacts || filter.groups || filter.broadcasts || filter.bots);
+  if (!hasCategoryRules) return false;
+  if (filter.contacts && d.contact) return true;
+  if (filter.nonContacts && d.peer.type === 'user' && !d.contact && !d.bot) return true;
+  if (filter.groups && (d.group || d.peer.type === 'chat')) return true;
+  if (filter.broadcasts && d.broadcast) return true;
+  if (filter.bots && d.bot) return true;
+  return false;
+}
+
+export function filterDialogsForFolder(dialogs: Dialog[], filter: DialogFilterInfo): Dialog[] {
+  const matched = dialogs.filter(d => dialogMatchesFilter(d, filter));
+  const pinnedKeys = filter.pinnedPeers || [];
+  if (pinnedKeys.length === 0) return matched;
+  const byKey = new Map(matched.map(d => [peerKeyOf(d.peer), d]));
+  const pinned: Dialog[] = [];
+  const seen = new Set<string>();
+  for (const key of pinnedKeys) {
+    const d = byKey.get(key);
+    if (!d || seen.has(key)) continue;
+    seen.add(key);
+    pinned.push(d);
+  }
+  if (pinned.length === 0) return matched;
+  return [...pinned, ...matched.filter(d => !seen.has(peerKeyOf(d.peer)))];
 }
 
 export function findChatWallpaper(messages: Array<{ id?: number; action?: any }>): any | null {

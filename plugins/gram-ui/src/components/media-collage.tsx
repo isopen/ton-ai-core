@@ -2,6 +2,7 @@ import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useState, useEffect, useRef, useCallback } from '@ton-ai/atom/hooks';
 import { Image } from '../primitives/image.js';
 import { PhotoLoader } from './photo-loader.js';
+import { VideoPreview } from './video-preview.js';
 import { Checkmark } from './checkmark.js';
 import { MediaCaption } from './media-caption.js';
 import { MediaSourceBadge } from './media-source-badge.js';
@@ -38,11 +39,6 @@ function toFileSize(bytes?: number): string {
   if (bytes < 1024) return bytes + ' B';
   if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
   return (bytes / 1048576).toFixed(1) + ' MB';
-}
-
-function fmt(s: number): string {
-  s = Math.max(0, Math.round(s || 0));
-  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
 export function MediaCollage({
@@ -174,19 +170,11 @@ export function MediaCollage({
             onClick={onOpenAt ? () => onOpenAt(i) : undefined}
           >
             {v ? (
-              <div class="MediaCollage__video">
-                {v.thumbUrl ? (
-                  <img class="MediaCollage__video-poster" src={v.thumbUrl} alt="" />
-                ) : (
-                  <div class="MediaCollage__placeholder" />
-                )}
-                <div class="MediaCollage__video-play">
-                  <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor">
-                    <polygon points="8,5 19,12 8,19" />
-                  </svg>
-                </div>
-                <span class="MediaCollage__video-duration">{fmt(v.duration)}</span>
-              </div>
+              <VideoPreview
+                className="MediaCollage__video"
+                posterUrl={v.thumbUrl || undefined}
+                duration={v.duration}
+              />
             ) : (
               <div class={'tgui-photo-preview' + (isPreloading ? ' tgui-photo-preview_loading' : '')}>
                 {item.image ? (

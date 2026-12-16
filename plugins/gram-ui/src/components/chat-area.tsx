@@ -6,7 +6,7 @@ import { Suspense } from '@ton-ai/atom/suspense';
 import { ErrorBoundary } from '@ton-ai/atom/boundary';
 import type { ComponentType } from '@ton-ai/atom';
 import { Spinner } from '../primitives/spinner.js';
-import { GotoBottomButton, useShowGotoBottom, scrollListToBottom, countNewBelowViewport, listElement } from './goto-bottom.js';
+import { GotoBottomButton, useShowGotoBottom, scrollListToBottom } from './goto-bottom.js';
 import { Avatar } from '../primitives/avatar.js';
 import { Flex } from '../primitives/flex.js';
 import { Button } from '../primitives/button.js';
@@ -992,11 +992,13 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
   const peerKeyForList = peer ? `${peer.type}_${peer.id}_${state.selectedTopic?.topicId ?? 0}` : '';
   const rowsRef = useRef<AlbumRow[]>([]);
   const [newBelow, setNewBelow] = useState(0);
-  const syncNewBelow = useCallback(() => {
-    const next = countNewBelowViewport(listElement(), rowsRef.current);
-    setNewBelow((prev) => (prev === next ? prev : next));
+  const atBottomRef = useRef(true);
+  const handleAtBottomChange = useCallback((atBottom: boolean) => {
+    atBottomRef.current = atBottom;
+    if (atBottom) setNewBelow((prev) => (prev === 0 ? prev : 0));
   }, []);
-  const showDownBtn = useShowGotoBottom(peerKeyForList, Array.isArray(state.messages) && state.messages.length > 0, syncNewBelow);
+  const arrivalRef = useRef<{ key: string; maxId: number; initialized: boolean }>({ key: '', maxId: 0, initialized: false });
+  const showDownBtn = useShowGotoBottom(peerKeyForList, Array.isArray(state.messages) && state.messages.length > 0, handleAtBottomChange);
   const [visRange, setVisRange] = useState<[number, number]>([0, 0]);
   const [viewer, setViewer] = useState<{ items: MediaViewerItem[]; index: number } | null>(null);
   const latestStateRef = useRef(state);
@@ -1062,7 +1064,44 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
     setVisRange([0, 0]);
     setNewBelow(0);
     setViewer(null);
-  }, [peer?.id]);
+  }, [peerKeyForList]);
+
+  useEffect(() => {
+    const msgs = Array.isArray(state.messages) ? state.messages : [];
+    let base = arrivalRef.current;
+    if (base.key !== peerKeyForList) {
+      base = { key: peerKeyForList, maxId: 0, initialized: false };
+      arrivalRef.current = base;
+      setNewBelow(0);
+    }
+    if (msgs.length === 0) {
+      arrivalRef.current = { key: peerKeyForList, maxId: 0, initialized: false };
+      return;
+    }
+    let maxId = 0;
+    for (const m of msgs) {
+      const id = Number(m?.id) || 0;
+      if (id > maxId) maxId = id;
+    }
+    if (!base.initialized) {
+      base.initialized = true;
+      base.maxId = maxId;
+      return;
+    }
+    if (maxId <= base.maxId) return;
+    const seen = new Set<number>();
+    let arrived = 0;
+    for (const m of msgs) {
+      const id = Number(m?.id) || 0;
+      if (id <= base.maxId || id <= 0 || seen.has(id)) continue;
+      seen.add(id);
+      arrived++;
+    }
+    base.maxId = maxId;
+    if (arrived > 0 && !atBottomRef.current) {
+      setNewBelow((count) => count + arrived);
+    }
+  }, [state.messages, peerKeyForList]);
 
   const peerKey = peer ? peerKeyOf(peer) : '';
   const peerWallpaper = (peerKey && state.peerWallpapers?.[peerKey]) || null;

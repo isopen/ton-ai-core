@@ -84,7 +84,7 @@ afterEach(() => {
 });
 
 describe('sidebar archive UI', () => {
-  test('main list shows archive row at the top with unread badge', async () => {
+  test('main list hides archive row until pulling dialogs down reveals it', async () => {
     const { container, actions } = mount({
       dialogs: [dialog('111')],
       archivedDialogs: [dialog('222', { folderId: 1 })],
@@ -92,15 +92,98 @@ describe('sidebar archive UI', () => {
       archiveLoaded: true,
     });
     await tick();
-    const archiveRow = container.querySelector('.ArchiveItem') as HTMLElement;
-    expect(archiveRow).not.toBeNull();
-    expect(archiveRow.parentElement?.firstElementChild).toBe(archiveRow);
+    const reveal = container.querySelector('.tgui-dialog-list-reveal') as HTMLElement;
+    expect(reveal).not.toBeNull();
+    expect(reveal.getAttribute('aria-hidden')).toBe('true');
+    expect(reveal.classList.contains('tgui-dialog-list-reveal_visible')).toBe(false);
+    expect(reveal.style.height).toBe('0px');
+    const archiveRow = reveal.querySelector('.ArchiveItem') as HTMLElement;
     expect(archiveRow.textContent).toContain('Archived chats');
     expect(archiveRow.querySelector('.ArchiveItem__after .Badge')?.textContent).toBe('4');
     expect(container.querySelectorAll('.tgui-dialog-row')).toHaveLength(1);
-    archiveRow.click();
-    await tick();
+    const row = container.querySelector('.tgui-dialog-row') as HTMLElement;
+    row.dispatchEvent(pointerEvent('pointerdown', { pointerId: 7, pointerType: 'mouse', button: 0, clientX: 160, clientY: 80 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 7, clientX: 160, clientY: 120 }));
+    expect(reveal.classList.contains('tgui-dialog-list-reveal_visible')).toBe(true);
+    expect(reveal.getAttribute('aria-hidden')).toBe('false');
+    expect(reveal.style.height).toBe('40px');
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 7, clientX: 160, clientY: 120 }));
+    expect(reveal.style.height).toBe('0px');
+    expect(actions.some(a => a.type === 'SET_ARCHIVE_OPEN')).toBe(false);
+    (row.querySelector('.ListItem') as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(actions.some(a => a.type === 'SET_SELECTED_PEER')).toBe(false);
+    (row.querySelector('.ListItem') as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(actions.some(a => a.type === 'SET_SELECTED_PEER')).toBe(true);
+    const freshRow = container.querySelector('.tgui-dialog-row') as HTMLElement;
+    freshRow.dispatchEvent(pointerEvent('pointerdown', { pointerId: 8, pointerType: 'mouse', button: 0, clientX: 160, clientY: 80 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 8, clientX: 160, clientY: 150 }));
+    expect(reveal.style.height).toBe('63.5px');
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 8, clientX: 160, clientY: 150 }));
     expect(actions.some(a => a.type === 'SET_ARCHIVE_OPEN' && a.open === true)).toBe(true);
+    await tick();
+    expect(container.querySelector('.tgui-archive-header')).not.toBeNull();
+  });
+
+  test('touch pulling reveals archive row and opens archive past threshold', async () => {
+    const { container, actions } = mount({
+      dialogs: [dialog('111')],
+      archivedDialogs: [dialog('222', { folderId: 1 })],
+      archiveFolder: { folderId: 1, unreadCount: 2 },
+      archiveLoaded: true,
+    });
+    await tick();
+    const reveal = container.querySelector('.tgui-dialog-list-reveal') as HTMLElement;
+    const row = container.querySelector('.tgui-dialog-row') as HTMLElement;
+    const point = (identifier: number, clientX: number, clientY: number) => ({ identifier, clientX, clientY });
+    const touchEvent = (type: string, touches: any[], changedTouches: any[]) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'touches', { value: touches, configurable: true });
+      Object.defineProperty(event, 'changedTouches', { value: changedTouches, configurable: true });
+      return event;
+    };
+    row.dispatchEvent(touchEvent('touchstart', [point(1, 160, 80)], [point(1, 160, 80)]));
+    const move = touchEvent('touchmove', [point(1, 160, 140)], [point(1, 160, 140)]);
+    row.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(true);
+    expect(reveal.style.height).toBe('60px');
+    expect(reveal.getAttribute('aria-hidden')).toBe('false');
+    row.dispatchEvent(touchEvent('touchend', [], [point(1, 160, 140)]));
+    expect(actions.some(a => a.type === 'SET_ARCHIVE_OPEN' && a.open === true)).toBe(true);
+  });
+
+  test('pulling does not start when the list is scrolled or inside a custom folder', async () => {
+    const scrolled = mount({
+      dialogs: [dialog('111')],
+      archivedDialogs: [dialog('222', { folderId: 1 })],
+      archiveFolder: { folderId: 1, unreadCount: 1 },
+      archiveLoaded: true,
+    });
+    await tick();
+    const scroller = scrolled.container.querySelector('.CustomScrollbar.tgui-sidebar-list')?.firstElementChild as HTMLElement;
+    Object.defineProperty(scroller, 'scrollTop', { value: 40, writable: true, configurable: true });
+    const row = scrolled.container.querySelector('.tgui-dialog-row') as HTMLElement;
+    row.dispatchEvent(pointerEvent('pointerdown', { pointerId: 4, pointerType: 'mouse', button: 0, clientX: 160, clientY: 80 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 4, clientX: 160, clientY: 160 }));
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 4, clientX: 160, clientY: 160 }));
+    expect(scrolled.actions.some(a => a.type === 'SET_ARCHIVE_OPEN')).toBe(false);
+    expect((scrolled.container.querySelector('.tgui-dialog-list-reveal') as HTMLElement).style.height).toBe('0px');
+    scrolled.container.remove();
+
+    const folder = mount({
+      dialogs: [dialog('111', { contact: true })],
+      archivedDialogs: [dialog('222', { folderId: 1, contact: true })],
+      dialogFilters: [{ id: 2, title: 'Work', contacts: true }],
+      selectedFolderId: 2,
+      archiveFolder: { folderId: 1, unreadCount: 1 },
+      archiveLoaded: true,
+    });
+    await tick();
+    expect(folder.container.querySelector('.tgui-dialog-list-reveal')).toBeNull();
+    const folderRow = folder.container.querySelector('.tgui-dialog-row') as HTMLElement;
+    folderRow.dispatchEvent(pointerEvent('pointerdown', { pointerId: 5, pointerType: 'mouse', button: 0, clientX: 160, clientY: 80 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 5, clientX: 160, clientY: 160 }));
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 5, clientX: 160, clientY: 160 }));
+    expect(folder.actions.some(a => a.type === 'SET_ARCHIVE_OPEN')).toBe(false);
   });
 
   test('archive view hides stories rail, shows back/title and archived dialogs', async () => {
@@ -138,7 +221,7 @@ describe('sidebar archive UI', () => {
     expect(loading.container.querySelector('.tgui-archive-empty')).toBeNull();
   });
 
-  test('collapsed sidebar shows archive icon with circle unread badge and opens on click', async () => {
+  test('collapsed sidebar keeps archive hidden until pull reveals compact icon and opens archive', async () => {
     const { container, actions } = mount({
       sidebarCollapsed: true,
       dialogs: [dialog('111')],
@@ -147,13 +230,19 @@ describe('sidebar archive UI', () => {
       archiveLoaded: true,
     });
     await tick();
-    const archiveRow = container.querySelector('.ArchiveItem') as HTMLElement;
-    expect(archiveRow).not.toBeNull();
+    const reveal = container.querySelector('.tgui-dialog-list-reveal') as HTMLElement;
+    expect(reveal.getAttribute('aria-hidden')).toBe('true');
+    const archiveRow = reveal.querySelector('.ArchiveItem') as HTMLElement;
     expect(archiveRow.querySelector('.ArchiveItem__avatar .Badge')?.textContent).toBe('5');
     expect(archiveRow.querySelector('.ArchiveItem__title')).toBeNull();
-    archiveRow.click();
-    await tick();
+    const row = container.querySelector('.tgui-dialog-row') as HTMLElement;
+    row.dispatchEvent(pointerEvent('pointerdown', { pointerId: 6, pointerType: 'mouse', button: 0, clientX: 20, clientY: 80 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 6, clientX: 20, clientY: 140 }));
+    expect(reveal.classList.contains('tgui-dialog-list-reveal_visible')).toBe(true);
+    expect(reveal.style.height).toBe('60px');
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 6, clientX: 20, clientY: 140 }));
     expect(actions.some(a => a.type === 'SET_ARCHIVE_OPEN' && a.open === true)).toBe(true);
+    await tick();
     expect(container.querySelector('.tgui-archive-header-collapsed .tgui-archive-back')).not.toBeNull();
     expect(container.querySelector('.tgui-archive-title')).toBeNull();
   });

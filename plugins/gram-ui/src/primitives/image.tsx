@@ -141,6 +141,8 @@ export function Image(props: {
   const srcW = (!naturalIsThumb && natural?.w) || image.width || 0;
   const srcH = (!naturalIsThumb && natural?.h) || image.height || 0;
   const hasAspect = srcW > 0 && srcH > 0;
+  const previewSrc = image.thumbnail?.url || image.medium?.url || '';
+  const lazyPreviewSrc = image.thumbnail?.url || '';
 
   let imgW: number;
   let imgH: number;
@@ -165,7 +167,7 @@ export function Image(props: {
   if (!visible) {
     return (
       <div ref={handleRef} class={'TguiImage' + (rounded ? ' TguiImage_rounded' : '')} style={dimStyle}>
-        <div class="TguiImage__placeholder" />
+        {lazyPreviewSrc ? <img class="TguiImage__thumb" src={lazyPreviewSrc} decoding="async" alt="" /> : <div class="TguiImage__placeholder" />}
       </div>
     );
   }
@@ -177,9 +179,6 @@ export function Image(props: {
       </div>
     );
   }
-
-  const usingFullSrc = currentSrc !== '' && currentSrc !== image.thumbnail?.url;
-  const showThumb = !!image.thumbnail?.url && !usingFullSrc;
 
   if (imgLog.enabled && currentSrc) {
     imgLog.info('[Image] render', image.id, 'currentSrc len:', currentSrc.length, 'loaded:', loaded, 'visible:', visible, 'src == original:', currentSrc === image.original?.url, 'src=' + srcW + 'x' + srcH, 'natural=' + (natural ? natural.w + 'x' + natural.h : 'null') + (naturalIsThumb ? ' (thumb)' : ''), 'dim=' + dimStyle);
@@ -196,8 +195,8 @@ export function Image(props: {
       style={dimStyle}
       onClick={handleClick}
     >
-      {showThumb ? (
-        <img class="TguiImage__thumb" src={image.thumbnail!.url} decoding="async" alt="" />
+      {previewSrc ? (
+        <img class="TguiImage__thumb" src={previewSrc} decoding="async" alt="" />
       ) : null}
       {currentSrc ? (
         <img
@@ -206,9 +205,9 @@ export function Image(props: {
           decoding="async"
           alt=""
         />
-      ) : (
+      ) : !previewSrc ? (
         <div class="TguiImage__placeholder" />
-      )}
+      ) : null}
     </div>
   );
 }

@@ -126,4 +126,103 @@ describe('tabs primitive', () => {
     expect(disabled.disabled).toBe(true);
     document.body.removeChild(c);
   });
+
+  test('scrolls horizontally with wheel and pointer drag', async () => {
+    const c = mountTabs();
+    const nav = c.querySelector('nav.TguiTabs') as HTMLElement;
+    Object.defineProperty(nav, 'scrollWidth', { value: 500, configurable: true });
+    Object.defineProperty(nav, 'clientWidth', { value: 120, configurable: true });
+    Object.defineProperty(nav, 'scrollLeft', { value: 0, writable: true, configurable: true });
+    const wheel = new WheelEvent('wheel', { deltaY: 80, bubbles: true, cancelable: true });
+    nav.dispatchEvent(wheel);
+    expect(nav.scrollLeft).toBe(80);
+    expect(wheel.defaultPrevented).toBe(true);
+    const button = nav.querySelector('.TguiTabs__tab') as HTMLElement;
+    button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 180, button: 0 } as any));
+    expect(nav.classList.contains('dragging')).toBe(true);
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 120 } as any));
+    expect(nav.scrollLeft).toBe(140);
+    window.dispatchEvent(new MouseEvent('pointerup', {} as any));
+    expect(nav.classList.contains('dragging')).toBe(false);
+    document.body.removeChild(c);
+  });
+
+  test('long press drag reorders movable tabs and keeps fixed tabs in place', async () => {
+    const reordered: string[][] = [];
+    const selected: string[] = [];
+    const items = [
+      { id: '0', label: 'All chats', fixed: true },
+      { id: '2', label: 'Work' },
+      { id: '3', label: 'Friends' },
+      { id: '9', label: 'Unread' },
+    ];
+    const c = mountTabs({
+      items,
+      active: '0',
+      reorderable: true,
+      onReorder: (order: string[]) => reordered.push(order),
+      onSelect: (id: string) => selected.push(id),
+    });
+    const nav = c.querySelector('nav.TguiTabs') as HTMLElement;
+    const buttons = Array.from(c.querySelectorAll('.TguiTabs__tab')) as HTMLElement[];
+    const rects = [
+      { left: 0, right: 80, width: 80, top: 0, bottom: 30, height: 30 },
+      { left: 90, right: 170, width: 80, top: 0, bottom: 30, height: 30 },
+      { left: 180, right: 260, width: 80, top: 0, bottom: 30, height: 30 },
+      { left: 270, right: 350, width: 80, top: 0, bottom: 30, height: 30 },
+    ];
+    buttons.forEach((el, i) => {
+      el.getBoundingClientRect = () => ({ ...rects[i], x: rects[i].left, y: 0, toJSON: () => ({}) } as DOMRect);
+    });
+    const pointer = (type: string, props: Record<string, any>) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      for (const [key, value] of Object.entries(props)) Object.defineProperty(event, key, { value, configurable: true });
+      return event as any;
+    };
+    buttons[1].dispatchEvent(pointer('pointerdown', { pointerId: 3, pointerType: 'mouse', button: 0, clientX: 110, clientY: 10 }));
+    await new Promise((r) => setTimeout(r, 360));
+    expect(nav.classList.contains('TguiTabs_reordering')).toBe(true);
+    expect(buttons[1].classList.contains('is-dragging')).toBe(true);
+    window.dispatchEvent(pointer('pointermove', { pointerId: 3, clientX: 230, clientY: 10 }));
+    window.dispatchEvent(pointer('pointerup', { pointerId: 3, clientX: 230, clientY: 10 }));
+    expect(reordered).toEqual([['0', '3', '2', '9']]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(nav.classList.contains('TguiTabs_reordering')).toBe(false);
+    buttons[1].click();
+    expect(selected).toEqual([]);
+    buttons[1].click();
+    expect(selected).toEqual(['2']);
+    document.body.removeChild(c);
+  });
+
+  test('short horizontal drag scrolls instead of starting a long-press reorder', async () => {
+    const reordered: string[][] = [];
+    const c = mountTabs({
+      active: 'a',
+      reorderable: true,
+      onReorder: (order: string[]) => reordered.push(order),
+      items: [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+      ],
+    });
+    const nav = c.querySelector('nav.TguiTabs') as HTMLElement;
+    Object.defineProperty(nav, 'scrollWidth', { value: 500, configurable: true });
+    Object.defineProperty(nav, 'clientWidth', { value: 120, configurable: true });
+    Object.defineProperty(nav, 'scrollLeft', { value: 0, writable: true, configurable: true });
+    const button = nav.querySelector('.TguiTabs__tab') as HTMLElement;
+    const pointer = (type: string, props: Record<string, any>) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      for (const [key, value] of Object.entries(props)) Object.defineProperty(event, key, { value, configurable: true });
+      return event as any;
+    };
+    button.dispatchEvent(pointer('pointerdown', { pointerId: 4, pointerType: 'touch', button: 0, clientX: 180, clientY: 10 }));
+    window.dispatchEvent(pointer('pointermove', { pointerId: 4, clientX: 130, clientY: 10 }));
+    expect(nav.scrollLeft).toBe(50);
+    window.dispatchEvent(pointer('pointerup', { pointerId: 4, clientX: 130, clientY: 10 }));
+    await new Promise((r) => setTimeout(r, 360));
+    expect(reordered).toEqual([]);
+    expect(nav.classList.contains('TguiTabs_reordering')).toBe(false);
+    document.body.removeChild(c);
+  });
 });

@@ -1046,7 +1046,7 @@ describe('StoryViewer media requests', () => {
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT', messageId: 'story:user_111:7', url: 'blob:story-video' });
     dispatchRef.current!({ type: 'UPDATE_MESSAGE_DOCUMENT_THUMB', messageId: 'story:user_111:7', thumbType: 'w', url: 'blob:story-poster' });
     await new Promise((r) => setTimeout(r, 80));
-    const poster = container.querySelector('img.VideoPlayer__posterImg');
+    const poster = container.querySelector('img.VideoPreview__backdrop');
     expect(poster).not.toBeNull();
     expect(poster!.getAttribute('src')).toBe('blob:story-poster');
     expect(poster!.getAttribute('style') || '').toContain('opacity:1');

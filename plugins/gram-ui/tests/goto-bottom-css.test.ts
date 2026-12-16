@@ -56,27 +56,32 @@ describe('goto bottom button placement', () => {
     expect(cs['z-index']).toBe('2');
   });
 
-  test('count bubble stacks above the round button', () => {
+  test('count bubble is centered above the round button', () => {
     const cs = computedFor('tgui-goto-bottom-wrap');
     expect(cs['flex-direction']).toBe('column');
-    expect(cs['align-items']).toBe('flex-end');
+    expect(cs['align-items']).toBe('center');
   });
 
   test('button is a round circle inside the wrapper', () => {
     const cs = computedFor('tgui-goto-bottom');
     expect(cs.position).toBe('relative');
-    expect(cs.width).toBe('40px');
-    expect(cs.height).toBe('40px');
+    expect(cs.width).toBe('48px');
+    expect(cs.height).toBe('48px');
     expect(cs['border-radius']).toBe('50%');
   });
 
-  test('button uses the telegram blue gradient with a soft glow', () => {
+  test('button uses the dark circular tokens without the old blue gradient', () => {
     const css = fs.readFileSync(cssPath, 'utf8');
     const rule = css.match(/\.tgui-goto-bottom \{[^}]*\}/);
     expect(rule).not.toBeNull();
-    expect(rule![0]).toContain('linear-gradient(160deg, #3d9ef9 0%, #2785f3 100%)');
-    expect(rule![0]).toContain('box-shadow: 0 5px 12px rgba(40, 130, 230, 0.45)');
-    expect(rule![0]).toContain('color: #fff');
+    expect(rule![0]).toContain('background: var(--goto-bottom-bg)');
+    expect(rule![0]).toContain('color: var(--goto-bottom-fg)');
+    expect(rule![0]).toContain('box-shadow: var(--goto-bottom-shadow)');
+    expect(rule![0]).not.toContain('linear-gradient');
+    expect(css).toContain('--goto-bottom-bg: #191a1c');
+    expect(css).toContain('--goto-bottom-fg: #a7a9a8');
+    expect(css).toContain('--goto-bottom-badge: #50a8ec');
+    expect(css).toContain('--goto-bottom-bg: #ffffff');
   });
 
   test('chevron geometry matches the mock proportions', () => {
@@ -84,13 +89,24 @@ describe('goto bottom button placement', () => {
     const rule = css.match(/\.tgui-goto-bottom-arrow \{[^}]*\}/);
     expect(rule).not.toBeNull();
     expect(rule![0]).toContain('width: 18px');
-    expect(rule![0]).toContain('height: 11px');
+    expect(rule![0]).toContain('height: 10px');
   });
 
-  test('count bubble carries the accent tail and no inline margin', () => {
+  test('count bubble overlaps the top edge as a round blue badge without a tail', () => {
     const css = fs.readFileSync(cssPath, 'utf8');
-    expect(css).toMatch(/\.tgui-goto-bottom-count::after \{[^}]*transform: rotate\(45deg\)/);
-    expect(css).toMatch(/\.tgui-goto-bottom-count \.Badge \{[^}]*margin-left: 0/);
+    const countRule = css.match(/\.tgui-goto-bottom-count \{[^}]*\}/);
+    expect(countRule).not.toBeNull();
+    expect(countRule![0]).toContain('position: absolute');
+    expect(countRule![0]).toContain('top: -13px');
+    expect(countRule![0]).toContain('left: 50%');
+    expect(countRule![0]).toContain('transform: translateX(-50%)');
+    const badgeRule = css.match(/\.tgui-goto-bottom-count \.Badge \{[^}]*\}/);
+    expect(badgeRule).not.toBeNull();
+    expect(badgeRule![0]).toContain('min-width: 24px');
+    expect(badgeRule![0]).toContain('height: 24px');
+    expect(badgeRule![0]).toContain('border-radius: 999px');
+    expect(badgeRule![0]).toContain('font-weight: 700');
+    expect(css).not.toContain('tgui-goto-bottom-count::after');
   });
 
   test('the generic chat body child rule does not capture the wrapper', () => {

@@ -78,6 +78,8 @@ export interface TelegramUICallbacks {
   loadArchive?: () => Promise<void> | void;
   loadMoreArchive?: () => Promise<void> | void;
   setDialogArchived?: (peer: PeerInfo, archived: boolean) => Promise<void> | void;
+  selectFolder?: (folderId: number) => Promise<void> | void;
+  reorderFolders?: (order: number[]) => Promise<void> | void;
 }
 
 export class TelegramUI {
@@ -223,6 +225,12 @@ export class TelegramUI {
         }
         if (action.type === 'ARCHIVE_DIALOG') {
           Promise.resolve(self.callbacks.setDialogArchived?.(action.peer, action.archived)).catch(() => {});
+        }
+        if (action.type === 'SET_SELECTED_FOLDER') {
+          Promise.resolve(self.callbacks.selectFolder?.(action.folderId)).catch(() => {});
+        }
+        if (action.type === 'REORDER_FOLDERS') {
+          Promise.resolve(self.callbacks.reorderFolders?.(action.order)).catch(() => {});
         }
         if (action.type === 'SET_SELECTED_TOPIC') {
           self.callbacks.selectTopic(action.topic);
@@ -415,6 +423,8 @@ export class TelegramUI {
   setSessionId(id: string) { this.dispatch({ type: 'SET_SESSION_ID', id }); }
   setDialogs(dialogs: Dialog[]) { this.dispatch({ type: 'SET_DIALOGS', dialogs }); }
   setArchivedDialogs(dialogs: Dialog[]) { this.dispatch({ type: 'SET_ARCHIVED_DIALOGS', dialogs }); }
+  setDialogFilters(filters: AppState['dialogFilters']) { this.dispatch({ type: 'SET_DIALOG_FILTERS', filters }); }
+  setSelectedFolder(folderId: number) { this.dispatch({ type: 'SET_SELECTED_FOLDER', folderId }); }
   setStories(stories: AppState['stories']) { this.dispatch({ type: 'SET_STORIES', stories }); }
   setMessages(messages: Message[]) { this.dispatch({ type: 'SET_MESSAGES', messages }); }
   setTopics(topics: ForumTopic[]) { this.dispatch({ type: 'SET_TOPICS', topics }); }

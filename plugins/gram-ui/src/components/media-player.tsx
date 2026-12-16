@@ -9,6 +9,7 @@ import { MediaDownloadButton } from './media-download-button.js';
 import { UNKNOWN_SOURCE, mediaFormatFromDocument, resolveMediaSource } from './emoji-source.js';
 import { requestDocument } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
+import { VideoPreview } from './video-preview.js';
 import { Spinner } from '../primitives/spinner.js';
 import type { MediaViewerItem } from './media-viewer.js';
 
@@ -105,6 +106,7 @@ export function MediaPlayer(props: MediaPlayerProps) {
           <>
           <VideoPlayer variant="chat"
             src={url}
+            posterUrl={thumb?.url || undefined}
             allowMutedFallback
             preload="auto"
             showControls
@@ -123,24 +125,15 @@ export function MediaPlayer(props: MediaPlayerProps) {
           </>
         ) : (
           <div class="tgui-media-preview" style={containerStyle} onClick={isLoading ? undefined : triggerDownload}>
-            {thumb?.url ? (
-              <img class="tgui-media-thumb" src={thumb.url} alt="" />
-            ) : (
-              <div class="tgui-media-placeholder">
-                <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
-                </svg>
-              </div>
-            )}
+            <VideoPreview
+              posterUrl={thumb?.url || undefined}
+              duration={videoAttr?.duration || doc?.duration || 0}
+              showPlay={!isLoading}
+              className="tgui-media-preview__video"
+            />
             {isLoading ? (
               <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
-            ) : (
-              <div class="tgui-media-play-overlay">
-                <svg width="48" height="48" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M8 5v14l11-7z"/>
-                </svg>
-              </div>
-            )}
+            ) : null}
           </div>
         )}
         <div class="MessageBubble__meta MessageBubble__meta_overlay">

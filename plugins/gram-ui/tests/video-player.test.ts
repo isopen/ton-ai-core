@@ -22,22 +22,74 @@ function mountPlayer(extra: Record<string, any> = {}): HTMLElement {
 }
 
 describe('VideoPlayer', () => {
-    test('poster overlay covers the video until the first frame arrives', async () => {
+    test('blurred preview hides play while loading, then shows it and fades after playback starts', async () => {
         const c = mountPlayer();
         await new Promise((r) => setTimeout(r, 30));
         const loader = c.querySelector('.VideoPlayer__loader');
-        const poster = c.querySelector('img.VideoPlayer__posterImg');
+        const poster = c.querySelector('img.VideoPreview__backdrop');
         const video = c.querySelector('video') as HTMLVideoElement | null;
         expect(video).not.toBeNull();
         expect(loader).not.toBeNull();
         expect(loader!.querySelector('.Spinner')).not.toBeNull();
         expect(poster).not.toBeNull();
+        expect(c.querySelector('.VideoPreview__play')).toBeNull();
+        expect(c.querySelector('button.VideoPlayer__poster')).toBeNull();
         expect(poster!.getAttribute('style') || '').toContain('opacity:1');
         video!.dispatchEvent(new Event('loadeddata'));
         await new Promise((r) => setTimeout(r, 30));
         expect(c.querySelector('.VideoPlayer__loader')).toBeNull();
+        expect(poster!.getAttribute('style') || '').toContain('opacity:1');
+        expect(c.querySelector('.VideoPreview__play')).not.toBeNull();
+        const posterBtn = c.querySelector('button.VideoPlayer__poster') as HTMLButtonElement | null;
+        expect(posterBtn).not.toBeNull();
+        posterBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 30));
         expect(poster!.getAttribute('style') || '').toContain('opacity:0');
+        expect(c.querySelector('.VideoPreview__play')).toBeNull();
         c.remove();
+    });
+
+    test('loader hides play button during waiting and while paused after start', async () => {
+        const c = mountPlayer({ paused: false, durationHint: 100 });
+        await new Promise((r) => setTimeout(r, 30));
+        const video = c.querySelector('video') as HTMLVideoElement;
+        video.dispatchEvent(new Event('loadeddata'));
+        video.dispatchEvent(new Event('playing'));
+        await new Promise((r) => setTimeout(r, 30));
+        expect(c.querySelector('.VideoPlayer__loader')).toBeNull();
+        video.dispatchEvent(new Event('waiting'));
+        await new Promise((r) => setTimeout(r, 30));
+        expect(c.querySelector('.VideoPlayer__loader')).not.toBeNull();
+        expect(c.querySelector('.VideoPreview__play')).toBeNull();
+        expect(c.querySelector('button.VideoPlayer__centerBtn')).toBeNull();
+        c.remove();
+    });
+
+    test('captures the first video frame as blurred backdrop when no poster exists', async () => {
+        const proto = HTMLCanvasElement.prototype as any;
+        const originalGetContext = proto.getContext;
+        const originalToDataURL = proto.toDataURL;
+        proto.getContext = jest.fn(() => ({ drawImage: jest.fn() }));
+        proto.toDataURL = jest.fn(() => 'data:image/jpeg;base64,frame');
+        try {
+            const c = mountPlayer({ posterUrl: undefined });
+            await new Promise((r) => setTimeout(r, 30));
+            expect(c.querySelector('.VideoPreview__fallback')).not.toBeNull();
+            const video = c.querySelector('video') as HTMLVideoElement;
+            Object.defineProperty(video, 'videoWidth', { value: 640, configurable: true });
+            Object.defineProperty(video, 'videoHeight', { value: 360, configurable: true });
+            video.dispatchEvent(new Event('loadeddata'));
+            await new Promise((r) => setTimeout(r, 30));
+            const poster = c.querySelector('img.VideoPreview__backdrop') as HTMLImageElement | null;
+            expect(poster).not.toBeNull();
+            expect(poster!.getAttribute('src')).toBe('data:image/jpeg;base64,frame');
+            expect(poster!.getAttribute('style') || '').toContain('opacity:1');
+            expect(proto.toDataURL).toHaveBeenCalled();
+            c.remove();
+        } finally {
+            proto.getContext = originalGetContext;
+            proto.toDataURL = originalToDataURL;
+        }
     });
 
     test('error is reported once per source', async () => {
@@ -134,6 +186,9 @@ describe('VideoPlayer', () => {
             onSeek: (t: number) => { seeks.push(t); },
             onMutedChange: (m: boolean) => { mutes.push(m); },
         });
+        await new Promise((r) => setTimeout(r, 30));
+        expect(c.querySelector('button.VideoPlayer__poster')).toBeNull();
+        (c.querySelector('video') as HTMLVideoElement).dispatchEvent(new Event('loadeddata'));
         await new Promise((r) => setTimeout(r, 30));
         const poster = c.querySelector('button.VideoPlayer__poster') as HTMLButtonElement | null;
         expect(poster).not.toBeNull();

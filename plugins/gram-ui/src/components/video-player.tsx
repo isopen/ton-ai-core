@@ -1,6 +1,7 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
 import { useState, useEffect, useRef } from '@ton-ai/atom/hooks';
 import { Spinner } from '../primitives/spinner.js';
+import { VideoPreview } from './video-preview.js';
 import { getLogger } from '@ton-ai/gram-debug';
 
 const playerLog = getLogger('gram-ui:media');
@@ -56,6 +57,27 @@ function fmtTime(s: number): string {
 
 function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
+}
+
+function captureVideoFrame(video: HTMLVideoElement): string {
+  const vw = video.videoWidth || 0;
+  const vh = video.videoHeight || 0;
+  if (vw <= 0 || vh <= 0) return '';
+  const maxSide = 320;
+  const scale = Math.min(1, maxSide / Math.max(vw, vh));
+  const w = Math.max(1, Math.round(vw * scale));
+  const h = Math.max(1, Math.round(vh * scale));
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.drawImage(video, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return '';
+  }
 }
 
 function IconPlay({ big }: { big?: boolean }) {
@@ -118,7 +140,9 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const mountAtRef = useRef(0);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const posterCapturedRef = useRef(false);
   const [firstFrame, setFirstFrame] = useState(false);
+  const [capturedPoster, setCapturedPoster] = useState('');
   const [playSignal, setPlaySignal] = useState(0);
   const [failed, setFailed] = useState(false);
   const [waitingNow, setWaitingNow] = useState(false);
@@ -160,7 +184,18 @@ export function VideoPlayer(props: VideoPlayerProps) {
     propsRef.current.videoRef?.(el);
   }).current;
 
+  const capturePoster = useRef(() => {
+    if (posterCapturedRef.current || propsRef.current.posterUrl) return;
+    const el = internalRef.current;
+    if (!el) return;
+    const frame = captureVideoFrame(el);
+    if (!frame) return;
+    posterCapturedRef.current = true;
+    setCapturedPoster(frame);
+  }).current;
+
   const markFirstFrame = useRef(() => {
+    capturePoster();
     if (firstFrameRef.current) return;
     firstFrameRef.current = true;
     lastProgressAtRef.current = Date.now();
@@ -213,6 +248,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const handlers = useRef({
     error: () => { fireFailure('error'); },
     canPlay: () => {
+      capturePoster();
       setWaitingNow(false);
       propsRef.current.onWaitingChange?.(false);
       propsRef.current.onReady?.();
@@ -220,6 +256,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
       if (el && !effPausedRef.current && el.paused) tryPlay(el);
     },
     loadedData: () => {
+      capturePoster();
       setWaitingNow(false);
       propsRef.current.onWaitingChange?.(false);
       if (!hasFrameCallback(internalRef.current)) markFirstFrame();
@@ -227,6 +264,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
       if (el && !effPausedRef.current && el.paused) tryPlay(el);
     },
     playing: () => {
+      capturePoster();
       setPlaySignal((s) => s + 1);
       setPlaying(true);
       setStarted(true);
@@ -257,6 +295,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
       propsRef.current.onWaitingChange?.(true);
     },
     seeked: () => {
+      capturePoster();
       setWaitingNow(false);
       propsRef.current.onWaitingChange?.(false);
       const el = internalRef.current;
@@ -325,10 +364,12 @@ export function VideoPlayer(props: VideoPlayerProps) {
     failureFiredRef.current = false;
     pauseRetryRef.current = 0;
     firstFrameRef.current = false;
+    posterCapturedRef.current = false;
     pendingSeekRef.current = null;
     seekingRef.current = false;
     lastProgressAtRef.current = Date.now();
     lastCtRef.current = 0;
+    setCapturedPoster('');
     setFailed(false);
     setWaitingNow(false);
     setFirstFrame(false);
@@ -494,8 +535,12 @@ export function VideoPlayer(props: VideoPlayerProps) {
   };
 
   const isStoryVariant = variant === 'story';
+  const backdropSrc = posterUrl || capturedPoster || '';
+  const showPosterImg = !started || !firstFrame;
   const posterVisible = !started && !isStoryVariant;
-  const centerVisible = started && !playing && effShowControls && !isStoryVariant;
+  const loaderVisible = !failed && !isStoryVariant && (!firstFrame || waitingNow);
+  const posterActionVisible = posterVisible && !loaderVisible;
+  const centerVisible = started && !playing && effShowControls && !isStoryVariant && !loaderVisible;
   const rootCls = 'VideoPlayer VideoPlayer_' + variant
     + (effPaused ? ' VideoPlayer_is-paused' : '')
     + (chromeHidden && playing ? ' VideoPlayer_chrome-hidden' : '');
@@ -540,9 +585,14 @@ export function VideoPlayer(props: VideoPlayerProps) {
         onEnded={handlers.ended}
         onClick={() => propsRef.current.onClick?.()}
       />
-      {posterUrl ? (
-        <img class="VideoPlayer__posterImg" src={posterUrl} alt="" aria-hidden="true" style={'opacity:' + (firstFrame ? '0' : '1')} />
-      ) : null}
+      <VideoPreview
+        posterUrl={backdropSrc || undefined}
+        duration={duration}
+        showPlay={posterActionVisible}
+        showDuration={posterVisible}
+        backdropVisible={showPosterImg}
+        className="VideoPlayer__preview"
+      />
 
       <div class="VideoPlayer__top">
         <button type="button" class="VideoPlayer__circleBtn" data-action="top-mute" aria-label={mutedShown ? 'Unmute' : 'Mute'} onClick={(e: any) => { e.stopPropagation(); toggleMute(); }}>
@@ -550,11 +600,8 @@ export function VideoPlayer(props: VideoPlayerProps) {
         </button>
       </div>
 
-      {posterVisible ? (
-        <button type="button" class="VideoPlayer__poster" aria-label={ended ? 'Replay video' : 'Play video'} onClick={(e: any) => { e.stopPropagation(); if (ended) applySeek(0); togglePlay(); }}>
-          <span class="VideoPlayer__bigPlay"><IconPlay big /></span>
-          {duration > 0 ? <span class="VideoPlayer__posterDur">{fmtTime(duration)}</span> : null}
-        </button>
+      {posterActionVisible ? (
+        <button type="button" class="VideoPlayer__poster" aria-label={ended ? 'Replay video' : 'Play video'} onClick={(e: any) => { e.stopPropagation(); if (ended) applySeek(0); togglePlay(); }} />
       ) : null}
 
       {centerVisible ? (
@@ -569,8 +616,8 @@ export function VideoPlayer(props: VideoPlayerProps) {
         </div>
       ) : null}
 
-      {!failed && !isStoryVariant && (!firstFrame || waitingNow) ? (
-        <div class="VideoPlayer__loader" role="status" aria-label="Loading video">
+      {loaderVisible ? (
+        <div class="VideoPlayer__loader" role="status" aria-label="Loading video" onClick={(e: any) => e.stopPropagation()}>
           <Spinner />
         </div>
       ) : null}

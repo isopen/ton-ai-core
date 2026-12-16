@@ -12,6 +12,7 @@ interface CustomScrollbarProps {
   onNearTop?: () => void;
   startAtBottom?: boolean;
   onReadyContent?: (el: HTMLDivElement) => void;
+  contentRef?: { current: HTMLDivElement | null };
   children?: any;
   virtualItems?: any[];
   renderVirtualItem?: (item: any, index: number) => any;
@@ -19,7 +20,7 @@ interface CustomScrollbarProps {
 }
 
 export function CustomScrollbar(props: CustomScrollbarProps) {
-  const { id, className, style, maxHeight, horizontal, onWheel, onScroll, onNearTop, startAtBottom, onReadyContent, children, virtualItems, renderVirtualItem, estimatedItemHeight = 60 } = props;
+  const { id, className, style, maxHeight, horizontal, onWheel, onScroll, onNearTop, startAtBottom, onReadyContent, contentRef, children, virtualItems, renderVirtualItem, estimatedItemHeight = 60 } = props;
 
   const isVirtual = !!(Array.isArray(virtualItems) && renderVirtualItem);
   const [scrollTop, setScrollTop] = useState(0);
@@ -222,6 +223,7 @@ export function CustomScrollbar(props: CustomScrollbarProps) {
 
   function onContentRef(el: HTMLDivElement | null) {
     s.current.content = el;
+    if (contentRef) contentRef.current = el;
     if (el && s.current.thumb) {
       if (!s.current.ready) init();
     }

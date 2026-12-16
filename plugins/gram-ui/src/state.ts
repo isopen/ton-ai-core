@@ -1,4 +1,4 @@
-import type { AppState, UIAction } from './types.js';
+import type { AppState, UIAction, DialogFilterInfo } from './types.js';
 import { normalizeLangCode } from '@ton-ai/gram-lang';
 import { clampMessageFontSize, MESSAGE_FONT_DEFAULT, clampMessageBubbleRadius, MESSAGE_BUBBLE_RADIUS_DEFAULT, clampAvatarRadius, AVATAR_RADIUS_DEFAULT } from './utils.js';
 
@@ -33,6 +33,8 @@ export function defaultState(): AppState {
     archiveLoaded: false,
     archiveLoading: false,
     archiveHasMore: false,
+    dialogFilters: [],
+    selectedFolderId: 0,
     stories: [],
     storyViewer: null,
     storyMediaPending: {},
@@ -99,6 +101,26 @@ export function reducer(state: AppState, action: UIAction): AppState {
     case 'SET_ARCHIVE_LOADED': return { ...state, archiveLoaded: action.loaded };
     case 'SET_ARCHIVE_LOADING': return { ...state, archiveLoading: action.loading };
     case 'SET_ARCHIVE_HAS_MORE': return { ...state, archiveHasMore: action.hasMore };
+    case 'SET_DIALOG_FILTERS': {
+      const filters = Array.isArray(action.filters) ? action.filters : [];
+      const selectedFolderId = filters.some(f => f.id === state.selectedFolderId) ? state.selectedFolderId : 0;
+      return { ...state, dialogFilters: filters, selectedFolderId };
+    }
+    case 'SET_SELECTED_FOLDER': return { ...state, selectedFolderId: action.folderId, archiveOpen: false };
+    case 'REORDER_FOLDERS': {
+      const byId = new Map(state.dialogFilters.map(f => [f.id, f]));
+      const next: DialogFilterInfo[] = [];
+      for (const id of action.order) {
+        const filter = byId.get(Number(id));
+        if (!filter) continue;
+        next.push(filter);
+        byId.delete(filter.id);
+      }
+      for (const filter of state.dialogFilters) {
+        if (byId.has(filter.id)) next.push(filter);
+      }
+      return { ...state, dialogFilters: next };
+    }
     case 'SET_STORIES': {
       const prevPeers = new Map(state.stories.map((entry) => [`${entry.peer.type}_${entry.peer.id}`, entry.peer]));
       const stories = action.stories.map((entry) => {
@@ -547,24 +569,29 @@ export function reducer(state: AppState, action: UIAction): AppState {
         return changed ? { ...state, renderTick: state.renderTick + 1, stories } : state;
       }
       let changed = false;
-      const messages = state.messages.map(m =>
-        m.id === action.messageId && m.media?.document?.video_thumbs
-          ? {
-              ...m,
-              media: {
-                ...m.media,
-                document: {
-                  ...m.media.document,
-                  video_thumbs: m.media.document.video_thumbs.map((s: any) => {
-                    if (s.type !== action.thumbType || s.url === action.url) return s;
-                    changed = true;
-                    return { ...s, url: action.url };
-                  }),
-                },
-              },
-            }
-          : m
-      );
+      const messages = state.messages.map(m => {
+        if (m.id !== action.messageId) return m;
+        const doc = m.media?.document;
+        if (!doc) return m;
+        const mapSizes = (sizes: any): any => {
+          if (!Array.isArray(sizes)) return sizes;
+          let sizesChanged = false;
+          const mapped = sizes.map((s: any) => {
+            if (s.type !== action.thumbType || s.url === action.url) return s;
+            sizesChanged = true;
+            return { ...s, url: action.url };
+          });
+          return sizesChanged ? mapped : sizes;
+        };
+        const videoThumbs = mapSizes(doc.video_thumbs);
+        const thumbs = mapSizes(doc.thumbs);
+        if (videoThumbs === doc.video_thumbs && thumbs === doc.thumbs) return m;
+        changed = true;
+        const nextDoc: any = { ...doc };
+        if (videoThumbs !== doc.video_thumbs) nextDoc.video_thumbs = videoThumbs;
+        if (thumbs !== doc.thumbs) nextDoc.thumbs = thumbs;
+        return { ...m, media: { ...m.media, document: nextDoc } };
+      });
       if (!changed) return state;
       return { ...state, renderTick: state.renderTick + 1, messages };
     }
@@ -694,7 +721,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
       if (!state.buttonNotice) return state;
       return { ...state, renderTick: state.renderTick + 1, buttonNotice: null };
     }
-    case 'LOGOUT': return { ...state, page: 'auth', authStep: 'phone', dialogs: [], archivedDialogs: [], archiveFolder: null, archiveOpen: false, archiveLoaded: false, archiveLoading: false, archiveHasMore: false, stories: [], storyViewer: null, storyMediaPending: {}, selectedPeer: null, messages: [], phone: '', code: '', password: '', error: '', signupFirstname: '', signupLastname: '', phoneCodeHash: '', qrToken: '', selfUserId: '', typingText: '', typingByPeer: {}, pluginSkills: [], activeSkill: null,     documentUrls: {},
+    case 'LOGOUT': return { ...state, page: 'auth', authStep: 'phone', dialogs: [], archivedDialogs: [], archiveFolder: null, archiveOpen: false, archiveLoaded: false, archiveLoading: false, archiveHasMore: false, dialogFilters: [], selectedFolderId: 0, stories: [], storyViewer: null, storyMediaPending: {}, selectedPeer: null, messages: [], phone: '', code: '', password: '', error: '', signupFirstname: '', signupLastname: '', phoneCodeHash: '', qrToken: '', selfUserId: '', typingText: '', typingByPeer: {}, pluginSkills: [], activeSkill: null,     documentUrls: {},
 
     documentProgress: {},
 

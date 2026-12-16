@@ -7,6 +7,7 @@ import { MediaDownloadButton } from './media-download-button.js';
 import { UNKNOWN_SOURCE, isStreamMediaUrl, mediaFormatFromDocument, resolveMediaSource } from './emoji-source.js';
 import { requestDocument, requestDocumentThumb } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
+import { VideoPreview } from './video-preview.js';
 import { Spinner } from '../primitives/spinner.js';
 import { useDocProgress, useDocSource, useDocSourcesMap } from '../doc-state.js';
 import type { MediaViewerItem } from './media-viewer.js';
@@ -185,13 +186,22 @@ export function VideoMessage(props: VideoMessageProps) {
   }, []);
 
   useEffect(() => {
-    if (thumb && !thumb.url && doc?.video_thumbs?.length && m.id && !thumbReqSentRef.current) {
-      thumbReqSentRef.current = true;
-      const vt = doc.video_thumbs.find((v: any) => v.type !== 'f');
-      if (!vt) return;
-      requestDocumentThumb(doc, m.id, vt.type, { tag: 'VideoMessage' });
+    if (!doc || !m.id || thumb?.url || thumbReqSentRef.current) return;
+    const videoThumbs = Array.isArray(doc.video_thumbs) ? doc.video_thumbs : [];
+    const vt = videoThumbs.find((v: any) => v.type !== 'f');
+    let thumbType = vt?.type || '';
+    if (!thumbType) {
+      const sizes = Array.isArray(doc.thumbs) ? doc.thumbs : [];
+      const prio = ['w', 'm', 'x', 'y', 'v', 'u'];
+      for (const type of prio) {
+        if (sizes.some((s: any) => s?.type === type)) { thumbType = type; break; }
+      }
+      if (!thumbType && sizes.length > 0) thumbType = sizes[0]?.type || '';
     }
-  }, [thumb?.url]);
+    if (!thumbType) return;
+    thumbReqSentRef.current = true;
+    requestDocumentThumb(doc, m.id, thumbType, { tag: 'VideoMessage' });
+  }, [thumb?.url, m.id, doc?.id]);
 
   const [mediaDuration, setMediaDuration] = useState(0);
   const dur = mediaDuration > 0 ? mediaDuration : duration;
@@ -426,7 +436,7 @@ export function VideoMessage(props: VideoMessageProps) {
                 if (v > 0) { setVideoMuted(false); setMuted(false); }
               }}
               onFullscreen={() => onOpenViewer?.({ kind: 'video', m, thumbUrl: thumb?.url || '' })}
-              className="video-message__thumb"
+              className="video-message__media"
               videoRef={videoRefCb}
               onReady={onReady}
               onPlaybackFailed={onErr}
@@ -435,27 +445,27 @@ export function VideoMessage(props: VideoMessageProps) {
               onLoadedMetadata={onMeta}
               onPlayingChange={onPlayingChangeCb}
             />
-          ) : thumb?.url ? (
-            <img class="video-message__thumb" src={thumb.url} alt=""
-              style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;"
+          ) : (
+            <VideoPreview
+              posterUrl={thumb?.url || undefined}
+              duration={dur}
+              showPlay={uiState === 'ready'}
+              showDuration={uiState !== 'error'}
+              className="video-message__preview"
             />
-          ) : null}
+          )}
           {!isRealVideo && uiState === 'loading' ? (
-            <div class="VideoPlayer__loader" aria-hidden="true"><Spinner /></div>
+            <div class="VideoPlayer__loader" aria-hidden="true" onClick={(e: any) => e.stopPropagation()}><Spinner /></div>
           ) : null}
           {!isRealVideo && uiState === 'ready' ? (
             <button
               type="button"
-              class="VideoPlayer__centerBtn"
+              class="VideoPlayer__centerBtn video-message__centerBtn"
               style="opacity:1;pointer-events:auto;"
               data-action="center"
               aria-label="Play"
               onClick={(e: any) => { e.stopPropagation(); toggle(); }}
-            >
-              <svg class="icon icon-play" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <polygon points="8,5 19,12 8,19" />
-              </svg>
-            </button>
+            />
           ) : null}
           {uiState === 'error' ? (
             <button
