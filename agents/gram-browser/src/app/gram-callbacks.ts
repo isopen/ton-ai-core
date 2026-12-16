@@ -1,4 +1,4 @@
-import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity, LocalMediaItem } from '@ton-ai/gram-ui';
+import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity, LocalMediaItem, DialogFilterInfo } from '@ton-ai/gram-ui';
 import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments, encodeWaveformBytes, isVoiceMessage } from '@ton-ai/gram-ui';
 import { serializePeer } from '@ton-ai/telegram/dist/types';
 import { ensureHevcWasm } from './hevc-loader';
@@ -6,12 +6,13 @@ import { t, tpl, S } from '@ton-ai/gram-lang';
 import type { GramState } from './gram-state';
 import {
   addLog, setMessageCache, getMaxLoadedMsgId,
-  applyReadReceipt, attachScrollRead, addOrphanedDialog,
+  applyReadReceipt, attachScrollRead, cancelScrollRead, addOrphanedDialog,
   resolveFwdHeader, saveStoriesCache, fetchStories,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, saveScrollPosition,
   findDialogEntry, findDialog, patchDialogByPeer, moveDialogFolderLocal, loadArchiveDialogs,
 } from './gram-utils';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
+import { getTypingStr } from './gram-typing';
 import { mergeHistoryMessages, insertHistoryMessage, minPositiveHistoryId } from './gram-history';
 import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
@@ -1032,6 +1033,40 @@ export function createCallbacks(
     sendGif: async (gifDoc: any) => {
       await sendMediaDoc(s, gifDoc, false, { savedGifs: true });
     },
+    selectFolder: async (folderId: number) => {
+      const filters = s.tgui.current?.state.dialogFilters || [];
+      const filter = filters.find(f => f.id === folderId);
+      if (filter && !filter.excludeArchived && !s.archiveLoadedRef.current) {
+        await loadArchiveDialogs(s, false);
+      }
+    },
+    reorderFolders: async (order: number[]) => {
+      const svc = s.tgService.current;
+      const previous = [...(s.dialogFiltersRef?.current?.length ? s.dialogFiltersRef.current : (s.tgui.current?.state.dialogFilters || []))];
+      if (previous.length === 0) return;
+      const byId = new Map(previous.map(f => [f.id, f]));
+      const next: DialogFilterInfo[] = [];
+      for (const id of order) {
+        const filter = byId.get(Number(id));
+        if (!filter) continue;
+        next.push(filter);
+        byId.delete(filter.id);
+      }
+      for (const filter of previous) {
+        if (byId.has(filter.id)) next.push(filter);
+      }
+      if (s.dialogFiltersRef) s.dialogFiltersRef.current = next;
+      s.tgui.current?.dispatch?.({ type: 'SET_DIALOG_FILTERS', filters: next });
+      if (!svc) return;
+      try {
+        await svc.callRpc('messages.updateDialogFiltersOrder', { order: next.map(f => f.id) });
+      } catch (e: any) {
+        if (s.dialogFiltersRef) s.dialogFiltersRef.current = previous;
+        s.tgui.current?.dispatch?.({ type: 'SET_DIALOG_FILTERS', filters: previous });
+        s.tgui.current?.setError(e?.message || String(e));
+        histLog.warn('[folders] reorder failed: ' + (e?.message || String(e)));
+      }
+    },
     loadHistory: async () => {
       const p = s.selectedPeerRef.current;
       if (!p || p.id === '_debug_' || p.id === '_settings_') return;
@@ -1039,34 +1074,37 @@ export function createCallbacks(
       const topicId = activeTopicId(s, peerKey);
       const cacheKey = topicCacheKey(peerKey, topicId);
       if (s.loadingHistoryRef.current.has(cacheKey)) return;
+      let existing: Message[] = [];
+      const _cached = s.messagesCache.current.get(cacheKey);
+      if (Array.isArray(_cached)) existing = _cached;
+      let maxId = s.maxFetchedIdRef.current.get(cacheKey) || 0;
+      let staleCache = false;
+      const dialog = findDialog(s, peerKey);
+      if (!p.forum && topicId === 0 && dialog && typeof dialog.topMessage === 'number' && dialog.topMessage > 0) {
+        const maxCached = existing.length ? Math.max(...existing.map(m => Number(m.id) || 0)) : 0;
+        if (maxCached > 0 && dialog.topMessage > maxCached) {
+          histLog.info('[history] stale cache detected peer=', peerKey, 'maxCached=', maxCached, 'topMessage=', dialog.topMessage, 'forcing refresh');
+          maxId = 0;
+          staleCache = true;
+          s.historyEndRef.current.delete(cacheKey);
+          s.historyEndRef.current.delete(peerKey);
+        }
+      }
+      if (s.historyEndRef.current.has(cacheKey)) {
+        histLog.info('[history] end reached, skip fetch peer=', peerKey);
+        const done = s.messagesCache.current.get(cacheKey);
+        const shown = s.tgui.current?.state.messages;
+        if (Array.isArray(done) && done.length > 0 && (!Array.isArray(shown) || shown.length === 0)) {
+          s.tgui.current!.dispatch({ type: 'SET_MESSAGES', messages: done });
+        }
+        return;
+      }
       s.loadingHistoryRef.current.add(cacheKey);
-      histLog.info('[history] load start peer=', cacheKey, 'maxId=', s.maxFetchedIdRef.current.get(cacheKey) || 0);
+      histLog.info('[history] load start peer=', cacheKey, 'maxId=', maxId);
       s.tgui.current!.setLoadingMessages(true);
       try {
-        let existing: Message[] = [];
-        const _cached = s.messagesCache.current.get(cacheKey);
-        if (Array.isArray(_cached)) existing = _cached;
-        let maxId = s.maxFetchedIdRef.current.get(cacheKey) || 0;
-        const dialog = findDialog(s, peerKey);
-        if (dialog && typeof dialog.topMessage === 'number' && dialog.topMessage > 0) {
-          const maxCached = existing.length ? Math.max(...existing.map(m => Number(m.id) || 0)) : 0;
-          if (maxCached > 0 && dialog.topMessage > maxCached) {
-            histLog.info('[history] stale cache detected peer=', peerKey, 'maxCached=', maxCached, 'topMessage=', dialog.topMessage, 'forcing refresh');
-            maxId = 0;
-            s.historyEndRef.current.delete(peerKey);
-          }
-        }
-        if (maxId > 0 && s.historyEndRef.current.has(cacheKey)) {
-          histLog.info('[history] end reached, skip fetch peer=', peerKey);
-          const done = s.messagesCache.current.get(cacheKey);
-          const shown = s.tgui.current?.state.messages;
-          if (Array.isArray(done) && done.length > 0 && (!Array.isArray(shown) || shown.length === 0)) {
-            s.tgui.current!.dispatch({ type: 'SET_MESSAGES', messages: done });
-          }
-          return;
-        }
         const count = maxId === 0
-          ? Math.ceil((document.getElementById('tg-msg-list')?.clientHeight || window.innerHeight) / 60) + 5
+          ? Math.ceil((document.getElementById('tg-msg-list-content')?.clientHeight || window.innerHeight) / 60) + 5
           : 50;
         const data = await withTimeout(
           s.tgService.current!.fetchHistory(p, count, maxId, topicId > 1 ? topicId : undefined),
@@ -1148,7 +1186,11 @@ export function createCallbacks(
           })).reverse();
           let result: Message[];
           const live = s.messagesCache.current.get(cacheKey);
-          const current: Message[] = Array.isArray(live) ? live : [];
+          const liveList: Message[] = Array.isArray(live) ? live : [];
+          const freshMaxId = msgs.reduce((mx: number, m: Message) => Math.max(mx, Number(m.id) || 0), 0);
+          const current: Message[] = staleCache && msgs.length > 0
+            ? liveList.filter(m => (Number(m.id) || 0) > freshMaxId)
+            : liveList;
           const currentIds = new Set(current.map(m => Number(m.id) || 0));
           const addedFresh = msgs.filter((m: Message) => !currentIds.has(Number(m.id) || 0)).length;
           if (msgs.length === 0 || (maxId > 0 && addedFresh === 0)) {
@@ -1203,25 +1245,34 @@ export function createCallbacks(
         }
       } catch (e: any) {
         histLog.error('[history] FAILED peer=', peerKey, 'error=', e?.message || e);
-        addLog(s, tpl(S.LOG_HISTORY_FAILED, { error: e.message, peerKey }));
+        addLog(s, tpl(S.LOG_HISTORY_FAILED, { error: e?.message ?? String(e), peerKey }));
       } finally {
         s.loadingHistoryRef.current.delete(cacheKey);
-        if (s.selectedPeerRef.current?.id === p.id && s.selectedPeerRef.current?.type === p.type) {
+        const curPeer = s.selectedPeerRef.current;
+        if (curPeer?.id === p.id && curPeer?.type === p.type && activeTopicId(s, peerKey) === topicId) {
           s.tgui.current!.setLoadingMessages(false);
           attachScrollRead(s);
           requestAnimationFrame(() => {
+            const nowPeer = s.selectedPeerRef.current;
+            if (!nowPeer || nowPeer.id !== p.id || nowPeer.type !== p.type || activeTopicId(s, peerKey) !== topicId) return;
             const maxId = getMaxLoadedMsgId(s);
             if (maxId > 0 && topicId > 1) {
-              s.tgService.current?.readDiscussion(p, topicId, maxId).catch(() => {});
+              const prev = s.readTopicMap?.current.get(cacheKey) || 0;
+              if (maxId > prev) {
+                s.readTopicMap?.current.set(cacheKey, maxId);
+                s.tgService.current?.readDiscussion(nowPeer, topicId, maxId).catch(() => {});
+              }
             } else if (maxId > 0) {
+              const prev = s.readInboxMap.current.get(peerKey) || 0;
               applyReadReceipt(s, peerKey, maxId);
-              s.tgService.current?.readHistory(p, maxId).catch(() => {});
+              if (maxId > prev) s.tgService.current?.readHistory(nowPeer, maxId).catch(() => {});
             }
           });
         }
       }
     },
     selectPeer: (peer: PeerInfo) => {
+      cancelScrollRead(s);
       const prevPeer = s.selectedPeerRef.current;
       if (prevPeer) {
         const prevKey = `${prevPeer.type}_${prevPeer.id}`;
@@ -1235,9 +1286,10 @@ export function createCallbacks(
       } catch {}
       s.selectedPeerRef.current = peer;
       s.selectedTopicRef.current = null;
-      s.lastHeaderTyping.current = '';
-      s.tgui.current?.setTypingText('');
       const peerKey = `${peer.type}_${peer.id}`;
+      const typingNow = getTypingStr(peerKey, peer.type, s.typingMap?.current || new Map());
+      s.lastHeaderTyping.current = typingNow;
+      s.tgui.current?.setTypingText(typingNow);
       const savedRestore = s.scrollRestoreRef.current.get(topicCacheKey(peerKey, 0));
       s.tgui.current?.setScrollRestore(savedRestore != null ? String(savedRestore) : null);
       if (peer.forum) {
@@ -1292,7 +1344,7 @@ export function createCallbacks(
       s.tgui.current!.dispatch({ type: 'SET_MESSAGES', messages: cachedMsgs, photoSources: cachedSources });
       const dialog = findDialog(s, peerKey);
       const maxCachedId = rawMsgs.length ? Math.max(...rawMsgs.map(m => Number(m.id) || 0)) : 0;
-      const isStale = !noCache && dialog && typeof dialog.topMessage === 'number' && dialog.topMessage > 0 && maxCachedId > 0 && dialog.topMessage > maxCachedId;
+      const isStale = !noCache && !peer.forum && dialog && typeof dialog.topMessage === 'number' && dialog.topMessage > 0 && maxCachedId > 0 && dialog.topMessage > maxCachedId;
       if (!s.historyInitRef.current.has(peerKey) || noCache || isStale) {
         if (noCache) {
           s.historyInitRef.current.delete(peerKey);
@@ -1304,6 +1356,7 @@ export function createCallbacks(
           histLog.info('[history] stale on selectPeer peer=', peerKey, 'maxCached=', maxCachedId, 'topMessage=', dialog?.topMessage, 'forcing refresh');
           s.historyInitRef.current.delete(peerKey);
           s.maxFetchedIdRef.current.delete(peerKey);
+          s.historyEndRef.current.delete(peerKey);
         }
         s.tgui.current!.setLoadingMessages(true);
         getCallbacks().loadHistory();
@@ -1334,6 +1387,7 @@ export function createCallbacks(
     selectTopic: (topic) => {
       const p = s.selectedPeerRef.current;
       if (!p) return;
+      cancelScrollRead(s);
       const peerKey = `${p.type}_${p.id}`;
       saveScrollPosition(s, topicCacheKey(peerKey, activeTopicId(s, peerKey)));
       s.selectedTopicRef.current = topic && topic.peerKey === peerKey ? topic : null;

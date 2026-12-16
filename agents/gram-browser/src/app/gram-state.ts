@@ -1,5 +1,5 @@
 import type { WorkerTelegramService } from '@/utils/worker-telegram-service';
-import type { TelegramUI, PeerInfo, Dialog, ArchiveFolder, Message, SelectedTopic, ForumTopic } from '@ton-ai/gram-ui';
+import type { TelegramUI, PeerInfo, Dialog, DialogFilterInfo, ArchiveFolder, Message, SelectedTopic, ForumTopic } from '@ton-ai/gram-ui';
 
 export interface DialogNextOffset {
   offsetId: number;
@@ -25,6 +25,9 @@ export interface GramState {
   archiveFetchRef: { current: Promise<void> | null };
   archivePendingRef: { current: Map<string, number> };
   archiveMoveSeqRef: { current: Map<string, number> };
+  dialogFiltersRef: { current: DialogFilterInfo[] };
+  dialogFiltersLoadedRef: { current: boolean };
+  dialogFiltersFetchRef: { current: Promise<void> | null };
   storiesFetchRef: { current: { inFlight: boolean; lastAt: number; pendingForce?: boolean; pendingTimer?: ReturnType<typeof setTimeout> | null } };
   storyMediaUrlsRef: { current: Map<string, string> };
   dialogsLoadedRef: { current: boolean };
@@ -36,6 +39,7 @@ export interface GramState {
   peerInfoMap: { current: Map<string, { firstName?: string; lastName?: string; username?: string; title?: string }> };
   readOutboxMap: { current: Map<string, number> };
   readInboxMap: { current: Map<string, number> };
+  readTopicMap?: { current: Map<string, number> };
   loadingHistoryRef: { current: Set<string> };
   historyInitRef: { current: Set<string> };
   maxFetchedIdRef: { current: Map<string, number> };
@@ -73,6 +77,9 @@ export function createGramState(): GramState {
     archiveFetchRef: { current: null },
     archivePendingRef: { current: new Map() },
     archiveMoveSeqRef: { current: new Map() },
+    dialogFiltersRef: { current: [] },
+    dialogFiltersLoadedRef: { current: false },
+    dialogFiltersFetchRef: { current: null },
     storiesFetchRef: { current: { inFlight: false, lastAt: 0 } },
     storyMediaUrlsRef: { current: new Map() },
     dialogsLoadedRef: { current: false },
@@ -84,6 +91,7 @@ export function createGramState(): GramState {
     peerInfoMap: { current: new Map() },
     readOutboxMap: { current: new Map() },
     readInboxMap: { current: new Map() },
+    readTopicMap: { current: new Map() },
     loadingHistoryRef: { current: new Set() },
     historyInitRef: { current: new Set() },
     maxFetchedIdRef: { current: new Map() },

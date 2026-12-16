@@ -7,7 +7,7 @@ import {
   scheduleMessagesFlush, applyReadReceipt, addOrphanedDialog,
   fetchPeerInfo, dispatchAvatarDownload, resolveFwdHeader, applyUpdateMessagePoll,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, fetchStories,
-  findDialogEntry, adjustArchiveUnread, applyFolderPeersUpdate, ARCHIVE_FOLDER_ID,
+  findDialogEntry, adjustArchiveUnread, applyFolderPeersUpdate, applyDialogFilterUpdate, ARCHIVE_FOLDER_ID,
 } from './gram-utils';
 import { isTypingUpdate, handleTypingUpdate } from './gram-typing';
 import { insertHistoryMessage, filterDeletedMessages } from './gram-history';
@@ -459,7 +459,7 @@ export function createHandleUpdate(s: GramState) {
               const preview = m.message ? { text: m.message, entities: m.entities } : dialogPreviewText(m);
               const lastMsg = advance ? (preview.text || prev.lastMsg) : prev.lastMsg;
               const lastMsgEntities = advance ? (preview.text ? preview.entities : prev.lastMsgEntities) : prev.lastMsgEntities;
-              const nextUnread = m.out ? 0 : (isActiveChat ? prev.unreadCount : (isNew ? prevUnread + 1 : prevUnread));
+              const nextUnread = m.out ? prevUnread : (isActiveChat ? prev.unreadCount : (isNew ? prevUnread + 1 : prevUnread));
               dialogs[dialogIdx] = {
                 ...prev, topMessage: advance ? (m.id || prev.topMessage) : prev.topMessage,
                 lastMsg,
@@ -512,11 +512,20 @@ export function createHandleUpdate(s: GramState) {
         if (u._ === 'updateShort' && u.update?._ === 'updateNewChannelMessage') processNewMsg(u.update.message);
         if (u._ === 'updateShort' && u.update?._ === 'updateEditMessage') processNewMsg(u.update.message);
         if (u._ === 'updateShort' && u.update?._ === 'updateEditChannelMessage') processNewMsg(u.update.message);
+        if (isTypingUpdate(u)) handleTypingUpdate(u, {
+          typingMap: s.typingMap.current,
+          typingTimers: s.typingTimers.current,
+          lastDialogTyping: s.lastDialogTyping.current,
+          lastHeaderTyping: s.lastHeaderTyping,
+          selectedPeerRef: s.selectedPeerRef,
+          tgui: s.tgui,
+          userNameMap: s.userNameMap.current,
+        });
         if (u._ === 'updateShort' && isTypingUpdate(u.update)) handleTypingUpdate(u.update, {
           typingMap: s.typingMap.current,
           typingTimers: s.typingTimers.current,
           lastDialogTyping: s.lastDialogTyping.current,
-          lastHeaderTyping: s.lastHeaderTyping.current,
+          lastHeaderTyping: s.lastHeaderTyping,
           selectedPeerRef: s.selectedPeerRef,
           tgui: s.tgui,
           userNameMap: s.userNameMap.current,
@@ -541,44 +550,78 @@ export function createHandleUpdate(s: GramState) {
           processNewMsg({ id: u.id, from_id: { _: 'peerUser', user_id: u.from_id }, peer_id: { _: 'peerChat', chat_id: u.chat_id }, date: u.date, message: u.message, out: !!u.out, media: u.media, entities: u.entities, replyMarkup: (u as any).reply_markup, richMessage: (u as any).rich_message });
         }
         const handleReadHistoryInbox = (upd: any) => {
+          if (upd._ === 'updateReadChannelInbox' || (upd.channel_id != null && !upd.peer)) {
+            const cid = upd.channel_id?.toString();
+            if (!cid) return;
+            const still = typeof upd.still_unread_count === 'number' ? upd.still_unread_count : undefined;
+            applyReadReceipt(s, `channel_${cid}`, Number(upd.max_id) || 0, still);
+            return;
+          }
           const key = upd.peer?.user_id?.toString() || upd.peer?.chat_id?.toString() || upd.peer?.channel_id?.toString();
-          if (key) {
-            const type = upd.peer?._ === 'peerUser' ? 'user' : upd.peer?._ === 'peerChat' ? 'chat' : 'channel';
-            const k = `${type}_${key}`;
-            if (upd.max_id === 0) {
-              deleteMessageCache(s, k);
-              s.historyInitRef.current.delete(k);
-              s.maxFetchedIdRef.current.delete(k);
-              s.historyEndRef.current.delete(k);
-              const entry = findDialogEntry(s, k);
-              const dialog = entry?.dialog;
-              if (dialog) {
-                const prevUnread = Number(dialog.unreadCount) || 0;
-                dialog.lastMsg = t(S.HISTORY_CLEARED);
-                dialog.topMessage = 0;
-                dialog.unreadCount = 0;
-                dialog.readInboxMaxId = 0;
-                if (entry!.folderId === ARCHIVE_FOLDER_ID && prevUnread !== 0) {
-                  adjustArchiveUnread(s, -prevUnread, (prevUnread > 0 ? -1 : 0));
-                }
-                addOrphanedDialog(s, k, dialog);
-                scheduleDialogsFlush(s);
-                if (s.selectedPeerRef.current && `${s.selectedPeerRef.current.type}_${s.selectedPeerRef.current.id}` === k) {
-                  s.tgui.current!.setMessages([]);
-                  try { s.reloadHistoryRef.current?.(); } catch {}
-                }
+          if (!key) return;
+          const type = upd.peer?._ === 'peerUser' ? 'user' : upd.peer?._ === 'peerChat' ? 'chat' : 'channel';
+          const k = `${type}_${key}`;
+          if (upd.max_id === 0) {
+            deleteMessageCache(s, k);
+            s.historyInitRef.current.delete(k);
+            s.maxFetchedIdRef.current.delete(k);
+            s.historyEndRef.current.delete(k);
+            const entry = findDialogEntry(s, k);
+            const dialog = entry?.dialog;
+            if (dialog) {
+              const prevUnread = Number(dialog.unreadCount) || 0;
+              dialog.lastMsg = t(S.HISTORY_CLEARED);
+              dialog.topMessage = 0;
+              dialog.unreadCount = 0;
+              dialog.readInboxMaxId = 0;
+              if (entry!.folderId === ARCHIVE_FOLDER_ID && prevUnread !== 0) {
+                adjustArchiveUnread(s, -prevUnread, (prevUnread > 0 ? -1 : 0));
               }
-            } else {
-              applyReadReceipt(s, k, upd.max_id || 0);
+              addOrphanedDialog(s, k, dialog);
+              scheduleDialogsFlush(s);
+              if (s.selectedPeerRef.current && `${s.selectedPeerRef.current.type}_${s.selectedPeerRef.current.id}` === k) {
+                s.tgui.current!.setMessages([]);
+                try { s.reloadHistoryRef.current?.(); } catch {}
+              }
             }
+            return;
+          }
+          const still = typeof upd.still_unread_count === 'number' ? upd.still_unread_count : undefined;
+          applyReadReceipt(s, k, Number(upd.max_id) || 0, still);
+        };
+        const handleReadHistoryOutbox = (upd: any) => {
+          let k = '';
+          if (upd._ === 'updateReadChannelOutbox' || (upd.channel_id != null && !upd.peer)) {
+            const cid = upd.channel_id?.toString();
+            if (!cid) return;
+            k = `channel_${cid}`;
+          } else {
+            const key = upd.peer?.user_id?.toString() || upd.peer?.chat_id?.toString() || upd.peer?.channel_id?.toString();
+            if (!key) return;
+            const type = upd.peer?._ === 'peerUser' ? 'user' : upd.peer?._ === 'peerChat' ? 'chat' : 'channel';
+            k = `${type}_${key}`;
+          }
+          const maxId = Number(upd.max_id) || 0;
+          s.readOutboxMap.current.set(k, maxId);
+          const entry = findDialogEntry(s, k);
+          const d = entry?.dialog;
+          if (d && Number(d.readOutboxMaxId) !== maxId) {
+            d.readOutboxMaxId = maxId;
+            scheduleDialogsFlush(s);
           }
         };
-        if (u._ === 'updateReadHistoryInbox') { handleReadHistoryInbox(u); }
-        if (u._ === 'updateShort' && u.update?._ === 'updateReadHistoryInbox') { handleReadHistoryInbox(u.update); }
+        if (u._ === 'updateReadHistoryInbox' || u._ === 'updateReadChannelInbox') handleReadHistoryInbox(u);
+        if (u._ === 'updateReadHistoryOutbox' || u._ === 'updateReadChannelOutbox') handleReadHistoryOutbox(u);
+        if (u._ === 'updateShort' && u.update) {
+          if (u.update._ === 'updateReadHistoryInbox' || u.update._ === 'updateReadChannelInbox') handleReadHistoryInbox(u.update);
+          if (u.update._ === 'updateReadHistoryOutbox' || u.update._ === 'updateReadChannelOutbox') handleReadHistoryOutbox(u.update);
+        }
         if (u._ === 'updatePeerWallpaper') { applyPeerWallpaper(s, u); }
         if (u._ === 'updateShort' && u.update?._ === 'updatePeerWallpaper') { applyPeerWallpaper(s, u.update); }
         if (u._ === 'updateFolderPeers') applyFolderPeersUpdate(s, u);
         if (u._ === 'updateShort' && u.update?._ === 'updateFolderPeers') applyFolderPeersUpdate(s, u.update);
+        if (u._ === 'updateDialogFilter' || u._ === 'updateDialogFilterOrder' || u._ === 'updateDialogFilters') applyDialogFilterUpdate(s, u);
+        if (u._ === 'updateShort' && u.update && (u.update._ === 'updateDialogFilter' || u.update._ === 'updateDialogFilterOrder' || u.update._ === 'updateDialogFilters')) applyDialogFilterUpdate(s, u.update);
         if ((u._ === 'updates' || u._ === 'updatesCombined') && Array.isArray(u.updates)) {
           for (const upd of u.updates) {
             if (typeof upd.pts === 'number') rememberUpdateState({ pts: upd.pts + (upd.pts_count || 0) });
@@ -587,6 +630,7 @@ export function createHandleUpdate(s: GramState) {
             applyStoryUpdate(s, upd);
             if (upd._ === 'updatePeerWallpaper') applyPeerWallpaper(s, upd);
             if (upd._ === 'updateFolderPeers') applyFolderPeersUpdate(s, upd);
+            if (upd._ === 'updateDialogFilter' || upd._ === 'updateDialogFilterOrder' || upd._ === 'updateDialogFilters') applyDialogFilterUpdate(s, upd);
             if (upd._ === 'updateNewMessage' || upd._ === 'updateNewChannelMessage') processNewMsg(upd.message);
             if (upd._ === 'updateEditMessage' || upd._ === 'updateEditChannelMessage') processNewMsg(upd.message);
             const applyMsgDeletions = (peerKey: string, deletedIds: Set<number>, deleteIncoming: boolean): boolean => {
@@ -600,12 +644,21 @@ export function createHandleUpdate(s: GramState) {
               const dialog = entry?.dialog;
               if (dialog) {
                 const prevUnread = Number(dialog.unreadCount) || 0;
+                const readMax = Number(dialog.readInboxMaxId) || 0;
+                const deletedUnread = cached.reduce((count, m: any) => (!m.out && deletedIds.has(Number(m.id)) && Number(m.id) > readMax ? count + 1 : count), 0);
                 if (filtered.length > 0) {
                   const last = filtered[filtered.length - 1];
                   const preview = dialogPreviewText(last as any);
                   dialog.lastMsg = preview.text || t(S.API_NON_TEXT_MSG);
                   dialog.lastMsgEntities = preview.entities;
                   dialog.topMessage = last.id;
+                  if (deletedUnread > 0 && prevUnread > 0) {
+                    dialog.unreadCount = Math.max(0, prevUnread - deletedUnread);
+                    if (entry!.folderId === ARCHIVE_FOLDER_ID) {
+                      const nextUnread = dialog.unreadCount;
+                      adjustArchiveUnread(s, nextUnread - prevUnread, (nextUnread > 0 ? 1 : 0) - (prevUnread > 0 ? 1 : 0));
+                    }
+                  }
                 } else {
                   dialog.lastMsg = t(S.HISTORY_CLEARED);
                   dialog.topMessage = 0;
@@ -643,25 +696,8 @@ export function createHandleUpdate(s: GramState) {
                 }
               }
             }
-            if (upd._ === 'updateReadHistoryOutbox') {
-              const peerKey = upd.peer?.user_id?.toString() || upd.peer?.chat_id?.toString() || upd.peer?.channel_id?.toString();
-              if (peerKey) {
-                const peerType = upd.peer?._ === 'peerUser' ? 'user' : upd.peer?._ === 'peerChat' ? 'chat' : 'channel';
-                const k = `${peerType}_${peerKey}`;
-                if (upd.max_id === 0) {
-                  handleReadHistoryInbox(upd);
-                } else {
-                  s.readOutboxMap.current.set(k, upd.max_id || 0);
-                  const entry = findDialogEntry(s, k);
-                  const d = entry?.dialog;
-                  if (d) {
-                    d.readOutboxMaxId = upd.max_id || 0;
-                    scheduleDialogsFlush(s);
-                  }
-                }
-              }
-            }
-            if (upd._ === 'updateReadHistoryInbox') { handleReadHistoryInbox(upd); }
+            if (upd._ === 'updateReadHistoryOutbox' || upd._ === 'updateReadChannelOutbox') handleReadHistoryOutbox(upd);
+            if (upd._ === 'updateReadHistoryInbox' || upd._ === 'updateReadChannelInbox') handleReadHistoryInbox(upd);
             if (upd._ === 'updateLoginToken') {
               try {
                 if (typeof window !== 'undefined' && s.tgui.current?.state.page === 'auth') {
@@ -679,7 +715,7 @@ export function createHandleUpdate(s: GramState) {
                 typingMap: s.typingMap.current,
                 typingTimers: s.typingTimers.current,
                 lastDialogTyping: s.lastDialogTyping.current,
-                lastHeaderTyping: s.lastHeaderTyping.current,
+                lastHeaderTyping: s.lastHeaderTyping,
                 selectedPeerRef: s.selectedPeerRef,
                 tgui: s.tgui,
                 userNameMap: s.userNameMap.current,

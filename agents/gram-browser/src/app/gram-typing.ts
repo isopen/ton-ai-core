@@ -8,7 +8,7 @@ export interface TypingDeps {
   typingMap: Map<string, Map<string, { userId: string; userName: string; action: string; ts: number }>>;
   typingTimers: Map<string, ReturnType<typeof setTimeout>>;
   lastDialogTyping: Map<string, string>;
-  lastHeaderTyping: string;
+  lastHeaderTyping: { current: string };
   selectedPeerRef: { current: PeerInfo | null };
   tgui: { current: TelegramUI | null };
   userNameMap: Map<string, string>;
@@ -19,7 +19,7 @@ function getActionLabel(actionName: string): string {
   return key ? t(key) : t(S.ACTION_TYPING);
 }
 
-function getTypingStr(
+export function getTypingStr(
   peerKey: string,
   peerType: string | undefined,
   typingMap: Map<string, Map<string, { userId: string; userName: string; action: string; ts: number }>>
@@ -106,7 +106,7 @@ function syncTypingUI(pkey: string, pType: string | undefined, deps: TypingDeps)
   const prevDialog = deps.lastDialogTyping.get(pkey);
   const needDialog = text !== prevDialog;
   const isSelected = pkey === `${deps.selectedPeerRef.current?.type}_${deps.selectedPeerRef.current?.id}`;
-  const needHeader = isSelected && text !== deps.lastHeaderTyping;
+  const needHeader = isSelected && text !== deps.lastHeaderTyping.current;
   if (!needDialog && !needHeader) return;
   startTransition(() => {
     if (needDialog) {
@@ -114,7 +114,7 @@ function syncTypingUI(pkey: string, pType: string | undefined, deps: TypingDeps)
       deps.tgui.current?.setDialogTyping(pkey, text);
     }
     if (needHeader) {
-      deps.lastHeaderTyping = text;
+      deps.lastHeaderTyping.current = text;
       deps.tgui.current?.setTypingText(text);
     }
   });

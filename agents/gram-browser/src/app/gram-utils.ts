@@ -1,7 +1,7 @@
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 import { tpl, S } from '@ton-ai/gram-lang';
 import { buildPeerBlurThumb, requestPhoto, storiesFromAllStories } from '@ton-ai/gram-ui';
-import type { Dialog, Message, PeerInfo, PeerStories, SelectedTopic, ArchiveFolder } from '@ton-ai/gram-ui';
+import type { Dialog, DialogFilterInfo, Message, PeerInfo, PeerStories, SelectedTopic, ArchiveFolder } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel, dbGetMany, dbKeys } from '@/utils/db';
 import { MESSAGE_CACHE_PREFIX, DIALOG_CACHE_KEY, STORIES_CACHE_KEY, EMOJI_PACK_MAP_KEY, ORPHANED_KEY, ORPHAN_MAX, ORPHAN_TTL_MS } from './gram-constants';
 import { maxPositiveHistoryId, trimHistoryMessages, HISTORY_MAX_CACHED_PEERS } from './gram-history';
@@ -335,6 +335,132 @@ export function applyFolderPeersUpdate(s: GramState, upd: any): number {
   return moved;
 }
 
+function inputPeerKey(peer: any, selfUserId?: string): string {
+  if (!peer || typeof peer !== 'object') return '';
+  const id = String(peer.user_id ?? peer.chat_id ?? peer.channel_id ?? '');
+  if (peer._ === 'inputPeerUser' || peer._ === 'inputPeerUserFromMessage') return id ? `user_${id}` : '';
+  if (peer._ === 'inputPeerChat') return id ? `chat_${id}` : '';
+  if (peer._ === 'inputPeerChannel' || peer._ === 'inputPeerChannelFromMessage') return id ? `channel_${id}` : '';
+  if (peer._ === 'inputPeerSelf') return selfUserId ? `user_${selfUserId}` : '';
+  return '';
+}
+
+function inputPeerKeys(list: any, selfUserId?: string): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const peer of list) {
+    const key = inputPeerKey(peer, selfUserId);
+    if (key && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+export function parseDialogFilter(raw: any, selfUserId?: string): DialogFilterInfo | null {
+  if (!raw || typeof raw !== 'object' || raw._ === 'dialogFilterDefault') return null;
+  const id = Number(raw.id) || 0;
+  if (!id) return null;
+  const rawTitle = raw.title;
+  const title = typeof rawTitle === 'string' ? rawTitle : String(rawTitle?.text ?? '');
+  const filter: DialogFilterInfo = { id, title };
+  if (raw.emoticon) filter.emoticon = String(raw.emoticon);
+  if (raw.color != null) filter.color = Number(raw.color);
+  if (raw.contacts) filter.contacts = true;
+  if (raw.non_contacts) filter.nonContacts = true;
+  if (raw.groups) filter.groups = true;
+  if (raw.broadcasts) filter.broadcasts = true;
+  if (raw.bots) filter.bots = true;
+  if (raw.exclude_muted) filter.excludeMuted = true;
+  if (raw.exclude_read) filter.excludeRead = true;
+  if (raw.exclude_archived) filter.excludeArchived = true;
+  const pinned = inputPeerKeys(raw.pinned_peers, selfUserId);
+  const include = inputPeerKeys(raw.include_peers, selfUserId);
+  const exclude = inputPeerKeys(raw.exclude_peers, selfUserId);
+  if (pinned.length > 0) filter.pinnedPeers = pinned;
+  if (include.length > 0) filter.includePeers = include;
+  if (exclude.length > 0) filter.excludePeers = exclude;
+  return filter;
+}
+
+export function parseDialogFilters(raw: any, selfUserId?: string): DialogFilterInfo[] {
+  const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.filters) ? raw.filters : []);
+  const out: DialogFilterInfo[] = [];
+  const seen = new Set<number>();
+  for (const item of list) {
+    const filter = parseDialogFilter(item, selfUserId);
+    if (!filter || seen.has(filter.id)) continue;
+    seen.add(filter.id);
+    out.push(filter);
+  }
+  return out;
+}
+
+export function setDialogFiltersState(s: GramState, filters: DialogFilterInfo[]): void {
+  if (s.dialogFiltersRef) s.dialogFiltersRef.current = filters;
+  s.tgui.current?.dispatch?.({ type: 'SET_DIALOG_FILTERS', filters });
+}
+
+export async function loadDialogFilters(s: GramState, force = false): Promise<void> {
+  const svc = s.tgService.current;
+  if (!svc) return;
+  if (!force && s.dialogFiltersLoadedRef?.current) return;
+  if (s.dialogFiltersFetchRef?.current) return s.dialogFiltersFetchRef.current;
+  let task: Promise<void> | null = null;
+  task = (async () => {
+    try {
+      const raw = await svc.callRpc('messages.getDialogFilters', {});
+      const filters = parseDialogFilters(raw, s.tgui.current?.state.selfUserId || '');
+      if (s.dialogFiltersLoadedRef) s.dialogFiltersLoadedRef.current = true;
+      setDialogFiltersState(s, filters);
+      log.info('[folders] loaded=' + filters.length);
+    } catch (e: any) {
+      if (s.dialogFiltersLoadedRef) s.dialogFiltersLoadedRef.current = true;
+      log.warn('[folders] getDialogFilters failed: ' + (e?.message || e));
+    } finally {
+      if (s.dialogFiltersFetchRef && s.dialogFiltersFetchRef.current === task) s.dialogFiltersFetchRef.current = null;
+    }
+  })();
+  if (s.dialogFiltersFetchRef) s.dialogFiltersFetchRef.current = task;
+  return task;
+}
+
+export function applyDialogFilterUpdate(s: GramState, upd: any): void {
+  if (!upd || typeof upd !== 'object') return;
+  if (upd._ === 'updateDialogFilters') {
+    void loadDialogFilters(s, true);
+    return;
+  }
+  const current = s.dialogFiltersRef?.current || s.tgui.current?.state.dialogFilters || [];
+  if (upd._ === 'updateDialogFilterOrder') {
+    const order = Array.isArray(upd.order) ? upd.order.map((id: any) => Number(id) || 0) : [];
+    const byId = new Map(current.map(f => [f.id, f]));
+    const next: DialogFilterInfo[] = [];
+    for (const id of order) {
+      const filter = byId.get(id);
+      if (!filter) continue;
+      next.push(filter);
+      byId.delete(id);
+    }
+    for (const filter of current) {
+      if (byId.has(filter.id)) next.push(filter);
+    }
+    setDialogFiltersState(s, next);
+    return;
+  }
+  if (upd._ === 'updateDialogFilter') {
+    const id = Number(upd.id) || 0;
+    const parsed = upd.filter ? parseDialogFilter(upd.filter, s.tgui.current?.state.selfUserId || '') : null;
+    const target = parsed && id && parsed.id !== id ? { ...parsed, id } : parsed;
+    let next: DialogFilterInfo[];
+    if (target && target.id) {
+      const exists = current.some(f => f.id === target.id);
+      next = exists ? current.map(f => (f.id === target.id ? target : f)) : [...current, target];
+    } else {
+      next = current.filter(f => f.id !== id);
+    }
+    setDialogFiltersState(s, next);
+  }
+}
+
 export function resetDialogsState(s: GramState, opts?: { clearCache?: boolean }): void {
   if (s.dialogsRef) s.dialogsRef.current = [];
   if (s.archivedDialogsRef) s.archivedDialogsRef.current = [];
@@ -344,11 +470,22 @@ export function resetDialogsState(s: GramState, opts?: { clearCache?: boolean })
   if (s.archiveFetchRef) s.archiveFetchRef.current = null;
   if (s.archivePendingRef) s.archivePendingRef.current.clear();
   if (s.archiveMoveSeqRef) s.archiveMoveSeqRef.current.clear();
+  if (s.dialogFiltersRef) s.dialogFiltersRef.current = [];
+  if (s.dialogFiltersLoadedRef) s.dialogFiltersLoadedRef.current = false;
+  if (s.dialogFiltersFetchRef) s.dialogFiltersFetchRef.current = null;
   if (s.dialogsLoadedRef) s.dialogsLoadedRef.current = false;
   if (s.orphanedDialogsRef) s.orphanedDialogsRef.current.clear();
+  for (const timer of s.typingTimers.current.values()) clearTimeout(timer);
+  s.typingTimers.current.clear();
+  s.typingMap.current.clear();
+  s.lastDialogTyping.current.clear();
+  s.lastHeaderTyping.current = '';
   const ui = s.tgui.current;
+  ui?.setTypingText?.('');
   ui?.setDialogs?.([]);
   ui?.setArchivedDialogs?.([]);
+  ui?.dispatch?.({ type: 'SET_DIALOG_FILTERS', filters: [] });
+  ui?.dispatch?.({ type: 'SET_SELECTED_FOLDER', folderId: 0 });
   ui?.dispatch?.({ type: 'SET_ARCHIVE_FOLDER', folder: null });
   ui?.dispatch?.({ type: 'SET_ARCHIVE_OPEN', open: false });
   ui?.dispatch?.({ type: 'SET_ARCHIVE_LOADED', loaded: false });
@@ -432,6 +569,7 @@ export function setDialogsFromServer(s: GramState, raw: any) {
     }
   }
   void fetchStories(s);
+  void loadDialogFilters(s);
   persistDialogsCache(s);
   for (const d of merged) {
     if (d.peer?.photo?.photo_id && !d.peer.avatarUrl) dispatchAvatarDownload(d.peer.type, d.peer.id, d.peer.photo);
@@ -1011,22 +1149,28 @@ export function getMaxLoadedMsgId(s: GramState): number {
   return maxId;
 }
 
-export function applyReadReceipt(s: GramState, peerKey: string, maxId: number) {
+export function applyReadReceipt(s: GramState, peerKey: string, maxId: number, stillUnread?: number) {
   const prevMax = s.readInboxMap.current.get(peerKey) || 0;
-  if (maxId <= prevMax) return;
-  s.readInboxMap.current.set(peerKey, maxId);
+  const stillValue = typeof stillUnread === 'number' && Number.isFinite(stillUnread) ? stillUnread : null;
+  const nextMax = Math.max(prevMax, maxId);
+  if (maxId <= prevMax && stillValue === null) return;
+  if (nextMax > prevMax) s.readInboxMap.current.set(peerKey, nextMax);
   const entry = findDialogEntry(s, peerKey);
   if (entry) {
     const d = entry.dialog;
     const prevUnread = Number(d.unreadCount) || 0;
-    d.readInboxMaxId = maxId;
-    const cached = s.messagesCache.current.get(peerKey);
-    if (Array.isArray(cached)) {
-      const top = typeof d.topMessage === 'number' ? d.topMessage : 0;
-      const maxCached = maxPositiveHistoryId(cached);
-      if (top <= 0 || maxCached <= 0 || maxCached >= top) {
-        const remaining = cached.filter(m => !m.out && m.id > maxId).length;
-        d.unreadCount = Math.max(0, remaining);
+    if (maxId > 0) d.readInboxMaxId = Math.max(Number(d.readInboxMaxId) || 0, maxId);
+    if (stillValue !== null) {
+      d.unreadCount = Math.max(0, Math.floor(stillValue));
+    } else if (maxId > prevMax) {
+      const cached = s.messagesCache.current.get(peerKey);
+      if (Array.isArray(cached)) {
+        const top = typeof d.topMessage === 'number' ? d.topMessage : 0;
+        const maxCached = maxPositiveHistoryId(cached);
+        if (top <= 0 || maxCached <= 0 || maxCached >= top) {
+          const remaining = cached.filter(m => !m.out && m.id > maxId).length;
+          d.unreadCount = Math.max(0, remaining);
+        }
       }
     }
     if (entry.folderId === ARCHIVE_FOLDER_ID) {
@@ -1039,18 +1183,35 @@ export function applyReadReceipt(s: GramState, peerKey: string, maxId: number) {
   }
 }
 
+export function cancelScrollRead(s: GramState) {
+  if (!s.scrollReadRef?.current) return;
+  clearTimeout(s.scrollReadRef.current);
+  s.scrollReadRef.current = null;
+}
+
 function scrollReadHandler(s: GramState) {
-  if (s.scrollReadRef.current) clearTimeout(s.scrollReadRef.current);
+  cancelScrollRead(s);
   s.scrollReadRef.current = setTimeout(() => {
+    s.scrollReadRef.current = null;
     const peer = s.selectedPeerRef.current;
     if (!peer || peer.id === '_debug_' || peer.id === '_settings_') return;
     const peerKey = `${peer.type}_${peer.id}`;
-    saveScrollPosition(s, topicCacheKey(peerKey, activeTopicId(s, peerKey)));
+    const topicId = activeTopicId(s, peerKey);
+    saveScrollPosition(s, topicCacheKey(peerKey, topicId));
     const maxId = getLastVisibleMsgId();
-    if (maxId > 0) {
-      applyReadReceipt(s, peerKey, maxId);
-      s.tgService.current?.readHistory(peer, maxId).catch(() => {});
+    if (maxId <= 0) return;
+    if (topicId > 1) {
+      const key = topicCacheKey(peerKey, topicId);
+      const prev = s.readTopicMap?.current.get(key) || 0;
+      if (maxId <= prev) return;
+      s.readTopicMap?.current.set(key, maxId);
+      s.tgService.current?.readDiscussion(peer, topicId, maxId).catch(() => {});
+      return;
     }
+    const prev = s.readInboxMap.current.get(peerKey) || 0;
+    if (maxId <= prev) return;
+    applyReadReceipt(s, peerKey, maxId);
+    s.tgService.current?.readHistory(peer, maxId).catch(() => {});
   }, 600);
 }
 

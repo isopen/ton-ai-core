@@ -675,7 +675,9 @@ interface StoredAuthKey {
 const dcStoredAuthKeys = new Map<number, StoredAuthKey>();
 
 async function createDcConnection(dcId: number, type: 'video' | 'download' = 'download'): Promise<DcConnection> {
-    return withTimeout(createDcConnectionInner(dcId, type), DC_CONNECT_TIMEOUT_MS, 'DC ' + dcId + ' connection timeout');
+    const entry = await withTimeout(createDcConnectionInner(dcId, type), DC_CONNECT_TIMEOUT_MS, 'DC ' + dcId + ' connection timeout');
+    startDcReadLoop(entry);
+    return entry;
 }
 
 async function createDcConnectionInner(dcId: number, type: 'video' | 'download' = 'download'): Promise<DcConnection> {
@@ -902,6 +904,7 @@ async function acquireDcConnection(dcId: number, type: 'video' | 'download'): Pr
             continue;
         }
         aliveSameKind++;
+        if (!c.readLoopRunning) startDcReadLoop(c);
         if (c.suspect) {
             if (!bestSuspect || c.inflight < bestSuspect.inflight) bestSuspect = c;
         } else if (!best || c.inflight < best.inflight) {
@@ -2003,6 +2006,17 @@ export async function processDialogsResult(dialogsResult: any, opts?: { folderId
         if (requestedFolder !== undefined && dialogFolderId !== requestedFolder) continue;
         const pid = String(d.peer?.user_id ?? d.peer?.chat_id ?? d.peer?.channel_id ?? '');
         const chatObj = d.peer?._ === 'peerChannel' ? chatsMap.get(pid) : undefined;
+        const entityObj = d.peer?._ === 'peerChannel'
+            ? chatsMap.get(pid)
+            : d.peer?._ === 'peerChat'
+                ? chatsMap.get(pid)
+                : d.peer?._ === 'peerUser'
+                    ? usersMap.get(pid)
+                    : undefined;
+        const muteUntil = Number((d as any).notify_settings?.mute_until || 0);
+        const muted = muteUntil !== 0 && (muteUntil === -1 || muteUntil > Math.floor(Date.now() / 1000));
+        const isBroadcast = !!(d.peer?._ === 'peerChannel' && (entityObj as any)?.broadcast);
+        const isGroup = d.peer?._ === 'peerChat' || (d.peer?._ === 'peerChannel' && !isBroadcast);
         const lastMsg = lastMsgMap.get(pid);
         let lastMsgText = '';
         let lastMsgEntities: any[] | undefined;
@@ -2038,7 +2052,24 @@ export async function processDialogsResult(dialogsResult: any, opts?: { folderId
         if (peer.type === 'channel' && chatObj && (chatObj as any).forum) {
             (peer as any).forum = true;
         }
-        dialogs.push({ peer, topMessage: d.top_message, unreadCount: d.unread_count || 0, lastMsg: lastMsgText, lastMsgEntities, date: lastMsg?.date, readInboxMaxId: d.read_inbox_max_id, readOutboxMaxId: d.read_outbox_max_id, ...(dialogFolderId ? { folderId: dialogFolderId } : {}), ...(peer.type === 'channel' && chatObj && (chatObj as any).forum ? { forum: true } : {}) });
+        dialogs.push({
+            peer,
+            topMessage: d.top_message,
+            unreadCount: d.unread_count || 0,
+            lastMsg: lastMsgText,
+            lastMsgEntities,
+            date: lastMsg?.date,
+            readInboxMaxId: d.read_inbox_max_id,
+            readOutboxMaxId: d.read_outbox_max_id,
+            ...(dialogFolderId ? { folderId: dialogFolderId } : {}),
+            ...(d.pinned ? { pinned: true } : {}),
+            ...(muted ? { muted: true } : {}),
+            ...(d.peer?._ === 'peerUser' && (entityObj as any)?.contact ? { contact: true } : {}),
+            ...(d.peer?._ === 'peerUser' && (entityObj as any)?.bot ? { bot: true } : {}),
+            ...(isGroup ? { group: true } : {}),
+            ...(isBroadcast ? { broadcast: true } : {}),
+            ...(peer.type === 'channel' && chatObj && (chatObj as any).forum ? { forum: true } : {}),
+        });
         lastRegularRaw = d;
         lastRegularPeer = peer;
         lastRegularDate = Number(lastMsg?.date) || 0;
