@@ -377,5 +377,57 @@ describe('durevengine SSE event server', () => {
             await server.stop();
         }
     });
+
+    test('restarting the server on the same port changes the epoch and resyncs old cursors', async () => {
+        const { DurevEventServer } = await import('../src/event-server');
+        const firstServer = new DurevEventServer();
+        const firstUrl = await firstServer.start({ host: '127.0.0.1', port: 0 });
+        expect(firstUrl).not.toBeNull();
+        const port = new URL(firstUrl!).port;
+        const controller = new AbortController();
+        let firstStream: ReturnType<typeof readSseStream> | null = null;
+        let secondStream: ReturnType<typeof readSseStream> | null = null;
+        let secondServer: DurevEventServer | null = null;
+        let secondController: AbortController | null = null;
+        try {
+            const first = await fetch(firstUrl!, {
+                headers: { Accept: 'text/event-stream' },
+                signal: controller.signal,
+            });
+            const firstEpoch = first.headers.get('x-durevengine-epoch');
+            firstStream = readSseStream(first);
+            firstServer.publish({ type: 'session.idle', sessionID: 'ses_restart' });
+            await waitFor(() => firstStream!.frames.length >= 1);
+            const oldId = firstStream!.frames[0].id!;
+            controller.abort();
+            await Promise.race([firstStream.pump, wait(500)]);
+            await firstServer.stop();
+
+            secondServer = new DurevEventServer();
+            const secondUrl = await secondServer.start({ host: '127.0.0.1', port: Number(port) });
+            expect(secondUrl).not.toBeNull();
+            secondController = new AbortController();
+            const second = await fetch(secondUrl!, {
+                headers: { Accept: 'text/event-stream', 'Last-Event-ID': oldId },
+                signal: secondController.signal,
+            });
+            const secondEpoch = second.headers.get('x-durevengine-epoch');
+            expect(secondEpoch).toMatch(/^[0-9a-f]{8}$/);
+            expect(secondEpoch).not.toBe(firstEpoch);
+            expect(second.headers.get('x-durevengine-resync')).toBe('epoch');
+            secondStream = readSseStream(second);
+            await waitFor(() => secondStream!.frames.length >= 1);
+            expect(secondStream.frames[0].event.type).toBe('durevengine.resync');
+            expect(secondStream.frames[0].event.properties?.reason).toBe('epoch');
+            expect(secondStream.frames[0].id).toBe(`${secondEpoch}-0`);
+        } finally {
+            controller.abort();
+            secondController?.abort();
+            if (firstStream) await Promise.race([firstStream.pump, wait(200)]);
+            if (secondStream) await Promise.race([secondStream.pump, wait(200)]);
+            await firstServer.stop();
+            await secondServer?.stop();
+        }
+    });
 });
 

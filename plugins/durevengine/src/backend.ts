@@ -10,6 +10,7 @@ import { DurevAnalyzeParams, DurevcodeConfig, DurevDiffStat, DurevModelRef, Dure
 import {
     BackendAgentInfo,
     BackendContextSnapshot,
+    BackendHistoryMessage,
     BackendModelInfo,
     BackendPermissionDecision,
     BackendPermissionRequest,
@@ -287,6 +288,19 @@ export abstract class DurevcodeBackendBase extends BasePlugin<DurevcodeConfig> {
             if (this.store.importSession(row)) imported += 1;
         }
         return imported;
+    }
+
+    seedHistory(sessionId: string, messages: BackendHistoryMessage[]): boolean {
+        if (!Array.isArray(messages) || messages.length === 0) return false;
+        if (!this.store.get(sessionId)) return false;
+        return this.store.replaceHistory(sessionId, messages);
+    }
+
+    storeInfo() {
+        return {
+            path: this.store.path(),
+            recovery: this.store.recoveryInfo(),
+        };
     }
 
     async deleteSession(sessionId: string): Promise<boolean> {
