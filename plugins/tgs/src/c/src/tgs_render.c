@@ -10,8 +10,6 @@
 
 #define FRAME_CACHE_BUDGET ((size_t)2 << 20)
 #define FRAME_CACHE_MAX ((size_t)32 << 20)
-#define FRAME_CACHE_SHARED ((size_t)64 << 20)
-#define FRAME_CACHE_MIN ((size_t)256 << 10)
 
 #define RENDER_PI 3.14159265358979323846
 #define RENDER_SQRT_2 1.41421356237309504880
@@ -3449,7 +3447,7 @@ static const TgsTypesLayer *assets_of(const TgsTypesAnimation *anim, TgsJsonStr 
 {
     *out_len = 0;
     if (!anim || !tgs_types_has_str(ref_id)) return 0;
-    for (size_t i = anim->assets_len; i-- > 0;) {
+    for (size_t i = 0; i < anim->assets_len; i++) {
         const TgsTypesAsset *a = &anim->assets[i];
         if (tgs_types_has_str(a->id) && a->layers && tgs_json_str_eq(a->id, ref_id)) {
             *out_len = a->layers_len;
@@ -3550,6 +3548,7 @@ static void render_layer_inner(TgsRenderInstance *inst, TgsRastPixBuf *dst, cons
         double sh = tgs_types_has_f64(layer->solid_height) ? layer->solid_height : 0.0;
         TgsRenderPathCmds cmds = {0};
         TgsRenderPc pcs[5];
+        tgs_memset(pcs, 0, sizeof pcs);
         pcs[0].kind = TGS_RENDER_PC_M;
         pcs[0].v[0] = sw;
         pcs[0].v[1] = 0.0;
@@ -3567,8 +3566,18 @@ static void render_layer_inner(TgsRenderInstance *inst, TgsRastPixBuf *dst, cons
         TgsRenderPathCmds transformed = {0};
         transform_cmds(cmds.items, cmds.len, m, &transformed);
         tgs_render_path_cmds_free(&cmds);
-        RenderRgba rgba = {0.0, 0.0, 0.0, opacity};
-        if (!parse_hex_color(layer->solid_color, &rgba)) rgba.a = opacity;
+        RenderRgba rgba;
+        if (!tgs_types_has_str(layer->solid_color)) {
+            rgba.r = 0.0;
+            rgba.g = 0.0;
+            rgba.b = 0.0;
+            rgba.a = 1.0;
+        } else if (!parse_hex_color(layer->solid_color, &rgba)) {
+            rgba.r = 0.0;
+            rgba.g = 0.0;
+            rgba.b = 0.0;
+            rgba.a = opacity;
+        }
         TgsRastPaintStyle style;
         tgs_memset(&style, 0, sizeof(style));
         RenderRgba styled = {rgba.r, rgba.g, rgba.b, rgba.a * opacity};
@@ -3835,8 +3844,6 @@ static void render_comp(TgsRenderInstance *inst, TgsRastPixBuf *dst, const TgsTy
     }
 }
 
-static size_t g_live_render_instances;
-
 TgsRenderInstance *tgs_render_instance_new(const TgsTypesAnimation *anim)
 {
     if (!anim) return 0;
@@ -3854,7 +3861,6 @@ TgsRenderInstance *tgs_render_instance_new(const TgsTypesAnimation *anim)
     inst->ctx->root_frames = frames > 0.0 ? frames : 0.0;
     inst->static_flag = -1;
     inst->frame_cache = -1;
-    g_live_render_instances++;
     return inst;
 }
 
@@ -3863,9 +3869,9 @@ TgsRenderInstance *tgs_render_instance_new_shared(const TgsTypesAnimation *anim)
     return tgs_render_instance_new(anim);
 }
 
-static void frame_cache_trim(TgsRenderInstance *inst, size_t budget)
+static void frame_cache_trim(TgsRenderInstance *inst, size_t incoming)
 {
-    while (inst->frame_bytes > budget && inst->frame_entries_len > 0) {
+    while (inst->frame_entries_len > 0 && (inst->frame_bytes > inst->frame_budget || incoming > inst->frame_budget - inst->frame_bytes)) {
         size_t oldest = 0;
         for (size_t i = 1; i < inst->frame_entries_len; i++) {
             if (inst->frame_entries[i].used < inst->frame_entries[oldest].used) oldest = i;
@@ -3926,10 +3932,10 @@ void tgs_render_instance_render_frame_into(TgsRenderInstance *inst, TgsRastPixBu
         inst->frame_cache = on ? 1 : 0;
     }
     bool has_sig = false;
-    TgsCovCacheKey sig = {0, 0};
+    TgsFramesigKey sig = {0, 0};
     if (inst->frame_cache == 1) {
         double t0 = tgs_prof_now();
-        sig = inst->frame_plan ? tgs_framesig_plan_signature(inst->frame_plan, frame) : (TgsCovCacheKey){0, 0};
+        sig = inst->frame_plan ? tgs_framesig_plan_signature(inst->frame_plan, frame) : (TgsFramesigKey){0, 0};
         tgs_prof_add(TGS_PROF_SIGP, t0);
         has_sig = true;
     }
@@ -3953,13 +3959,9 @@ void tgs_render_instance_render_frame_into(TgsRenderInstance *inst, TgsRastPixBu
     TgsRenderMat3 base = tgs_render_composition_matrix(inst->anim, w, h);
     render_comp(inst, pix, inst->anim->layers, inst->anim->layers_len, frame, base, 1.0, w, h);
     if (has_sig) {
-        size_t live = g_live_render_instances ? g_live_render_instances : 1;
-        size_t shared = FRAME_CACHE_SHARED / live;
-        if (shared < FRAME_CACHE_MIN) shared = FRAME_CACHE_MIN;
-        size_t budget = inst->frame_budget < shared ? inst->frame_budget : shared;
-        frame_cache_trim(inst, budget > dst_len ? budget - dst_len : 0);
-        if (dst_len <= budget) {
+        if (dst_len <= inst->frame_budget) {
             inst->frame_clock++;
+            frame_cache_trim(inst, dst_len);
             if (render_vec_reserve((void **)&inst->frame_entries, inst->frame_entries_len,
                                    &inst->frame_entries_cap, sizeof(RenderFrameEntry),
                                    inst->frame_entries_len + 1)) {
@@ -4011,7 +4013,6 @@ void tgs_render_instance_render_frame_into(TgsRenderInstance *inst, TgsRastPixBu
 void tgs_render_instance_free(TgsRenderInstance *inst)
 {
     if (!inst) return;
-    if (g_live_render_instances > 0) g_live_render_instances--;
     if (inst->ctx) tgs_render_frame_ctx_free(inst->ctx);
     if (inst->static_data) tgs_free(inst->static_data, inst->static_len);
     if (inst->frame_plan) tgs_framesig_plan_free(inst->frame_plan);
