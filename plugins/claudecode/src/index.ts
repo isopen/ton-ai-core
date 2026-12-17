@@ -212,6 +212,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             permissionBridge: process.env.DUREVCODE_CLAUDECODE_PERMISSION_BRIDGE !== '0',
             permissionTimeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_PERMISSION_TIMEOUT_MS) || 300000,
             timeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_TIMEOUT_MS) || 300000,
+            maxTimeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_MAX_TIMEOUT_MS) || undefined,
             maxTurns: Number(process.env.DUREVCODE_CLAUDECODE_MAX_TURNS) || 30,
             statePath: process.env.DUREVCODE_CLAUDECODE_STATE_PATH || join(root, 'claudecode.json'),
             eventDir: process.env.DUREVCODE_CLAUDECODE_EVENT_DIR || join(root, 'claudecode-events'),
@@ -242,6 +243,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             secretGuard: this.config.secretGuard !== false,
             permissionBridge: this.config.permissionBridge !== false,
             permissionTimeoutMs: Math.max(1000, Number(this.config.permissionTimeoutMs) || 300000),
+            ...(Number(this.config.maxTimeoutMs) > 0 ? { maxTimeoutMs: Math.max(100, Number(this.config.maxTimeoutMs)) } : {}),
             watchExternal: this.config.watchExternal !== false,
             watchPollMs: Math.max(250, Number(this.config.watchPollMs) || 1000),
             watchAll: this.config.watchAll === true,
@@ -832,11 +834,13 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         let stderr = '';
         let stdout = '';
         let timer: ReturnType<typeof setTimeout> | null = null;
+        let hardTimer: ReturnType<typeof setTimeout> | null = null;
         const toolNames = new Map<string, string>();
         const finish = (error?: string): void => {
             if (finished) return;
             finished = true;
             if (timer) clearTimeout(timer);
+            if (hardTimer) clearTimeout(hardTimer);
             this.children.delete(sessionId);
             this.cancelSessionPermissions(sessionId, 'ClaudeCode run finished before approval');
             if (error) {
@@ -852,14 +856,27 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             }
             this.saveState();
         };
-        timer = setTimeout(() => {
-            child.kill('SIGTERM');
-            finish(`ClaudeCode timed out after ${this.config.timeoutMs}ms`);
-        }, this.config.timeoutMs);
-        timer.unref?.();
+        const armTimeout = (): void => {
+            if (finished) return;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+                child.kill('SIGTERM');
+                finish(`ClaudeCode timed out after ${this.config.timeoutMs}ms`);
+            }, this.config.timeoutMs);
+            timer.unref?.();
+        };
+        armTimeout();
+        if (this.config.maxTimeoutMs && this.config.maxTimeoutMs > this.config.timeoutMs) {
+            hardTimer = setTimeout(() => {
+                child.kill('SIGTERM');
+                finish(`ClaudeCode timed out after ${this.config.maxTimeoutMs}ms`);
+            }, this.config.maxTimeoutMs);
+            hardTimer.unref?.();
+        }
 
         child.stdout.setEncoding('utf-8');
         child.stdout.on('data', (chunk: string) => {
+            armTimeout();
             stdout += chunk;
             let index;
             while ((index = stdout.indexOf('\n')) >= 0) {
@@ -877,6 +894,7 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         });
         child.stderr.setEncoding('utf-8');
         child.stderr.on('data', (chunk: string) => {
+            armTimeout();
             stderr = clip(`${stderr}${chunk}`, 2000);
         });
         child.on('error', (error: Error) => {

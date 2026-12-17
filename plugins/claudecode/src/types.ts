@@ -11,6 +11,7 @@ export interface ClaudeCodeConfig extends BasePluginConfig {
     permissionBridge?: boolean;
     permissionTimeoutMs?: number;
     timeoutMs: number;
+    maxTimeoutMs?: number;
     maxTurns: number;
     statePath: string;
     eventDir: string;
