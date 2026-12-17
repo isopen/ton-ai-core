@@ -11,10 +11,14 @@ export function escapeHtml(s: string): string {
 }
 
 export function safeHref(href: string): string {
-  const trimmed = href.trim();
-  if (/^(https?:)?\/\//i.test(trimmed)) return trimmed;
-  if (/^\//.test(trimmed)) return trimmed;
-  if (/^#[\w-]*$/.test(trimmed)) return trimmed;
+  const trimmed = String(href ?? '').trim();
+  if (!trimmed) return '#';
+  if (/^(?:javascript|vbscript|file):/i.test(trimmed)) return '#';
+  if (/^data:/i.test(trimmed) && !/^data:image\/(?:png|gif|jpeg|webp)/i.test(trimmed)) return '#';
+  if (/^(?:https?:|tg:|mailto:|tel:)/i.test(trimmed)) return trimmed;
+  if (/^\/\//.test(trimmed)) return trimmed;
+  if (/^\//.test(trimmed) || /^#[\w-]*$/.test(trimmed)) return trimmed;
+  if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s]*)?$/i.test(trimmed)) return 'https://' + trimmed;
   return '#';
 }
 
@@ -86,9 +90,20 @@ export function applyEntitiesHtml(text: string, entities: TmdEntity[] = []): str
     return preRanges.some(([ps, pe]) => ps >= start && pe <= end && (ps !== start || pe !== end || e.length > 0));
   };
 
+  const entityLinkHref = (e: TmdEntity): string | null => {
+    if (e._ === 'messageEntityTextLink' || e._ === 'messageEntityTextUrl') return safeHref(String((e as any).url || '#'));
+    const covered = text.slice(e.offset, Math.min(e.offset + e.length, text.length));
+    if (e._ === 'messageEntityUrl') return safeHref(covered);
+    if (e._ === 'messageEntityEmail') return safeHref('mailto:' + covered);
+    if (e._ === 'messageEntityPhone') return safeHref('tel:' + covered);
+    if (e._ === 'messageEntityMention') return safeHref('https://t.me/' + covered.replace(/^@/, ''));
+    if (e._ === 'messageEntityMentionName') return (e as any).user_id != null ? safeHref('tg://user?id=' + String((e as any).user_id)) : null;
+    return null;
+  };
   const tagsFor = (e: TmdEntity): Open | null => {
-    if (e._ === 'messageEntityTextLink') {
-      return { open: '<a class="md-link" href="' + escapeHtml(safeHref(e.url || '#')) + '" target="_blank" rel="noopener noreferrer">', close: '</a>', end: Math.min(e.offset + e.length, text.length), pre: false };
+    const linkHref = entityLinkHref(e);
+    if (linkHref) {
+      return { open: '<a class="md-link" href="' + escapeHtml(linkHref) + '" target="_blank" rel="noopener noreferrer">', close: '</a>', end: Math.min(e.offset + e.length, text.length), pre: false };
     }
     if (e._ === 'messageEntityPre') {
       const lang = e.language ? ' data-lang="' + escapeHtml(e.language) + '"' : '';

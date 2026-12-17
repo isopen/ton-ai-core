@@ -19,10 +19,14 @@ function escapeHtml(s: string): string {
 }
 
 function safeHref(href: string): string {
-  const t = href.trim();
-  if (/^(https?:)?\/\//i.test(t)) return t;
-  if (/^\//.test(t)) return t;
-  if (/^#[\w-]*$/.test(t)) return t;
+  const t = String(href ?? '').trim();
+  if (!t) return '#';
+  if (/^(?:javascript|vbscript|file):/i.test(t)) return '#';
+  if (/^data:/i.test(t) && !/^data:image\/(?:png|gif|jpeg|webp)/i.test(t)) return '#';
+  if (/^(?:https?:|tg:|mailto:|tel:)/i.test(t)) return t;
+  if (/^\/\//.test(t)) return t;
+  if (/^\//.test(t) || /^#[\w-]*$/.test(t)) return t;
+  if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s]*)?$/i.test(t)) return 'https://' + t;
   return '#';
 }
 

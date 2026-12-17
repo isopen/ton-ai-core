@@ -7,6 +7,12 @@ export type TmdEntityType =
   | 'messageEntityCode'
   | 'messageEntityPre'
   | 'messageEntityTextLink'
+  | 'messageEntityTextUrl'
+  | 'messageEntityUrl'
+  | 'messageEntityEmail'
+  | 'messageEntityPhone'
+  | 'messageEntityMention'
+  | 'messageEntityMentionName'
   | 'messageEntityBlockquote'
   | 'messageEntityExpandableBlockquote';
 
@@ -16,6 +22,8 @@ export interface TmdEntity {
   length: number;
 
   url?: string;
+  email?: string;
+  user_id?: string | number;
 
   language?: string;
 }
