@@ -1993,6 +1993,9 @@ export class GramMediaRouter {
         if (cachedUrl) {
             if (this.debug) log.info('[gram-media] tg-download-document-thumb CACHE_HIT messageId=' + messageId + ' thumbType=' + thumbType + ' docId=' + document.id);
             this.host.dispatch({ type: 'UPDATE_MESSAGE_DOCUMENT_THUMB', messageId, thumbType, url: cachedUrl });
+            if (typeof messageId === 'string' && this.isWallpaperKey(messageId)) {
+                this.dispatchDocumentUrl(messageId, cachedUrl);
+            }
             return;
         }
         this.thumbInflight.add(thumbKey);

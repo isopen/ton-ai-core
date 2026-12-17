@@ -149,6 +149,39 @@ describe('wallpaper expired-ref recovery', () => {
         expect(delivered.length).toBe(0);
     });
 
+    test('cached wallpaper thumb is redispatched for a new key', async () => {
+        const doc = jpegDoc('507', 'c2VlZA==');
+        let downloads = 0;
+        const transport = makeTransport({
+            downloadFile: async () => {
+                downloads++;
+                return { bytes: makeBytes(16), type: 'image/jpeg' };
+            },
+        });
+        const { host, actions, setTransport } = makeHost();
+        const router = new GramMediaRouter(host);
+        liveRouters.push(router);
+        setTransport(transport);
+        router.attach();
+        window.dispatchEvent(new CustomEvent('tg-download-document-thumb', {
+            detail: { document: doc, messageId: 'wallpaper-pick-507-z', thumbType: 'm' },
+        }));
+        await flushMicrotasks();
+        await new Promise((r) => setTimeout(r, 50));
+        await flushMicrotasks();
+        expect(downloads).toBe(1);
+        expect(actions.some((a) => a.type === 'UPDATE_MESSAGE_DOCUMENT' && String(a.messageId) === 'wallpaper-pick-507-z')).toBe(true);
+        window.dispatchEvent(new CustomEvent('tg-download-document-thumb', {
+            detail: { document: doc, messageId: 'wallpaper-thumb-507', thumbType: 'm' },
+        }));
+        await flushMicrotasks();
+        await new Promise((r) => setTimeout(r, 50));
+        await flushMicrotasks();
+        expect(downloads).toBe(1);
+        const delivered = actions.find((a) => a.type === 'UPDATE_MESSAGE_DOCUMENT' && String(a.messageId) === 'wallpaper-thumb-507');
+        expect(delivered && typeof delivered.url === 'string' && delivered.url.startsWith('blob:')).toBe(true);
+    });
+
     test('thumb expiry refreshes and lands in document urls', async () => {
         const stale = jpegDoc('506', 'c3RhbGU=');
         const fresh = jpegDoc('506', 'ZnJlc2g=');
