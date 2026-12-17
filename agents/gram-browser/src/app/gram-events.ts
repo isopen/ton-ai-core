@@ -12,11 +12,12 @@ import { AUTH_PRESERVE_KEYS } from './gram-auth';
 import { API_CREDS_PRESERVE_KEYS } from '@/utils/api-creds';
 import { fetchCachedCountries, fetchLangOptions } from './gram-lang';
 import type { Message } from '@ton-ai/gram-ui';
-import { requestDocument, getEmojiAlt } from '@ton-ai/gram-ui';
+import { requestDocument, getEmojiAlt, normalizeReactionHoverEffect } from '@ton-ai/gram-ui';
 import { applyUpdateMessagePoll, persistDialogsCache, resetDialogsState } from './gram-utils';
 import { collectViewportEmoticons, extractEmoticons } from './gram-history';
 import { recoverUpdateGap } from './gram-updates';
 import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
+import { handleReactionClick, clearPendingReactions } from './gram-reactions';
 
 const fallbackLog = getLogger('gram-ui:fallback');
 
@@ -111,8 +112,8 @@ export function pickAnimIndex(
   return pool[pick] + 1;
 }
 
-function emitPlayEmojiFx(messageId: string, url: string, key: string, x?: number, y?: number): void {
-  log.info('[gram-app] emit tg-interaction-server-fx: msg=' + messageId + ' key=' + key + ' url=' + url.slice(0, 60));
+function emitPlayEmojiFx(messageId: string, url: string, key: string, x?: number, y?: number, exact = false, reactionKey?: string): void {
+  log.info('[gram-app] emit tg-interaction-server-fx: msg=' + messageId + ' key=' + key + ' exact=' + exact + ' reaction=' + (reactionKey || '-') + ' url=' + url.slice(0, 60));
   try {
     const w = window as any;
     if (!w.__fxDiagHistory) w.__fxDiagHistory = [];
@@ -120,7 +121,12 @@ function emitPlayEmojiFx(messageId: string, url: string, key: string, x?: number
     if (w.__fxDiagHistory.length > 60) w.__fxDiagHistory.shift();
     w.fxDiagDump = () => w.__fxDiagHistory || [];
   } catch {}
-  window.dispatchEvent(new CustomEvent('tg-interaction-server-fx', { detail: { messageId, url, key, x, y } }));
+  window.dispatchEvent(new CustomEvent('tg-interaction-server-fx', {
+    detail: {
+      messageId, url, key, x, y, exact,
+      ...(reactionKey ? { reactionKey } : {}),
+    },
+  }));
 }
 
 function emitFxFallback(messageId: string, x?: number, y?: number): void {
@@ -193,12 +199,12 @@ async function runFxPrefetch(s: GramState, ids: number[]): Promise<void> {
   } catch {}
 }
 
-async function playAnimSegment(s: GramState, emoticon: string, index: number, messageId: string, seqKey: string, x?: number, y?: number): Promise<boolean> {
+async function playAnimSegment(s: GramState, emoticon: string, index: number, messageId: string, seqKey: string, x?: number, y?: number, opts: { silentFallback?: boolean; exact?: boolean; reactionKey?: string } = {}): Promise<boolean> {
   const t0 = Date.now();
   const ids = findAnimPack(emoticon);
   if (!ids || index < 1 || index > ids.length) {
     log.warn('[gram-app] emoji anim segment unresolved: emoticon=' + JSON.stringify(emoticon) + ' index=' + index + ' setLoaded=' + !!emojiAnimSet);
-    emitFxFallback(messageId, x, y);
+    if (!opts.silentFallback) emitFxFallback(messageId, x, y);
     return false;
   }
   const docId = String(ids[index - 1]);
@@ -214,23 +220,23 @@ async function playAnimSegment(s: GramState, emoticon: string, index: number, me
     : undefined;
   if (!doc) {
     log.warn('[gram-app] emoji anim doc not found in set documents: ' + docId);
-    emitFxFallback(messageId, x, y);
+    if (!opts.silentFallback) emitFxFallback(messageId, x, y);
     return false;
   }
   const cached = mediaRouter?.getCachedEmojiUrl('emojipack-' + docId);
   if (cached) {
     log.info('[fx] segment cached emoticon=' + JSON.stringify(emoticon) + ' doc=' + docId + ' warmup=' + (Date.now() - t0) + 'ms');
-    emitPlayEmojiFx(messageId, cached, seqKey, x, y);
+    emitPlayEmojiFx(messageId, cached, seqKey, x, y, opts.exact === true, opts.reactionKey);
     return true;
   }
   try {
     const url = await downloadAnimDoc(docId, doc, 32);
     log.info('[fx] segment ready emoticon=' + JSON.stringify(emoticon) + ' doc=' + docId + ' wait=' + (Date.now() - t0) + 'ms');
-    emitPlayEmojiFx(messageId, url, seqKey, x, y);
+    emitPlayEmojiFx(messageId, url, seqKey, x, y, opts.exact === true, opts.reactionKey);
     return true;
   } catch (err: any) {
     log.warn('[gram-app] emoji anim download failed:', docId, err?.message || err);
-    emitFxFallback(messageId, x, y);
+    if (!opts.silentFallback) emitFxFallback(messageId, x, y);
     return false;
   }
 }
@@ -308,6 +314,53 @@ async function processLocalEmojiClick(s: GramState, messageId: string, x?: numbe
     interaction: { _: 'dataJSON', data: JSON.stringify(interaction) },
   } as any).catch((err: any) => log.warn('[gram-app] sendEmojiInteraction failed:', err?.message || err));
   await fx;
+}
+
+export async function playReactionFx(s: GramState, detail: any): Promise<void> {
+  const messageId = detail?.messageId != null ? String(detail.messageId) : '';
+  const rawX = Number(detail?.x);
+  const rawY = Number(detail?.y);
+  const hasPoint = Number.isFinite(rawX) && Number.isFinite(rawY);
+  let emoji = typeof detail?.emoji === 'string' ? detail.emoji : '';
+  let documentId = detail?.documentId ? String(detail.documentId) : '';
+  const url = typeof detail?.url === 'string' ? detail.url : '';
+  let key = typeof detail?.key === 'string' ? detail.key : '';
+  if (emoji.startsWith('custom:')) {
+    documentId = emoji.slice('custom:'.length);
+    emoji = '';
+  }
+  if (documentId && !emoji) {
+    try { emoji = getEmojiAlt(documentId) || ''; } catch {}
+  }
+  if (!key) key = documentId ? 'custom:' + documentId : emoji;
+  const fallback = () => {
+    try {
+      window.dispatchEvent(new CustomEvent('tg-reaction-fallback', {
+        detail: {
+          messageId,
+          key: key || undefined,
+          emoji: emoji || undefined,
+          documentId: documentId || undefined,
+          url: url || undefined,
+          x: hasPoint ? rawX : undefined,
+          y: hasPoint ? rawY : undefined,
+        },
+      }));
+    } catch {}
+  };
+  if (!emoji) {
+    fallback();
+    return;
+  }
+  await ensureEmojiAnimSet();
+  const ids = findAnimPack(emoji);
+  if (ids && ids.length > 0) {
+    const index = pickAnimIndex(ids, (id) => !!mediaRouter?.getCachedEmojiUrl('emojipack-' + id));
+    log.info('[gram-app] reaction emoji fx: msg=' + messageId + ' emoticon=' + JSON.stringify(emoji) + ' key=' + (key || '-') + ' animIndex=' + index + '/' + ids.length);
+    const ok = await playAnimSegment(s, emoji, index, messageId, 'reaction-' + Date.now(), undefined, undefined, { silentFallback: true, reactionKey: key || emoji });
+    if (ok) return;
+  }
+  fallback();
 }
 
 const recentInteractions = new Map<string, number>();
@@ -443,6 +496,11 @@ export function warmupEmojiPipeline(s: GramState): void {
         if (ids.size >= WARMUP_CUSTOM_EMOJI_MAX) break;
         if (m.replyMarkup) collectWarmupCustomIds(m.replyMarkup, ids);
         if (ids.size >= WARMUP_CUSTOM_EMOJI_MAX) break;
+        for (const r of (m.reactions || [])) {
+          if (r?.documentId) ids.add(String(r.documentId));
+          if (ids.size >= WARMUP_CUSTOM_EMOJI_MAX) break;
+        }
+        if (ids.size >= WARMUP_CUSTOM_EMOJI_MAX) break;
       }
       if (ids.size >= WARMUP_CUSTOM_EMOJI_MAX) break;
     }
@@ -534,6 +592,7 @@ export function setupEventListeners(s: GramState): void {
   };
   window.addEventListener('tg-refresh-langs', onRefreshLangs);
   const onAuthInvalidated = () => {
+    clearPendingReactions();
     const wasDialogs = s.tgui.current?.state?.page === 'dialogs';
     const curStep = s.tgui.current?.state?.authStep;
     resetDialogsState(s);
@@ -557,6 +616,8 @@ export function setupEventListeners(s: GramState): void {
       'langCode',
       'imageQuality',
       'animationsEnabled',
+      'contentFeatures',
+      'reactionHoverEffect',
       'mapProvider',
       'messageFontSize',
       'messageFontFractional',
@@ -601,6 +662,26 @@ export function setupEventListeners(s: GramState): void {
     }
   };
   window.addEventListener('tg-send-poll-vote', onSendPollVote);
+  const onEmojiReaction = (ev: Event) => {
+    const d: any = (ev as CustomEvent).detail || {};
+    try {
+      handleReactionClick(s, d);
+    } catch (e: any) {
+      log.warn('[reactions] click failed: ' + (e?.message || String(e)));
+    }
+  };
+  window.addEventListener('tg-emoji-reaction', onEmojiReaction);
+  const onReactionFx = (ev: Event) => {
+    const d: any = (ev as CustomEvent).detail || {};
+    try {
+      void playReactionFx(s, d);
+    } catch (e: any) {
+      log.warn('[reactions] fx failed: ' + (e?.message || String(e)));
+    }
+  };
+  window.addEventListener('tg-reaction-fx', onReactionFx);
+  const onReactionsClear = () => clearPendingReactions();
+  window.addEventListener('tg-reactions-clear', onReactionsClear);
   const onInspectCache = async () => {
     let entries: Array<{ key: string; value: string }> = [];
     try {
@@ -774,6 +855,20 @@ export function setupEventListeners(s: GramState): void {
     }
   };
   window.addEventListener('tg-animations-changed', onAnimationsChanged);
+  const onContentFeaturesChanged = (e: Event) => {
+    const features = (e as CustomEvent).detail?.features;
+    if (features && typeof features === 'object') {
+      dbSet('contentFeatures', features).catch(() => {});
+    }
+  };
+  window.addEventListener('tg-content-features-changed', onContentFeaturesChanged);
+  const onReactionHoverEffectChanged = (e: Event) => {
+    const effect = (e as CustomEvent).detail?.effect;
+    if (typeof effect === 'string') {
+      dbSet('reactionHoverEffect', normalizeReactionHoverEffect(effect)).catch(() => {});
+    }
+  };
+  window.addEventListener('tg-reaction-hover-effect-changed', onReactionHoverEffectChanged);
   const onMapProviderChanged = (e: Event) => {
     const provider = (e as CustomEvent).detail?.provider;
     if (provider === 'google' || provider === 'yandex' || provider === 'dgis') {
@@ -1206,6 +1301,8 @@ export function setupEventListeners(s: GramState): void {
     window.removeEventListener('tg-theme-changed', onThemeChanged);
     window.removeEventListener('tg-image-quality-changed', onImageQualityChanged);
     window.removeEventListener('tg-animations-changed', onAnimationsChanged);
+    window.removeEventListener('tg-content-features-changed', onContentFeaturesChanged);
+    window.removeEventListener('tg-reaction-hover-effect-changed', onReactionHoverEffectChanged);
     window.removeEventListener('tg-fetch-premium-gift', onFetchPremiumGift);
     window.removeEventListener('tg-fetch-gift-sticker', onFetchGiftSticker);
     window.removeEventListener('tg-fetch-gift-details', onFetchGiftDetails);
@@ -1215,6 +1312,10 @@ export function setupEventListeners(s: GramState): void {
     window.removeEventListener('tg-fetch-rich-emoji-doc', onRichEmojiDoc);
     window.removeEventListener('tg-interaction-request', onLocalEmojiClick);
     window.removeEventListener('tg-media-viewport', onMediaViewport);
+    window.removeEventListener('tg-emoji-reaction', onEmojiReaction);
+    window.removeEventListener('tg-reaction-fx', onReactionFx);
+    window.removeEventListener('tg-reactions-clear', onReactionsClear);
+    clearPendingReactions();
     if (fxPrefetchTimer != null) {
       clearTimeout(fxPrefetchTimer);
       fxPrefetchTimer = null;

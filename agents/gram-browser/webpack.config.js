@@ -124,4 +124,10 @@ module.exports = {
     }),
   ],
   target: 'web',
+  devServer: {
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    },
+  },
 };

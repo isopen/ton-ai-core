@@ -11,6 +11,7 @@ import {
 } from './gram-utils';
 import { isTypingUpdate, handleTypingUpdate } from './gram-typing';
 import { insertHistoryMessage, filterDeletedMessages } from './gram-history';
+import { applyUpdateMessageReactions, parseServerReactions } from './gram-reactions';
 import { getLogger } from '@ton-ai/gram-debug';
 
 const updLog = getLogger('gram-browser:updates');
@@ -367,6 +368,7 @@ export function createHandleUpdate(s: GramState) {
               } catch {}
             } catch {}
           }
+          const parsedReactions = parseServerReactions(msg.reactions);
           const m: Message = {
             id: msg.id || 0, fromId: msg.from_id,
             sender,
@@ -377,6 +379,8 @@ export function createHandleUpdate(s: GramState) {
             replyMarkup: (msg as any).reply_markup,
             richMessage: (msg as any).rich_message,
             groupedId: msg.grouped_id, fwdFrom: msg.fwd_from,
+            ...(parsedReactions !== undefined ? { reactions: parsedReactions } : {}),
+            views: typeof msg.views === 'number' ? msg.views : undefined,
             ...resolveFwdHeader(s, msg.fwd_from, u.users, u.chats),
           };
           if (fromType === 'peerUser' && uid && !s.userNameMap.current.has(uid)) {
@@ -408,6 +412,7 @@ export function createHandleUpdate(s: GramState) {
             const prevList = s.messagesCache.current.get(targetKey);
             const base = Array.isArray(prevList) ? prevList : [];
             const prevMsg = base.find(c => Number(c.id) === Number(m.id));
+            if (parsedReactions === undefined && prevMsg?.reactions !== undefined) m.reactions = prevMsg.reactions;
             const prevEdit = prevMsg?.edit_date || 0;
             const nextEdit = m.edit_date || 0;
             if (prevMsg && prevEdit > 0 && nextEdit > 0 && nextEdit < prevEdit) {
@@ -505,6 +510,8 @@ export function createHandleUpdate(s: GramState) {
           processNewMsg(pushMsg);
         }
         if (u._ === 'updateShort' && u.update?._ === 'updateMessagePoll') applyUpdateMessagePoll(s, u.update);
+        if (u._ === 'updateMessageReactions') applyUpdateMessageReactions(s, u);
+        if (u._ === 'updateShort' && u.update?._ === 'updateMessageReactions') applyUpdateMessageReactions(s, u.update);
         if (u._ === 'updateShort' && u.update?._ === 'updateStory') void fetchStories(s, { force: true });
         if (u._ === 'updateStory') { void fetchStories(s, { force: true }); applyStoryUpdate(s, u); }
         if (u._ === 'updateShort' && u.update) applyStoryUpdate(s, u.update);
@@ -626,6 +633,7 @@ export function createHandleUpdate(s: GramState) {
           for (const upd of u.updates) {
             if (typeof upd.pts === 'number') rememberUpdateState({ pts: upd.pts + (upd.pts_count || 0) });
             if (upd._ === 'updateMessagePoll') applyUpdateMessagePoll(s, upd);
+            if (upd._ === 'updateMessageReactions') applyUpdateMessageReactions(s, upd);
             if (upd._ === 'updateStory') void fetchStories(s, { force: true });
             applyStoryUpdate(s, upd);
             if (upd._ === 'updatePeerWallpaper') applyPeerWallpaper(s, upd);

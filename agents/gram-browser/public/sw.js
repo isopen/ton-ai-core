@@ -11,6 +11,28 @@ const MEDIA_PERSIST_MAX_BYTES = 256 * 1024 * 1024;
 const MEDIA_PART_STORED_AT_HEADER = 'x-media-stored-at';
 const MEDIA_TOKEN_TTL_MS = 60 * 60 * 1000;
 
+const ISOLATION_HEADERS = {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'credentialless',
+};
+
+function withIsolation(response) {
+  if (!response) return response;
+  try {
+    const headers = new Headers(response.headers);
+    for (const [name, value] of Object.entries(ISOLATION_HEADERS)) {
+      if (!headers.has(name)) headers.set(name, value);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch {
+    return response;
+  }
+}
+
 const mediaDocuments = new Map();
 const mediaTokenWaiters = new Map();
 const mediaParts = new Map();
@@ -520,10 +542,11 @@ self.addEventListener('fetch', (event) => {
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request).then((response) => {
-        const cloned = response.clone();
+        const isolated = withIsolation(response);
+        const cloned = isolated.clone();
         event.waitUntil(caches.open(CACHE).then((cache) => cache.put(event.request, cloned).catch(() => {})));
-        return response;
-      }).catch(() => caches.match(event.request))
+        return isolated;
+      }).catch(() => caches.match(event.request).then((cached) => withIsolation(cached)))
     );
     return;
   }
@@ -531,22 +554,24 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.open(CACHE).then((cache) => {
         return fetch(event.request).then((response) => {
-          if (response.ok) event.waitUntil(cache.put(event.request, response.clone()).catch(() => {}));
-          return response.ok ? response : cache.match(event.request).then((cached) => cached || response);
-        }).catch(() => cache.match(event.request).then((cached) => cached || new Response('', { status: 504 })));
+          const isolated = withIsolation(response);
+          if (isolated.ok) event.waitUntil(cache.put(event.request, isolated.clone()).catch(() => {}));
+          return isolated.ok ? isolated : cache.match(event.request).then((cached) => withIsolation(cached || response));
+        }).catch(() => cache.match(event.request).then((cached) => withIsolation(cached || new Response('', { status: 504 }))));
       })
     );
     return;
   }
   event.respondWith(
     caches.match(event.request).then((cached) => {
-      if (cached) return cached;
+      if (cached) return withIsolation(cached);
       return fetch(event.request).then((response) => {
-        if (response.ok) {
-          const cloned = response.clone();
+        const isolated = withIsolation(response);
+        if (isolated.ok) {
+          const cloned = isolated.clone();
           event.waitUntil(caches.open(CACHE).then((cache) => cache.put(event.request, cloned).catch(() => {})));
         }
-        return response;
+        return isolated;
       }).catch(() => new Response('', { status: 504 }));
     })
   );

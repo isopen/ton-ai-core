@@ -485,6 +485,13 @@ export function resetDialogsState(s: GramState, opts?: { clearCache?: boolean })
   ui?.setDialogs?.([]);
   ui?.setArchivedDialogs?.([]);
   ui?.dispatch?.({ type: 'SET_DIALOG_FILTERS', filters: [] });
+  ui?.dispatch?.({ type: 'SET_PEER_REACTION_CONFIGS', configs: {} });
+  s.reactionConfigsAtRef?.current?.clear();
+  s.reactionConfigsInFlightRef?.current?.clear();
+  if (s.reactionResetGenRef) s.reactionResetGenRef.current += 1;
+  try {
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('tg-reactions-clear'));
+  } catch {}
   ui?.dispatch?.({ type: 'SET_SELECTED_FOLDER', folderId: 0 });
   ui?.dispatch?.({ type: 'SET_ARCHIVE_FOLDER', folder: null });
   ui?.dispatch?.({ type: 'SET_ARCHIVE_OPEN', open: false });

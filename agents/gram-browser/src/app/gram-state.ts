@@ -30,6 +30,9 @@ export interface GramState {
   dialogFiltersFetchRef: { current: Promise<void> | null };
   storiesFetchRef: { current: { inFlight: boolean; lastAt: number; pendingForce?: boolean; pendingTimer?: ReturnType<typeof setTimeout> | null } };
   storyMediaUrlsRef: { current: Map<string, string> };
+  reactionConfigsAtRef: { current: Map<string, number> };
+  reactionConfigsInFlightRef: { current: Set<string> };
+  reactionResetGenRef: { current: number };
   dialogsLoadedRef: { current: boolean };
   typingTimers: { current: Map<string, ReturnType<typeof setTimeout>> };
   typingMap: { current: Map<string, Map<string, { userId: string; userName: string; action: string; ts: number }>> };
@@ -82,6 +85,9 @@ export function createGramState(): GramState {
     dialogFiltersFetchRef: { current: null },
     storiesFetchRef: { current: { inFlight: false, lastAt: 0 } },
     storyMediaUrlsRef: { current: new Map() },
+    reactionConfigsAtRef: { current: new Map() },
+    reactionConfigsInFlightRef: { current: new Set() },
+    reactionResetGenRef: { current: 0 },
     dialogsLoadedRef: { current: false },
     typingTimers: { current: new Map() },
     typingMap: { current: new Map() },

@@ -93,7 +93,20 @@ function initApp() {
         cacheStore?.keys?.().then((keys: string[]) => Promise.all(keys.filter((k: string) => k.startsWith('gram-') && k !== 'gram-media-parts-v1').map((k: string) => cacheStore.delete(k)))).catch?.(() => {});
       } catch {}
     }
-    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
+    const requestIsolation = () => {
+      if (typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated) return;
+      if (!navigator.serviceWorker.controller) return;
+      try {
+        const key = 'gram-coi-reload';
+        if (sessionStorage.getItem(key) === '1') return;
+        sessionStorage.setItem(key, '1');
+        location.reload();
+      } catch {}
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', requestIsolation);
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+      .then(() => requestIsolation())
+      .catch(() => {});
   }
 
   const container = document.createElement('div');

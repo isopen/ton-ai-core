@@ -15,6 +15,7 @@ import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources
 import { getTypingStr } from './gram-typing';
 import { mergeHistoryMessages, insertHistoryMessage, minPositiveHistoryId } from './gram-history';
 import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
+import { parseServerReactions, applyPeerReactionConfigFromFull, fetchPeerReactionConfig } from './gram-reactions';
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 
 const histLog = getLogger('gram-browser:history');
@@ -245,6 +246,8 @@ function messageFromUpdate(raw: any, topicId: number): Message {
     entities: raw.entities,
     groupedId: raw.grouped_id,
     topicId: topicId > 1 ? topicId : undefined,
+    reactions: parseServerReactions(raw.reactions),
+    views: typeof raw.views === 'number' ? raw.views : undefined,
   };
 }
 
@@ -571,15 +574,18 @@ export async function fetchPeerWallpaper(s: GramState, peer: PeerInfo): Promise<
   const peerKey = `${peer.type}_${peer.id}`;
   if (peerWallpaperInflight.has(peerKey)) return;
   peerWallpaperInflight.add(peerKey);
+  const resetGen = s.reactionResetGenRef?.current ?? 0;
   try {
     let wallpaper: any = null;
     let fullType = '?';
     let hasWallpaperField = false;
+    let fullData: any = null;
     if (peer.type === 'user') {
       const res = await s.tgService.current!.callRpc('users.getFullUser', {
         id: { _: 'inputUser', user_id: BigInt(peer.id), access_hash: BigInt(peer.accessHash) },
       });
       const full = res?.full_user;
+      fullData = full;
       fullType = String(full?._ || '?');
       hasWallpaperField = !!(full && (full as any).wallpaper);
       if (full && full.wallpaper && typeof full.wallpaper === 'object') wallpaper = full.wallpaper;
@@ -588,10 +594,12 @@ export async function fetchPeerWallpaper(s: GramState, peer: PeerInfo): Promise<
         channel: { _: 'inputChannel', channel_id: BigInt(peer.id), access_hash: BigInt(peer.accessHash) },
       });
       const full = res?.full_chat;
+      fullData = full;
       fullType = String(full?._ || '?');
       hasWallpaperField = !!(full && (full as any).wallpaper);
       if (full && full.wallpaper && typeof full.wallpaper === 'object') wallpaper = full.wallpaper;
     }
+    if (peer.type === 'channel' && fullData && (s.reactionResetGenRef?.current ?? 0) === resetGen) applyPeerReactionConfigFromFull(s, peer, fullData);
     if (!wallpaper) {
       histLog.info('[wallpaper] empty peer=' + peerKey + ' fullType=' + fullType + ' hasWallpaperField=' + hasWallpaperField);
       return;
@@ -693,7 +701,7 @@ async function sendMediaDoc(s: GramState, stickerDoc: any, sticker: boolean, ref
     const { sentId, sentDate, sentMedia, newMsgUpdate } = parseSentUpdates(data, optimisticId);
     const sentMsg = newMsgUpdate?.message;
     if (!sentMsg) histLog.warn('[send] updates without new-message, keeping optimistic id peer=', peerKey);
-    const realMsg: Message = { id: sentId, fromId: null, sender: t(S.SENDER_YOU), date: sentDate, message: sentMsg?.message ?? alt, out: true, peerId: null, media: sentMedia ?? optimistic.media, entities: sentMsg?.entities, groupedId: sentMsg?.grouped_id, topicId: topicId > 1 ? topicId : undefined };
+    const realMsg: Message = { id: sentId, fromId: null, sender: t(S.SENDER_YOU), date: sentDate, message: sentMsg?.message ?? alt, out: true, peerId: null, media: sentMedia ?? optimistic.media, entities: sentMsg?.entities, groupedId: sentMsg?.grouped_id, topicId: topicId > 1 ? topicId : undefined, reactions: parseServerReactions(sentMsg?.reactions), views: typeof sentMsg?.views === 'number' ? sentMsg.views : undefined };
     const updatedMsgs = (s.tgui.current?.state.messages || []).map(m => m.id === optimisticId ? realMsg : m);
     s.tgui.current!.setMessages(updatedMsgs);
     s.tgui.current?.scrollChatToBottom();
@@ -753,7 +761,7 @@ export function createCallbacks(
         const { sentId, sentDate, sentMedia, newMsgUpdate } = parseSentUpdates(data, optimisticId);
         const sentMsg = newMsgUpdate?.message;
         if (!sentMsg) histLog.warn('[send] updates without new-message, keeping optimistic id peer=', peerKey);
-        const realMsg: Message = { id: sentId, fromId: null, sender: t(S.SENDER_YOU), date: sentDate, message: text, out: true, peerId: null, media: sentMedia, entities: sentMsg?.entities ?? uiEntities, groupedId: sentMsg?.grouped_id, topicId: topicId > 1 ? topicId : undefined };
+        const realMsg: Message = { id: sentId, fromId: null, sender: t(S.SENDER_YOU), date: sentDate, message: text, out: true, peerId: null, media: sentMedia, entities: sentMsg?.entities ?? uiEntities, groupedId: sentMsg?.grouped_id, topicId: topicId > 1 ? topicId : undefined, reactions: parseServerReactions(sentMsg?.reactions), views: typeof sentMsg?.views === 'number' ? sentMsg.views : undefined };
         const updatedMsgs = (s.tgui.current?.state.messages || []).map(p => p.id === optimisticId ? realMsg : p);
         s.tgui.current!.setMessages(updatedMsgs);
         s.tgui.current?.scrollChatToBottom();
@@ -1182,6 +1190,8 @@ export function createCallbacks(
             replyMarkup: (m as any).reply_markup,
             richMessage: (m as any).rich_message,
             groupedId: m.grouped_id, fwdFrom: m.fwd_from,
+            reactions: parseServerReactions(m.reactions),
+            views: typeof m.views === 'number' ? m.views : undefined,
             ...resolveFwdHeader(s, m.fwd_from, data.users, data.chats),
           })).reverse();
           let result: Message[];
@@ -1321,6 +1331,7 @@ export function createCallbacks(
           });
       }
       void fetchPeerWallpaper(s, peer);
+      if (peer.type === 'chat') void fetchPeerReactionConfig(s, peer);
       void fetchAccountWallpapers(s);
       void fetchSelfWallpaper(s);
       histLog.info(wallpaperFetchStatus(s, peer));

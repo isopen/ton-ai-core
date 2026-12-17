@@ -1,8 +1,8 @@
 import { WorkerTelegramService } from '@/utils/worker-telegram-service';
-import { TelegramUI } from '@ton-ai/gram-ui';
+import { TelegramUI, normalizeContentFeatures, normalizeReactionHoverEffect } from '@ton-ai/gram-ui';
 import { setStrings, t, tpl, S } from '@ton-ai/gram-lang';
 import { getBuiltinStrings } from '@ton-ai/gram-lang';
-import type { AppState, TelegramUICallbacks } from '@ton-ai/gram-ui';
+import type { AppState, TelegramUICallbacks, ContentFeatures, ReactionHoverEffectSetting } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel, dbCompact, setEncryptionKey } from '@/utils/db';
 import { getGramDb } from '@/utils/gram-db';
 import { setGramDb } from '@ton-ai/gram-db';
@@ -103,6 +103,16 @@ export class GramApp {
         const a = await dbGet<boolean>('animationsEnabled');
         if (typeof a === 'boolean') initialAnimations = a;
       } catch {}
+      let initialContentFeatures: ContentFeatures | undefined;
+      try {
+        const raw = await dbGet<Partial<ContentFeatures>>('contentFeatures');
+        if (raw && typeof raw === 'object') initialContentFeatures = normalizeContentFeatures(raw);
+      } catch {}
+      let initialReactionHoverEffect: ReactionHoverEffectSetting = 'random';
+      try {
+        const raw = await dbGet<string>('reactionHoverEffect');
+        if (raw !== undefined) initialReactionHoverEffect = normalizeReactionHoverEffect(raw);
+      } catch {}
       let initialMapProvider: 'google' | 'yandex' | 'dgis' = 'google';
       try {
         const mp = await dbGet<string>('mapProvider');
@@ -139,6 +149,8 @@ export class GramApp {
         theme: initialTheme as AppState['theme'],
         imageQuality: initialQuality as AppState['imageQuality'],
         animationsEnabled: initialAnimations,
+        contentFeatures: initialContentFeatures ?? normalizeContentFeatures(),
+        reactionHoverEffect: initialReactionHoverEffect,
         mapProvider: initialMapProvider,
         messageFontSize: initialFontSize,
         messageFontFractional: initialFontFractional,
