@@ -41,13 +41,14 @@ export function opencodeSourceDisplay(baseUrl: string): string {
     return trimmed || 'unknown';
 }
 
-export type EngineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek';
+export type EngineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek' | 'codex';
 
 export const ENGINE_LABELS: Record<EngineKind, string> = {
     durevengine: 'DurevEngine',
     opencode: 'OpenCode',
     claudecode: 'ClaudeCode',
     dseek: 'DeepSeek Harness',
+    codex: 'Codex',
 };
 
 export function engineErrorName(engine: EngineKind): string {
@@ -188,6 +189,11 @@ export type DoctorCheckId =
     | 'permissions'
     | 'bridge'
     | 'binaries'
+    | 'durevengine'
+    | 'opencode'
+    | 'claudecode'
+    | 'dseek'
+    | 'codex'
     | 'eventServer'
     | 'eventStream'
     | 'watcher'
@@ -196,10 +202,14 @@ export type DoctorCheckId =
     | 'env'
     | 'recovery';
 
+export type DoctorCheckGroup = 'system' | 'engines';
+
 export interface DoctorCheckView {
     id: DoctorCheckId;
     status: 'ok' | 'warn' | 'fail';
     detail: string;
+    group?: DoctorCheckGroup;
+    active?: boolean;
 }
 
 export interface DoctorReportInput {
@@ -268,4 +278,18 @@ export function langSectionLine(iconKey: 'bot' | 'chat', label: string, display:
 
 export function settingEcho(label: string, display: string): string {
     return `${label}: ${display}`;
+}
+
+export interface UsageCardInput {
+    watched: number;
+    active: number;
+    tokensIn: number;
+    tokensOut: number;
+    reasoning: number;
+    cacheRead: number;
+    cacheWrite: number;
+    cost: number;
+    budgetUsd?: number;
+    engines: Array<{ label: string; sessions: number; tokens: number; cost: number }>;
+    sessions: Array<{ title: string; engine: string; tokens: number; cost: number }>;
 }

@@ -24,11 +24,32 @@ import {
     opencodeSourceDisplay,
     settingRow,
     shortUptime,
+    UsageCardInput,
 } from './index';
 
 export * from './index';
 
 export const AUTO_CONTINUE_TEXT = '继续';
+export const CMD_DESC_COMPACT = '将本主题上下文压缩到新会话';
+export const CMD_DESC_PRESET = '保存或应用本主题的模型预设';
+export const PRESET_USAGE = '使用 /preset save <名称>、/preset <名称> 或 /preset list。';
+export const PRESET_NONE = '本主题还没有保存预设。';
+export const PRESET_NO_MODEL = '请先选择模型，再保存预设。';
+export function presetSaved(name: string, model: string): string {
+    return `预设已保存：${escapeHtml(name)} (${escapeHtml(model)})`;
+}
+export function presetApplied(name: string, model: string): string {
+    return `预设已应用：${escapeHtml(name)} (${escapeHtml(model)})`;
+}
+export function presetMissing(name: string): string {
+    return `未找到预设：${escapeHtml(name)}`;
+}
+export function presetListText(names: string[]): string {
+    return [`${icon('cache')} <b>预设</b>`, ...names.map((name) => `• ${escapeHtml(name)}`)].join('\n');
+}
+export const COMPACT_NOTHING = '暂无可压缩的上下文。';
+export const PERMISSION_REMINDER_TITLE = `${icon('question')} 权限仍在等待确认`;
+export const CMD_DESC_USAGE = '显示令牌与费用用量';
 export const DIGEST_PROMPT_PREFIX = '后台子代理任务已完成。';
 export const COULD_NOT_LOAD_MODELS = '无法加载模型，请重试。';
 export const NO_MODELS_AVAILABLE = '暂无可用模型。';
@@ -52,6 +73,7 @@ export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
 export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
+export const ENGINE_CODEX_LABEL = ENGINE_LABELS.codex;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -75,6 +97,8 @@ export const CLAUDE_ACCESS_TITLE = 'ClaudeCode 访问权限';
 export const CLAUDE_ACCESS_HINT = 'Go — 订阅中的 Claude 模型。API — 使用你的 API 密钥的 Claude 模型。选择类别以筛选 /models。';
 export const DSEEK_ACCESS_TITLE = 'DeepSeek Harness 访问权限';
 export const DSEEK_ACCESS_HINT = 'Go — 订阅模型。Free — 免费模型。API — 你的 API 密钥。选择类别以筛选 /models。';
+export const CODEX_ACCESS_TITLE = 'Codex 访问权限';
+export const CODEX_ACCESS_HINT = 'Go — 订阅模型。Free — 免费模型。API — 你的 API 密钥。选择类别以筛选 /models。';
 export const PROVIDER_ALREADY_ACTIVE = '该提供商已处于激活状态。';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} 无法切换提供商，请重试。`;
 export const PROVIDER_OPENCODE_HINT = '选择 OpenCode 访问类别：Go（订阅）、Free（免费模型）或 API（你的 API 密钥）。/models 会显示该类别。';
@@ -197,6 +221,11 @@ export function doctorReportText(input: DoctorReportInput): string {
         permissions: '权限存储',
         bridge: '工具桥接',
         binaries: '可执行文件',
+        durevengine: ENGINE_LABELS.durevengine,
+        opencode: ENGINE_LABELS.opencode,
+        claudecode: ENGINE_LABELS.claudecode,
+        dseek: ENGINE_LABELS.dseek,
+        codex: ENGINE_LABELS.codex,
         eventServer: '事件 SSE',
         eventStream: '事件源',
         watcher: '监视器',
@@ -205,11 +234,20 @@ export function doctorReportText(input: DoctorReportInput): string {
         env: '环境变量',
         recovery: '存储恢复',
     };
+    const groups: Record<string, string> = { engines: '引擎', system: '系统' };
+    const activeLabel = '当前';
     const summary = input.failCount > 0 ? `${input.failCount} 项失败` : input.warningCount > 0 ? `${input.warningCount} 项警告` : '全部正常';
     const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
     const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
-    for (const check of input.checks) {
-        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    for (const group of ['engines', 'system']) {
+        const items = input.checks.filter((check) => (check.group ?? 'system') === group);
+        if (items.length === 0) continue;
+        lines.push('');
+        lines.push(`${group === 'engines' ? icon('bot') : icon('gears')} <b>${groups[group]}</b>`);
+        for (const check of items) {
+            const active = check.active ? ` (${activeLabel})` : '';
+            lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}${active}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+        }
     }
     return lines.join('\n');
 }
@@ -612,4 +650,40 @@ export function subagentsMarkup(sessionIds: string[]): InlineKeyboardMarkup {
             { text: SUBAGENT_STOP_BUTTON, callback_data: `substop:${id}` },
         ])),
     };
+}
+
+export function usageCardText(input: UsageCardInput): string {
+    const lines = [
+        `${icon('money')} <b>用量</b> · ${input.watched} 个已监控 · ${input.active} 个活跃`,
+        `${icon('inbox')} ${input.tokensIn.toLocaleString('en-US')} 输入 · ${icon('outbox')} ${input.tokensOut.toLocaleString('en-US')} 输出 · ${icon('brain')} ${input.reasoning.toLocaleString('en-US')} 推理`,
+        `${icon('cache')} ${input.cacheRead.toLocaleString('en-US')} 缓存读 · ${input.cacheWrite.toLocaleString('en-US')} 缓存写`,
+    ];
+    let costLine = `${icon('money')} $${input.cost.toFixed(4)} 总计`;
+    if (input.budgetUsd && input.budgetUsd > 0) {
+        const percent = Math.min(100, Math.round((input.cost / input.budgetUsd) * 100));
+        costLine += ` · 预算 $${input.budgetUsd.toFixed(2)} (${percent}%)`;
+    }
+    lines.push(costLine);
+    if (input.engines.length > 0) {
+        lines.push('', '<b>按引擎</b>');
+        for (const engine of input.engines) {
+            lines.push(`• ${escapeHtml(engine.label)}: ${engine.sessions} 个会话 · ${formatTokenShort(engine.tokens)} tok · $${engine.cost.toFixed(4)}`);
+        }
+    }
+    if (input.sessions.length > 0) {
+        lines.push('', '<b>热门会话</b>');
+        for (const session of input.sessions.slice(0, 8)) {
+            lines.push(`• ${escapeHtml(session.title)} (${escapeHtml(session.engine)}): ${formatTokenShort(session.tokens)} tok · $${session.cost.toFixed(4)}`);
+        }
+    }
+    lines.push('', '/limits 查看 OpenCode Console 配额。');
+    return lines.join('\n');
+}
+
+export function usageBudgetWarning(cost: number, budget: number): string {
+    return `${icon('money')} 已达到用量预算：$${cost.toFixed(4)} / $${budget.toFixed(2)}（已监控会话）。`;
+}
+
+export function compactDone(tag: string): string {
+    return `上下文已压缩。新会话：<code>${escapeHtml(tag)}</code>`;
 }

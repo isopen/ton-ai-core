@@ -7,6 +7,7 @@ import { parseModelRef, qualifyModelRef } from '@ton-ai/modelsdev';
 import type { OpencodePlugin, ModelApiInfo, SessionEvent, SessionPermissionRule } from '@ton-ai/opencode';
 import { buildToolProtocolPrompt, parseTextToolCalls, ToolTextStreamFilter } from '@ton-ai/durevengine';
 import { isPidAlive } from './lock';
+import { createDurevcodeLogger } from './logging';
 import { fetchOpenCodeInferenceModels, mergeInferenceModels } from './opencode-inference';
 import type {
     ChatProvider,
@@ -18,6 +19,8 @@ import type {
     ProviderToolSpec,
     ToolMode,
 } from '@ton-ai/durevengine';
+
+const log = createDurevcodeLogger({ scope: 'modelsdev-provider' });
 
 export interface ModelsDevProviderOptions {
     directory?: string;
@@ -1000,7 +1003,7 @@ export function createModelsDevProvider(
                                 await clearTurnLock(sessionId);
                                 restored = true;
                             } else {
-                                console.warn(`Durevcode provider session ${sessionId} could not be deleted after a failed turn; keeping its map entry and turn lock.`);
+                                log.warn(`Durevcode provider session ${sessionId} could not be deleted after a failed turn; keeping its map entry and turn lock.`);
                             }
                         }
                     } else if (canRestore) {
@@ -1011,7 +1014,7 @@ export function createModelsDevProvider(
                         }
                     } else {
                         restored = false;
-                        console.warn(
+                        log.warn(
                             `Durevcode carried provider session ${sessionId} was not restored after an interrupted turn; ` +
                                 'keeping deny rules until the next repair.',
                         );

@@ -24,11 +24,32 @@ import {
     opencodeSourceDisplay,
     settingRow,
     shortUptime,
+    UsageCardInput,
 } from './index';
 
 export * from './index';
 
 export const AUTO_CONTINUE_TEXT = 'Продолжить';
+export const CMD_DESC_COMPACT = 'Сжать контекст топика в новую сессию';
+export const CMD_DESC_PRESET = 'Сохранить или применить пресет модели для топика';
+export const PRESET_USAGE = 'Используйте /preset save <имя>, /preset <имя> или /preset list.';
+export const PRESET_NONE = 'Для этого топика ещё нет пресетов.';
+export const PRESET_NO_MODEL = 'Сначала выберите модель, затем сохраните пресет.';
+export function presetSaved(name: string, model: string): string {
+    return `Пресет сохранён: ${escapeHtml(name)} (${escapeHtml(model)})`;
+}
+export function presetApplied(name: string, model: string): string {
+    return `Пресет применён: ${escapeHtml(name)} (${escapeHtml(model)})`;
+}
+export function presetMissing(name: string): string {
+    return `Пресет не найден: ${escapeHtml(name)}`;
+}
+export function presetListText(names: string[]): string {
+    return [`${icon('cache')} <b>Пресеты</b>`, ...names.map((name) => `• ${escapeHtml(name)}`)].join('\n');
+}
+export const COMPACT_NOTHING = 'Пока нечего сжимать.';
+export const PERMISSION_REMINDER_TITLE = `${icon('question')} Разрешение всё ещё ожидает ответа`;
+export const CMD_DESC_USAGE = 'Показать расход токенов и стоимость';
 export const DIGEST_PROMPT_PREFIX = 'Фоновая подзадача сабагента завершена.';
 export const COULD_NOT_LOAD_MODELS = 'Не удалось загрузить модели, попробуйте ещё раз.';
 export const NO_MODELS_AVAILABLE = 'Доступных моделей нет.';
@@ -52,6 +73,7 @@ export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
 export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
+export const ENGINE_CODEX_LABEL = ENGINE_LABELS.codex;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -75,6 +97,8 @@ export const CLAUDE_ACCESS_TITLE = 'Доступ ClaudeCode';
 export const CLAUDE_ACCESS_HINT = 'Go — Claude-модели по подписке. API — Claude-модели по вашему API-ключу. Выберите категорию, чтобы отфильтровать /models.';
 export const DSEEK_ACCESS_TITLE = 'Доступ DeepSeek Harness';
 export const DSEEK_ACCESS_HINT = 'Go — модели по подписке. Free — бесплатные модели. API — ваш API-ключ. Выберите категорию, чтобы отфильтровать /models.';
+export const CODEX_ACCESS_TITLE = 'Доступ Codex';
+export const CODEX_ACCESS_HINT = 'Go — модели по подписке. Free — бесплатные модели. API — ваш API-ключ. Выберите категорию, чтобы отфильтровать /models.';
 export const PROVIDER_ALREADY_ACTIVE = 'Этот провайдер уже активен.';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} Не удалось сменить провайдера, попробуй ещё раз.`;
 export const PROVIDER_OPENCODE_HINT = 'Выберите категорию доступа OpenCode: Go (подписка), Free (бесплатные модели) или API (ваш API-ключ). /models покажет модели этой категории.';
@@ -197,6 +221,11 @@ export function doctorReportText(input: DoctorReportInput): string {
         permissions: 'Разрешения',
         bridge: 'Tool bridge',
         binaries: 'Бинарники',
+        durevengine: ENGINE_LABELS.durevengine,
+        opencode: ENGINE_LABELS.opencode,
+        claudecode: ENGINE_LABELS.claudecode,
+        dseek: ENGINE_LABELS.dseek,
+        codex: ENGINE_LABELS.codex,
         eventServer: 'Событийный SSE',
         eventStream: 'Источник событий',
         watcher: 'Наблюдатель',
@@ -205,11 +234,20 @@ export function doctorReportText(input: DoctorReportInput): string {
         env: 'Окружение',
         recovery: 'Восстановление хранилища',
     };
+    const groups: Record<string, string> = { engines: 'Движки', system: 'Система' };
+    const activeLabel = 'активен';
     const summary = input.failCount > 0 ? `ошибок: ${input.failCount}` : input.warningCount > 0 ? `предупреждений: ${input.warningCount}` : 'всё в порядке';
     const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
     const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
-    for (const check of input.checks) {
-        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    for (const group of ['engines', 'system']) {
+        const items = input.checks.filter((check) => (check.group ?? 'system') === group);
+        if (items.length === 0) continue;
+        lines.push('');
+        lines.push(`${group === 'engines' ? icon('bot') : icon('gears')} <b>${groups[group]}</b>`);
+        for (const check of items) {
+            const active = check.active ? ` (${activeLabel})` : '';
+            lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}${active}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+        }
     }
     return lines.join('\n');
 }
@@ -613,4 +651,40 @@ export function subagentsMarkup(sessionIds: string[]): InlineKeyboardMarkup {
             { text: SUBAGENT_STOP_BUTTON, callback_data: `substop:${id}` },
         ])),
     };
+}
+
+export function usageCardText(input: UsageCardInput): string {
+    const lines = [
+        `${icon('money')} <b>Расход</b> · ${input.watched} отслеживается · ${input.active} активных`,
+        `${icon('inbox')} ${input.tokensIn.toLocaleString('ru-RU')} вход · ${icon('outbox')} ${input.tokensOut.toLocaleString('ru-RU')} выход · ${icon('brain')} ${input.reasoning.toLocaleString('ru-RU')} размышления`,
+        `${icon('cache')} ${input.cacheRead.toLocaleString('ru-RU')} кэш-чтение · ${input.cacheWrite.toLocaleString('ru-RU')} кэш-запись`,
+    ];
+    let costLine = `${icon('money')} $${input.cost.toFixed(4)} всего`;
+    if (input.budgetUsd && input.budgetUsd > 0) {
+        const percent = Math.min(100, Math.round((input.cost / input.budgetUsd) * 100));
+        costLine += ` · бюджет $${input.budgetUsd.toFixed(2)} (${percent}%)`;
+    }
+    lines.push(costLine);
+    if (input.engines.length > 0) {
+        lines.push('', '<b>По движкам</b>');
+        for (const engine of input.engines) {
+            lines.push(`• ${escapeHtml(engine.label)}: ${engine.sessions} сесс. · ${formatTokenShort(engine.tokens)} ток. · $${engine.cost.toFixed(4)}`);
+        }
+    }
+    if (input.sessions.length > 0) {
+        lines.push('', '<b>Топ сессий</b>');
+        for (const session of input.sessions.slice(0, 8)) {
+            lines.push(`• ${escapeHtml(session.title)} (${escapeHtml(session.engine)}): ${formatTokenShort(session.tokens)} ток. · $${session.cost.toFixed(4)}`);
+        }
+    }
+    lines.push('', '/limits покажет квоты OpenCode Console.');
+    return lines.join('\n');
+}
+
+export function usageBudgetWarning(cost: number, budget: number): string {
+    return `${icon('money')} Достигнут бюджет расхода: $${cost.toFixed(4)} из $${budget.toFixed(2)} по отслеживаемым сессиям.`;
+}
+
+export function compactDone(tag: string): string {
+    return `Контекст сжат. Новая сессия: <code>${escapeHtml(tag)}</code>`;
 }

@@ -24,11 +24,32 @@ import {
     opencodeSourceDisplay,
     settingRow,
     shortUptime,
+    UsageCardInput,
 } from './index';
 
 export * from './index';
 
 export const AUTO_CONTINUE_TEXT = 'जारी रखें';
+export const CMD_DESC_COMPACT = 'इस विषय के संदर्भ को नए सत्र में संक्षिप्त करें';
+export const CMD_DESC_PRESET = 'इस विषय के लिए मॉडल प्रीसेट सहेजें या लागू करें';
+export const PRESET_USAGE = '/preset save <नाम>, /preset <नाम>, या /preset list का उपयोग करें।';
+export const PRESET_NONE = 'इस विषय के लिए अभी कोई प्रीसेट नहीं है।';
+export const PRESET_NO_MODEL = 'पहले एक मॉडल चुनें, फिर प्रीसेट सहेजें।';
+export function presetSaved(name: string, model: string): string {
+    return `प्रीसेट सहेजा गया: ${escapeHtml(name)} (${escapeHtml(model)})`;
+}
+export function presetApplied(name: string, model: string): string {
+    return `प्रीसेट लागू हुआ: ${escapeHtml(name)} (${escapeHtml(model)})`;
+}
+export function presetMissing(name: string): string {
+    return `प्रीसेट नहीं मिला: ${escapeHtml(name)}`;
+}
+export function presetListText(names: string[]): string {
+    return [`${icon('cache')} <b>प्रीसेट</b>`, ...names.map((name) => `• ${escapeHtml(name)}`)].join('\n');
+}
+export const COMPACT_NOTHING = 'अभी संक्षिप्त करने के लिए कुछ नहीं है।';
+export const PERMISSION_REMINDER_TITLE = `${icon('question')} अनुमति अभी भी प्रतीक्षारत है`;
+export const CMD_DESC_USAGE = 'टोकन और लागत उपयोग दिखाएँ';
 export const DIGEST_PROMPT_PREFIX = 'बैकग्राउंड सबएजेंट कार्य पूरा हुआ।';
 export const COULD_NOT_LOAD_MODELS = 'मॉडल लोड नहीं हो सके, फिर से कोशिश करें।';
 export const NO_MODELS_AVAILABLE = 'कोई मॉडल उपलब्ध नहीं है।';
@@ -52,6 +73,7 @@ export const ENGINE_DUREVENGINE_LABEL = ENGINE_LABELS.durevengine;
 export const ENGINE_OPENCODE_LABEL = ENGINE_LABELS.opencode;
 export const ENGINE_CLAUDECODE_LABEL = ENGINE_LABELS.claudecode;
 export const ENGINE_DSEEK_LABEL = ENGINE_LABELS.dseek;
+export const ENGINE_CODEX_LABEL = ENGINE_LABELS.codex;
 export const ENGINE_PROVIDER_CLOUDRU_LABEL = 'Cloud.ru';
 export const ENGINE_PROVIDER_GIGACHAT_LABEL = 'GigaChat';
 export const ENGINE_PROVIDER_HUGGINGFACE_LABEL = 'Hugging Face';
@@ -75,6 +97,8 @@ export const CLAUDE_ACCESS_TITLE = 'ClaudeCode एक्सेस';
 export const CLAUDE_ACCESS_HINT = 'Go — सब्सक्रिप्शन के Claude मॉडल। API — आपकी API कुंजी के Claude मॉडल। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
 export const DSEEK_ACCESS_TITLE = 'DeepSeek Harness एक्सेस';
 export const DSEEK_ACCESS_HINT = 'Go — सब्सक्रिप्शन मॉडल। Free — मुफ़्त मॉडल। API — आपकी API कुंजी। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
+export const CODEX_ACCESS_TITLE = 'Codex एक्सेस';
+export const CODEX_ACCESS_HINT = 'Go — सब्सक्रिप्शन मॉडल। Free — मुफ़्त मॉडल। API — आपकी API कुंजी। /models फ़िल्टर करने के लिए श्रेणी चुनें।';
 export const PROVIDER_ALREADY_ACTIVE = 'यह प्रदाता पहले से सक्रिय है।';
 export const PROVIDER_SWITCH_FAILED = `${icon('fail')} प्रदाता बदल नहीं सका, फिर से कोशिश करें।`;
 export const PROVIDER_OPENCODE_HINT = 'OpenCode एक्सेस श्रेणी चुनें: Go (सब्सक्रिप्शन), Free (मुफ़्त मॉडल) या API (आपकी API कुंजी)। /models वह श्रेणी दिखाएगा।';
@@ -197,6 +221,11 @@ export function doctorReportText(input: DoctorReportInput): string {
         permissions: 'परमिशन स्टोर',
         bridge: 'टूल ब्रिज',
         binaries: 'बाइनरी',
+        durevengine: ENGINE_LABELS.durevengine,
+        opencode: ENGINE_LABELS.opencode,
+        claudecode: ENGINE_LABELS.claudecode,
+        dseek: ENGINE_LABELS.dseek,
+        codex: ENGINE_LABELS.codex,
         eventServer: 'इवेंट SSE',
         eventStream: 'इवेंट स्रोत',
         watcher: 'वॉचर',
@@ -205,11 +234,20 @@ export function doctorReportText(input: DoctorReportInput): string {
         env: 'एनवायरनमेंट',
         recovery: 'स्टोर रिकवरी',
     };
+    const groups: Record<string, string> = { engines: 'इंजन', system: 'सिस्टम' };
+    const activeLabel = 'सक्रिय';
     const summary = input.failCount > 0 ? `${input.failCount} विफल` : input.warningCount > 0 ? `${input.warningCount} चेतावनियाँ` : 'सब ठीक';
     const iconOf = (status: string): string => status === 'ok' ? checkIcon() : status === 'warn' ? icon('warn') : icon('fail');
     const lines = [`${icon('toolbox')} <b>Doctor</b> · ${summary}`];
-    for (const check of input.checks) {
-        lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+    for (const group of ['engines', 'system']) {
+        const items = input.checks.filter((check) => (check.group ?? 'system') === group);
+        if (items.length === 0) continue;
+        lines.push('');
+        lines.push(`${group === 'engines' ? icon('bot') : icon('gears')} <b>${groups[group]}</b>`);
+        for (const check of items) {
+            const active = check.active ? ` (${activeLabel})` : '';
+            lines.push(`${iconOf(check.status)} <b>${escapeHtml(labels[check.id] ?? check.id)}${active}</b>: ${escapeHtml(truncate(check.detail, 300))}`);
+        }
     }
     return lines.join('\n');
 }
@@ -612,4 +650,40 @@ export function subagentsMarkup(sessionIds: string[]): InlineKeyboardMarkup {
             { text: SUBAGENT_STOP_BUTTON, callback_data: `substop:${id}` },
         ])),
     };
+}
+
+export function usageCardText(input: UsageCardInput): string {
+    const lines = [
+        `${icon('money')} <b>उपयोग</b> · ${input.watched} निगरानी · ${input.active} सक्रिय`,
+        `${icon('inbox')} ${input.tokensIn.toLocaleString('en-US')} इनपुट · ${icon('outbox')} ${input.tokensOut.toLocaleString('en-US')} आउटपुट · ${icon('brain')} ${input.reasoning.toLocaleString('en-US')} रीज़निंग`,
+        `${icon('cache')} ${input.cacheRead.toLocaleString('en-US')} कैश रीड · ${input.cacheWrite.toLocaleString('en-US')} कैश राइट`,
+    ];
+    let costLine = `${icon('money')} $${input.cost.toFixed(4)} कुल`;
+    if (input.budgetUsd && input.budgetUsd > 0) {
+        const percent = Math.min(100, Math.round((input.cost / input.budgetUsd) * 100));
+        costLine += ` · बजट $${input.budgetUsd.toFixed(2)} (${percent}%)`;
+    }
+    lines.push(costLine);
+    if (input.engines.length > 0) {
+        lines.push('', '<b>इंजन के अनुसार</b>');
+        for (const engine of input.engines) {
+            lines.push(`• ${escapeHtml(engine.label)}: ${engine.sessions} सत्र · ${formatTokenShort(engine.tokens)} टोकन · $${engine.cost.toFixed(4)}`);
+        }
+    }
+    if (input.sessions.length > 0) {
+        lines.push('', '<b>मुख्य सत्र</b>');
+        for (const session of input.sessions.slice(0, 8)) {
+            lines.push(`• ${escapeHtml(session.title)} (${escapeHtml(session.engine)}): ${formatTokenShort(session.tokens)} टोकन · $${session.cost.toFixed(4)}`);
+        }
+    }
+    lines.push('', 'OpenCode Console कोटा के लिए /limits देखें।');
+    return lines.join('\n');
+}
+
+export function usageBudgetWarning(cost: number, budget: number): string {
+    return `${icon('money')} उपयोग बजट पूरा: $${cost.toFixed(4)} / $${budget.toFixed(2)} (निगरानी सत्र)।`;
+}
+
+export function compactDone(tag: string): string {
+    return `संदर्भ संक्षिप्त हुआ। नया सत्र: <code>${escapeHtml(tag)}</code>`;
 }

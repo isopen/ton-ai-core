@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ModelApiInfo, ModelVariantInfo, QuestionRequest, RadarEvent, UsageLimitsInfo } from '@ton-ai/opencode';
 import { parseTmdEntities, safeHref, codeLangClass, TmdEntity } from '@ton-ai/tmd';
+import { engineDescriptor, normalizeEngineKind } from './engine-registry';
 
 export const TELEGRAM_TEXT_LIMIT = 4096;
 export const RENDER_BUDGET = 3900;
@@ -17,6 +18,7 @@ const LEGACY_TOPIC_ICON_CUSTOM_EMOJI_ID = '5384090987024892581';
 export const OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5309832892262654231';
 export const CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5235579393115438657';
 export const DSEEK_TOPIC_ICON_CUSTOM_EMOJI_ID = OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID;
+export const CODEX_TOPIC_ICON_CUSTOM_EMOJI_ID = '5309744892677727325';
 const LEGACY_CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID = '5899837428797020489';
 export const CLAUDE_TOPIC_EMOJI = '😒';
 const THOUGHT_ARCHIVE_CAP = 3600;
@@ -185,9 +187,13 @@ function topicNamePrefix(engine?: string): string {
 }
 
 export function topicIconCustomEmojiId(engine?: string): string {
-    if (engine === 'claudecode') return CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID;
-    if (engine === 'opencode') return OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID;
-    if (engine === 'dseek') return DSEEK_TOPIC_ICON_CUSTOM_EMOJI_ID;
+    const kind = normalizeEngineKind(engine);
+    if (kind) {
+        const icon = engineDescriptor(kind).topicIcon;
+        if (icon === 'star') return CLAUDE_TOPIC_ICON_CUSTOM_EMOJI_ID;
+        if (icon === 'robot') return OPENCODE_TOPIC_ICON_CUSTOM_EMOJI_ID;
+        if (icon === 'pumpkin') return CODEX_TOPIC_ICON_CUSTOM_EMOJI_ID;
+    }
     return TOPIC_ICON_CUSTOM_EMOJI_ID;
 }
 

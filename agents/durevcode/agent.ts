@@ -7,6 +7,47 @@ import { SSE_RECONCILE_MULTIPLIER, WAKE_DEBOUNCE_MS, pendingWakeDelayMs, session
 import { ENGINE_RESYNC_EVENT } from './engine-sse';
 import { openEngineEventSource, type EngineEventState, type EngineEventSubscription } from './engine-event-source';
 import { CORE_GATED_PERMISSION_NAMES, gatedPermissionRules } from './permission-policy';
+import { createDurevcodeLogger } from './logging';
+import { addUsage, estimateUsageCost, usageOf, usageTokens, type UsageAmounts } from './usage';
+import {
+    stripDirectiveLines,
+    stripEngineHandoff,
+    stripPromptDirectiveEcho,
+    type EngineHandoffApplied,
+    HANDOFF_ENTRY_CHARS,
+    HANDOFF_MAX_CHARS,
+    HANDOFF_MAX_ENTRIES,
+    parseHandoffMessages,
+} from './handoff';
+export { stripEngineHandoff, stripPromptDirectiveEcho, parseHandoffMessages, type EngineHandoffApplied } from './handoff';
+import { doctorBinaryPresent as checkDoctorBinaryPresent, doctorChecks as collectDoctorChecks } from './doctor';
+import {
+    SETTINGS_DEFS,
+    SETTING_GLOBAL_KEYS,
+    langButtons as buildLangButtons,
+    langsCardMarkup as buildLangsCardMarkup,
+    langsCardText as buildLangsCardText,
+    relabelButtons,
+    sanitizeSettings,
+    settingButtons as buildSettingButtons,
+    settingDisplayText,
+    settingsCardMarkup as buildSettingsCardMarkup,
+    settingsCardText as buildSettingsCardText,
+    type SettingDef,
+} from './settings';
+import {
+    ENGINE_KINDS,
+    engineDescriptor,
+    engineModelFamily,
+    enginePluginName,
+    isEngineKind,
+    isEngineProvider,
+    normalizeEngineKind,
+    normalizeEngineProvider,
+    type DurevengineKind,
+    type DurevengineProvider,
+} from './engine-registry';
+export type { DurevengineKind, DurevengineProvider } from './engine-registry';
 import {
     backoffGateError,
     errorText,
@@ -66,6 +107,8 @@ import { ClaudeCodePlugin } from '@ton-ai/claudecode';
 import type { ClaudeCodeConfig } from '@ton-ai/claudecode';
 import { DseekPlugin } from '@ton-ai/dseek';
 import type { DseekConfig } from '@ton-ai/dseek';
+import { CodexPlugin, normalizeCodexEffort } from '@ton-ai/codex';
+import type { CodexConfig } from '@ton-ai/codex';
 import { GigaChatPlugin, GIGACHAT_DEFAULT_MODEL } from '@ton-ai/gigachat';
 import type { GigaChatConfig } from '@ton-ai/gigachat';
 import { CloudRuPlugin, CLOUDRU_DEFAULT_MODEL } from '@ton-ai/cloudru';
@@ -156,73 +199,6 @@ export function botLangOf(): string {
     return langCode;
 }
 
-const LANG_DIRECTIVES: string[] = [enPack, ruPack, zhPack, hiPack].map((pack) => pack.promptLangDirective());
-const HANDOFF_BLOCK_RE = /\n?\[durevcode-handoff[^\]]*\]\n[\s\S]*?\n\[\/durevcode-handoff\]\n?/g;
-const HANDOFF_MAX_CHARS = 6000;
-const HANDOFF_MAX_ENTRIES = 40;
-const HANDOFF_ENTRY_CHARS = 500;
-
-export function stripEngineHandoff(text: string): string {
-    return text.replace(HANDOFF_BLOCK_RE, '').trim();
-}
-
-export interface EngineHandoffApplied {
-    from: DurevengineKind;
-    chars: number;
-    at: number;
-}
-
-export function parseHandoffMessages(text: string): Array<{ role: 'user' | 'assistant'; content: string }> {
-    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-    for (const rawLine of String(text || '').split('\n')) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        const separator = line.indexOf(': ');
-        const label = separator > 0 ? line.slice(0, separator) : '';
-        const body = separator > 0 ? line.slice(separator + 2).trim() : line;
-        if (!body) continue;
-        if (label === 'User') {
-            messages.push({ role: 'user', content: body });
-        } else if (label === 'Assistant') {
-            messages.push({ role: 'assistant', content: body });
-        } else if (label === 'Tool' || label === 'Files') {
-            const last = messages[messages.length - 1];
-            if (last && last.role === 'assistant') last.content = `${last.content}\n${label}: ${body}`.slice(0, 4000);
-            else messages.push({ role: 'assistant', content: `${label}: ${body}` });
-        }
-    }
-    return messages.slice(-HANDOFF_MAX_ENTRIES);
-}
-
-export function stripPromptDirectiveEcho(text: string): string {
-    let out = text.trimEnd().replace(/\n\n\[(?:durevcode:)?[0-9a-f]{16}\]$/, '');
-    for (const directive of LANG_DIRECTIVES) {
-        const suffix = `\n\n[${directive}]`;
-        if (out.endsWith(suffix)) out = out.slice(0, out.length - suffix.length).trimEnd();
-        const prefix = `[${directive}]\n\n`;
-        if (out.startsWith(prefix)) out = out.slice(prefix.length);
-    }
-    return out;
-}
-
-function stripDirectiveLines(text: string): string {
-    let out = text;
-    for (const directive of LANG_DIRECTIVES) {
-        const line = `[${directive}]`;
-        if (!out.includes(line)) continue;
-        out = out
-            .replaceAll(`\n\n${line}\n\n`, '\n\n')
-            .replaceAll(`\n\n${line}`, '')
-            .replaceAll(`${line}\n\n`, '')
-            .replaceAll(`\n${line}\n`, '\n')
-            .replaceAll(`\n${line}`, '')
-            .replaceAll(`${line}\n`, '');
-    }
-    if (/^\[durevcode:[0-9a-f]{16}\]$/.test(out.trim())) return '';
-    out = out.replace(/\s*\n\[durevcode:[0-9a-f]{16}\]\s*$/, '');
-    return out;
-}
-
 export const sessionTagOf = (sessionId: string): string => en.sessionTagOf(sessionId);
 export const explainModelError = (text: string, engine: DurevengineKind = 'opencode'): string => en.explainModelError(text, engine);
 export const modelErrorNotice = (text: string, engine: DurevengineKind = 'opencode'): string => en.modelErrorNotice(text, engine);
@@ -232,6 +208,7 @@ export const PLUGIN_NAMES = {
     OPENCODE: 'opencode',
     CLAUDECODE: 'claudecode',
     DSEEK: 'dseek',
+    CODEX: 'codex',
     DUREVENGINE: 'durevcode',
     MODELSDEV: 'modelsdev',
     GIGACHAT: 'gigachat',
@@ -239,31 +216,6 @@ export const PLUGIN_NAMES = {
     HUGGINGFACE: 'huggingface',
     WHISPER: 'whisper',
 } as const;
-
-export type DurevengineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek';
-
-export type DurevengineProvider = 'cloudru' | 'gigachat' | 'huggingface' | 'modelsdev';
-
-function isEngineKind(value: unknown): value is DurevengineKind {
-    return value === 'durevengine' || value === 'opencode' || value === 'claudecode' || value === 'dseek';
-}
-
-function normalizeEngineKind(value: unknown): DurevengineKind | undefined {
-    if (isEngineKind(value)) return value;
-    if (value === 'durevcode') return 'durevengine';
-    if (value === 'claude' || value === 'claude-code') return 'claudecode';
-    if (value === 'dseek' || value === 'dsh' || value === 'deepseek' || value === 'deepseek-harness' || value === 'deepseekharness') return 'dseek';
-    return undefined;
-}
-
-function isEngineProvider(value: unknown): value is DurevengineProvider {
-    return value === 'cloudru' || value === 'gigachat' || value === 'huggingface' || value === 'modelsdev';
-}
-
-function normalizeEngineProvider(value: unknown): DurevengineProvider | undefined {
-    if (value === 'opencode') return 'modelsdev';
-    return isEngineProvider(value) ? value : undefined;
-}
 
 function variantForModel(model: ModelApiInfo, current: string): string {
     const available = modelVariantIds(model);
@@ -290,6 +242,7 @@ const THINKING_TYPE_SPEED_CPS = 16;
 const THINKING_TYPE_STEP_HEADROOM = 1.15;
 const THINKING_CATCHUP_CHARS = 800;
 const SLOW_TICK_MS = 3000;
+const SLOW_TICK_NOTICE_MS = 10 * 60 * 1000;
 const SESSION_TICK_TIMEOUT_MS = 120000;
 const WORKING_RECENCY_MS = 15000;
 const PROMPT_LAND_GRACE_MS = 90000;
@@ -396,7 +349,6 @@ const TOPIC_PROBE_MS = 5 * 60 * 1000;
 const TOPIC_CLOSED_WARN_MS = 30 * 60 * 1000;
 const TOPIC_GONE_STRIKES = 2;
 const DIRECTORY_NOTICE_MS = 30 * 60 * 1000;
-const PICK_SKIP_NOTICE_MS = 10 * 60 * 1000;
 const EVENT_READ_LIMIT = 500;
 const CONTEXT_LIMIT_RETRY_MS = 5 * 60 * 1000;
 const DOC_MAX_BYTES = 512 * 1024;
@@ -424,57 +376,6 @@ const VOICE_PERM_ALLOW = ['да', 'yes', 'ок', 'окей', 'хорошо', 'д
 const VOICE_PERM_DENY = ['нет', 'no', 'запрети', 'отмена', 'отменя'];
 const VOICE_CONTINUE_ROOTS = ['продолж'];
 
-interface SettingDef {
-    key: string;
-    bool?: boolean;
-    values?: string[];
-}
-
-const LANG_SETTING_DEFS: SettingDef[] = [
-    { key: 'lang', values: ['en', 'ru', 'zh', 'hi'] },
-    { key: 'chatLang', values: ['bot', 'en', 'ru', 'zh', 'hi'] },
-];
-
-const SETTINGS_DEFS: SettingDef[] = [
-    ...LANG_SETTING_DEFS,
-    { key: 'watchOnly', bool: true },
-    { key: 'leadMention', bool: true },
-    { key: 'quoteReplies', bool: true },
-    { key: 'autoFinish', bool: true },
-    { key: 'finishNotices', bool: true },
-    { key: 'answerFanout', bool: true },
-    { key: 'subagentUsers', bool: true },
-    { key: 'newTopics', bool: true },
-    { key: 'voice', bool: true },
-    { key: 'voiceLang', values: ['auto', 'ru', 'en'] },
-    { key: 'voiceServer', bool: true },
-    { key: 'voiceThreads', values: ['4', '8', '12', '16'] },
-    { key: 'twoColumns', bool: true },
-];
-
-const SETTING_GLOBAL_KEYS: ReadonlySet<string> = new Set(['lang', 'voiceServer', 'voiceThreads', 'newTopics']);
-
-const LANGUAGE_SETTING_KEYS: ReadonlySet<string> = new Set(LANG_SETTING_DEFS.map((def) => def.key));
-
-function sanitizeSettings(raw: Record<string, unknown>): Record<string, boolean | number | string> {
-    const merged: Record<string, unknown> = { ...raw };
-    if (merged.watchOnly === undefined && typeof merged.plainMode === 'boolean') {
-        merged.watchOnly = merged.plainMode;
-    }
-    const clean: Record<string, boolean | number | string> = {};
-    for (const def of SETTINGS_DEFS) {
-        const value = merged[def.key];
-        if (def.bool && typeof value === 'boolean') {
-            clean[def.key] = value;
-            continue;
-        }
-        if (def.values) {
-            const text = String(value);
-            if (def.values.includes(text)) clean[def.key] = text;
-        }
-    }
-    return clean;
-}
 const INBOX_DIR = 'tmp/.durevcode-inbox';
 const INBOX_MAX_FILES = 200;
 const INBOX_MAX_BYTES = 512 * 1024 * 1024;
@@ -617,7 +518,6 @@ export interface PersistedSession {
     promptQueueAt?: number[];
     promptQueueKeys?: string[];
     promptLane?: Array<{ replyTo: number | null; mention: string; uid?: number; chatId?: number }>;
-    confirming?: { messageId: string; text: string; since: number; notified: boolean; lane?: PromptAttribution; key?: string; at?: number };
     questMsgs?: Array<{ msgId: number; reqId: string; questions?: string[]; pollId?: string; pollLabels?: string[]; finToken?: string; pollMultiple?: boolean; authorUid?: number; votersTracked?: boolean; voters?: Array<[number, number[]]>; votes?: number[] }>;
     handoff?: string;
     handoffFrom?: DurevengineKind;
@@ -685,6 +585,7 @@ export interface DurevcodeWatchConfig {
     watchOnly?: boolean;
     twoColumns?: boolean;
     textCommands?: boolean;
+    dailyBudgetUsd?: number;
 }
 
 export interface DurevcodeWhisperConfig {
@@ -707,6 +608,7 @@ export interface DurevcodeConfig extends AgentConfig {
     opencode: OpencodeConfig;
     claudecode?: ClaudeCodeConfig;
     dseek?: DseekConfig;
+    codex?: CodexConfig;
     durevcode: DurevcodeWatchConfig;
     whisper?: DurevcodeWhisperConfig;
     engine?: DurevengineKind;
@@ -829,6 +731,10 @@ interface WatchedSession {
     lastTypingAt: number;
     contextLimit: number | null;
     snapshot: ContextSnapshot | null;
+    usageIn?: number;
+    usageOut?: number;
+    usageReasoning?: number;
+    usageStepCost?: number;
     limitChecked: boolean;
     limitRetryAt: number;
     pending: RadarEvent[];
@@ -865,7 +771,10 @@ interface WatchedSession {
     thinkingMessageId: number | null;
     modelCardMessageId: number | null;
     modelProviderFilter?: string | null;
+    modelCardQuery?: string;
     modelCardPage?: number;
+    permSeenAt?: Record<string, number>;
+    permReminded?: Set<string>;
     engineMenuPage?: number;
     thinkingText: string;
     thinkingRendered: string;
@@ -975,6 +884,9 @@ interface TelegramOriginals {
 
 export class DurevcodeAgent extends BaseAgent {
     public readonly config: DurevcodeConfig;
+    private readonly log = createDurevcodeLogger({ scope: 'agent' });
+    private budgetWarnedDay = '';
+    private modelPresets: Record<string, Record<string, { model: string; buildMode: boolean; agent?: string }>> = {};
 
     private watched = new Map<string, WatchedSession>();
     private persisted: Record<string, PersistedSession> = {};
@@ -1058,6 +970,7 @@ export class DurevcodeAgent extends BaseAgent {
     private laneStamps = new Map<string, RuntimeStampInfo>();
     private messageStamps = new Map<string, RuntimeStampInfo>();
     private pickSkipNoticedAt = new Map<string, number>();
+    private slowTickNoticedAt = new Map<string, number>();
     private engineProvider: ChatProvider | null = null;
     private engineSwitchedAt = 0;
     private engineReplayFloorAt = 0;
@@ -1164,49 +1077,51 @@ export class DurevcodeAgent extends BaseAgent {
             this.config.durevcode.botChatId = undefined;
         }
         if (this.config.durevcode.botChatId !== undefined) {
-            console.log(
+            this.log.info(
                 `Durevcode second chat lane enabled: bot chat ${this.config.durevcode.botChatId} runs its own plain lane ` +
                     `next to chat ${this.config.durevcode.chatId}.`,
             );
         }
         if (this.config.durevcode.forumEnabled === false) {
             this.plainChatMode = true;
-            console.log(
+            this.log.info(
                 `Durevcode plain lane forced: forum topics are off (chat ${this.config.durevcode.chatId}).`,
             );
         }
     }
 
     protected async onInitialize(): Promise<void> {
-        console.log('Initializing durevcode agent...');
+        this.log.info('Initializing durevcode agent...');
         await this.registerPlugin(new DurevcodePlugin());
-        console.log('durevengine plugin registered');
+        this.log.info('durevengine plugin registered');
         const opencode = new OpencodePlugin();
         await this.registerPlugin(opencode);
-        console.log('opencode plugin registered');
+        this.log.info('opencode plugin registered');
         await this.registerPlugin(new ClaudeCodePlugin(opencode));
-        console.log('claudecode plugin registered');
+        this.log.info('claudecode plugin registered');
         await this.registerPlugin(new DseekPlugin(opencode));
-        console.log('dseek plugin registered');
+        this.log.info('dseek plugin registered');
+        await this.registerPlugin(new CodexPlugin(opencode));
+        this.log.info('codex plugin registered');
         await this.registerPlugin(new ModelsDevPlugin());
-        console.log('modelsdev plugin registered');
+        this.log.info('modelsdev plugin registered');
         if (this.cloudruConfig().apiKey) {
             await this.registerPlugin(new CloudRuPlugin());
-            console.log('cloudru provider plugin registered');
+            this.log.info('cloudru provider plugin registered');
         }
         if (this.gigachatConfig().apiKey) {
             await this.registerPlugin(new GigaChatPlugin());
-            console.log('gigachat provider plugin registered');
+            this.log.info('gigachat provider plugin registered');
         }
         await this.registerPlugin(new HuggingFacePlugin());
-        console.log('huggingface provider plugin registered');
+        this.log.info('huggingface provider plugin registered');
         await this.registerPlugin(new TelegramBotPlugin());
-        console.log('Telegram plugin registered');
+        this.log.info('Telegram plugin registered');
         const telegram = this.getPlugin<TelegramBotPlugin>(PLUGIN_NAMES.TELEGRAM);
         if (telegram) this.decorateTelegram(telegram);
         if (this.config.whisper?.enabled === true) {
             await this.registerPlugin(new WhisperPlugin());
-            console.log('whisper plugin registered');
+            this.log.info('whisper plugin registered');
         }
     }
 
@@ -1321,6 +1236,9 @@ export class DurevcodeAgent extends BaseAgent {
             timeoutMs: configured.timeoutMs
                 ?? this.config.engineTimeoutMs
                 ?? this.numericEnv('DUREVCODE_CLAUDECODE_TIMEOUT_MS', 300000, 1000, 1800000),
+            ...(configured.maxTimeoutMs || process.env.DUREVCODE_CLAUDECODE_MAX_TIMEOUT_MS
+                ? { maxTimeoutMs: configured.maxTimeoutMs ?? this.numericEnv('DUREVCODE_CLAUDECODE_MAX_TIMEOUT_MS', 1800000, 100, 86400000) }
+                : {}),
             maxTurns: configured.maxTurns
                 ?? this.numericEnv('DUREVCODE_CLAUDECODE_MAX_TURNS', 30, 1, 200),
             statePath: configured.statePath
@@ -1357,6 +1275,9 @@ export class DurevcodeAgent extends BaseAgent {
             timeoutMs: configured.timeoutMs
                 ?? this.config.engineTimeoutMs
                 ?? this.numericEnv('DUREVCODE_DSEEK_TIMEOUT_MS', 300000, 100, 1800000),
+            ...(configured.maxTimeoutMs || process.env.DUREVCODE_DSEEK_MAX_TIMEOUT_MS
+                ? { maxTimeoutMs: configured.maxTimeoutMs ?? this.numericEnv('DUREVCODE_DSEEK_MAX_TIMEOUT_MS', 1800000, 100, 86400000) }
+                : {}),
             permissionTimeoutMs: configured.permissionTimeoutMs
                 ?? this.numericEnv('DUREVCODE_DSEEK_PERMISSION_TIMEOUT_MS', 300000, 100, 1800000),
             ...(Number.isFinite(Number(rawMaxTokens)) && Number(rawMaxTokens) > 0
@@ -1371,6 +1292,56 @@ export class DurevcodeAgent extends BaseAgent {
             ...(configured.dshHome || process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME
                 ? { dshHome: configured.dshHome || process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME }
                 : {}),
+            secretGuard: configured.secretGuard ?? (process.env.DUREVCODE_DSEEK_SECRET_GUARD !== '0'),
+            watchExternal: configured.watchExternal ?? (process.env.DUREVCODE_DSEEK_WATCH !== '0'),
+            watchRoot: configured.watchRoot || process.env.DUREVCODE_DIR || process.cwd(),
+            ...(configured.sessionsDir || process.env.DUREVCODE_DSEEK_SESSIONS_DIR
+                ? { sessionsDir: configured.sessionsDir || process.env.DUREVCODE_DSEEK_SESSIONS_DIR }
+                : {}),
+            watchPollMs: configured.watchPollMs ?? this.numericEnv('DUREVCODE_DSEEK_WATCH_POLL_MS', 1000, 250, 60000),
+            watchAll: configured.watchAll ?? (process.env.DUREVCODE_DSEEK_WATCH_ALL === '1'),
+            watchBackfillMinutes: configured.watchBackfillMinutes
+                ?? this.numericEnv('DUREVCODE_DSEEK_WATCH_BACKFILL_MIN', 0, 0, 43200),
+        };
+    }
+
+    private codexConfig(): CodexConfig {
+        const configured: Partial<CodexConfig> = this.config.codex || {};
+        return {
+            ...configured,
+            binPath: configured.binPath || process.env.DUREVCODE_CODEX_BIN || 'codex',
+            model: configured.model || process.env.DUREVCODE_CODEX_MODEL || 'opencode-go/gpt-6-luna',
+            effort: normalizeCodexEffort(configured.effort || process.env.DUREVCODE_CODEX_EFFORT),
+            permissionMode: configured.permissionMode
+                || (process.env.DUREVCODE_CODEX_PERMISSION_MODE as CodexConfig['permissionMode'])
+                || 'workspace-write',
+            timeoutMs: configured.timeoutMs
+                ?? this.numericEnv('DUREVCODE_CODEX_TIMEOUT_MS', 300000, 100, 1800000),
+            ...(configured.maxTimeoutMs || process.env.DUREVCODE_CODEX_MAX_TIMEOUT_MS
+                ? { maxTimeoutMs: configured.maxTimeoutMs ?? this.numericEnv('DUREVCODE_CODEX_MAX_TIMEOUT_MS', 1800000, 100, 86400000) }
+                : {}),
+            secretGuard: configured.secretGuard ?? (process.env.DUREVCODE_CODEX_SECRET_GUARD !== '0'),
+            approvalBridge: configured.approvalBridge ?? (process.env.DUREVCODE_CODEX_APPROVAL_BRIDGE !== '0'),
+            permissionTimeoutMs: configured.permissionTimeoutMs
+                ?? this.numericEnv('DUREVCODE_CODEX_PERMISSION_TIMEOUT_MS', 300000, 100, 1800000),
+            statePath: configured.statePath
+                || process.env.DUREVCODE_CODEX_STATE_PATH
+                || join(homedir(), '.local', 'share', 'durevcode', 'codex.json'),
+            eventDir: configured.eventDir
+                || process.env.DUREVCODE_CODEX_EVENT_DIR
+                || join(homedir(), '.local', 'share', 'durevcode', 'codex-events'),
+            ...(configured.codexHome || process.env.DUREVCODE_CODEX_HOME || process.env.CODEX_HOME
+                ? { codexHome: configured.codexHome || process.env.DUREVCODE_CODEX_HOME || process.env.CODEX_HOME }
+                : {}),
+            watchExternal: configured.watchExternal ?? (process.env.DUREVCODE_CODEX_WATCH !== '0'),
+            watchRoot: configured.watchRoot || process.env.DUREVCODE_DIR || process.cwd(),
+            ...(configured.sessionsDir || process.env.DUREVCODE_CODEX_SESSIONS_DIR
+                ? { sessionsDir: configured.sessionsDir || process.env.DUREVCODE_CODEX_SESSIONS_DIR }
+                : {}),
+            watchPollMs: configured.watchPollMs ?? this.numericEnv('DUREVCODE_CODEX_WATCH_POLL_MS', 1000, 250, 60000),
+            watchAll: configured.watchAll ?? (process.env.DUREVCODE_CODEX_WATCH_ALL === '1'),
+            watchBackfillMinutes: configured.watchBackfillMinutes
+                ?? this.numericEnv('DUREVCODE_CODEX_WATCH_BACKFILL_MIN', 0, 0, 43200),
         };
     }
 
@@ -1402,12 +1373,16 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private perTopicEngineKinds(): DurevengineKind[] {
-        return ['durevengine', 'opencode', 'claudecode', 'dseek'];
+        return [...ENGINE_KINDS];
     }
 
     private engineKindOf(state?: Pick<WatchedSession, 'engine'> | null): DurevengineKind {
         if (this.perTopicEngineEnabled() && state?.engine) return state.engine;
         return this.activeEngine;
+    }
+
+    private sessionLog(sessionId: string, engine?: DurevengineKind) {
+        return this.log.child({ sessionId, engine: engine ?? this.activeEngine });
     }
 
     private engineProviderOf(state?: Pick<WatchedSession, 'engine' | 'engineProvider'> | null): DurevengineProvider {
@@ -1417,13 +1392,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private engineForKind(kind: DurevengineKind): OpencodePlugin {
-        const name = kind === 'durevengine'
-            ? PLUGIN_NAMES.DUREVENGINE
-            : kind === 'claudecode'
-                ? PLUGIN_NAMES.CLAUDECODE
-                : kind === 'dseek'
-                    ? PLUGIN_NAMES.DSEEK
-                    : PLUGIN_NAMES.OPENCODE;
+        const name = enginePluginName(kind);
         const plugin = this.getPlugin<OpencodePlugin>(name);
         if (!plugin) throw new Error(`${kind} engine plugin is not available`);
         this.enginePluginKeys.set(plugin as object, this.engineKeyOf(kind, this.activeProvider));
@@ -1459,18 +1428,11 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private isAccessEngine(kind: DurevengineKind = this.activeEngine): boolean {
-        return kind === 'opencode' || kind === 'claudecode' || kind === 'dseek';
+        return engineDescriptor(kind).accessEngine !== null;
     }
 
     private isEngineActive(kind: DurevengineKind = this.activeEngine): boolean {
-        const name = kind === 'durevengine'
-            ? PLUGIN_NAMES.DUREVENGINE
-            : kind === 'claudecode'
-                ? PLUGIN_NAMES.CLAUDECODE
-                : kind === 'dseek'
-                    ? PLUGIN_NAMES.DSEEK
-                    : PLUGIN_NAMES.OPENCODE;
-        return this.isPluginActive(name);
+        return this.isPluginActive(enginePluginName(kind));
     }
 
     private loadEngineSelection(): void {
@@ -1592,11 +1554,9 @@ export class DurevcodeAgent extends BaseAgent {
         if (available.length === 0) return '';
         if (current && available.includes(current)) return current;
         const label = `${model.id} ${model.name ?? ''}`.toLowerCase();
-        const wanted = kind === 'claudecode' || label.includes('claude')
-            ? 'low'
-            : label.includes('deepseek')
-                ? 'max'
-                : '';
+        const wanted = (kind === 'codex' ? this.codexConfig().effort.toLowerCase() : '')
+            || engineDescriptor(kind).preferredVariant
+            || (label.includes('claude') ? 'low' : label.includes('deepseek') ? 'max' : '');
         if (!wanted) return '';
         return available.find((id) => id.toLowerCase() === wanted)
             ?? available.find((id) => id.toLowerCase().includes(wanted))
@@ -1637,6 +1597,53 @@ export class DurevcodeAgent extends BaseAgent {
             `${model.id} ${model.name ?? ''}`.toLowerCase().includes(target)) ?? null;
     }
 
+    private codexModelTarget(raw: string): { id: string; providerID: string; variant: string } | null {
+        const value = String(raw || '').trim();
+        if (!value) return null;
+        const ref = modelRef(value);
+        if (!ref.id) return null;
+        let id = ref.id;
+        let providerID = '';
+        let variant = ref.variant;
+        try {
+            const parsed: unknown = JSON.parse(value);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                const record = parsed as Record<string, unknown>;
+                if (typeof record.providerID === 'string') providerID = record.providerID.trim();
+                if (!variant && typeof record.variant === 'string') variant = record.variant.trim();
+            }
+        } catch {
+        }
+        if (!providerID) {
+            const slash = id.lastIndexOf('/');
+            if (slash > 0) {
+                providerID = id.slice(0, slash);
+                id = id.slice(slash + 1);
+            }
+        }
+        if (!id) return null;
+        return { id, providerID, variant };
+    }
+
+    private configuredCodexModel(models: ReadonlyArray<ModelApiInfo>): { model: ModelApiInfo; variant: string } | null {
+        if (models.length === 0) return null;
+        const target = this.codexModelTarget(this.codexConfig().model);
+        if (!target) return null;
+        const bare = (id: string): string => (id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id);
+        const wantedId = bare(target.id).toLowerCase();
+        const wantedProvider = target.providerID.toLowerCase();
+        const match = models.find((model) => {
+            const id = bare(String(model.id || '')).toLowerCase();
+            const provider = String(model.providerID || '').toLowerCase();
+            return id === wantedId && (!wantedProvider || provider === wantedProvider);
+        }) ?? models.find((model) => {
+            const label = `${model.id} ${model.name ?? ''}`.toLowerCase();
+            const provider = String(model.providerID || '').toLowerCase();
+            return label.includes(wantedId) && (!wantedProvider || provider === wantedProvider);
+        }) ?? models.find((model) => bare(String(model.id || '')).toLowerCase() === wantedId);
+        return match ? { model: match, variant: target.variant } : null;
+    }
+
     private defaultAccessCategory(
         kind: DurevengineKind,
         provider: DurevengineProvider,
@@ -1668,12 +1675,12 @@ export class DurevcodeAgent extends BaseAgent {
         const find = (pool: ModelApiInfo[], needle: string): ModelApiInfo | undefined =>
             pool.find((model) => model.id === needle)
             ?? pool.find((model) => text(model).includes(needle));
-        const ref = (model: ModelApiInfo | undefined): { id: string; providerID: string; variant?: string } | null => {
+        const ref = (model: ModelApiInfo | undefined, currentVariant = ''): { id: string; providerID: string; variant?: string } | null => {
             if (!model) return null;
             const providerID = String(model.providerID);
             const prefix = `${providerID}/`;
             const id = providerID && model.id.startsWith(prefix) ? model.id.slice(prefix.length) : model.id;
-            const variant = this.preferredModelVariant(kind, model);
+            const variant = this.preferredModelVariant(kind, model, currentVariant);
             return { id, providerID, ...(variant ? { variant } : {}) };
         };
         const configured = this.configuredDefaultModel(category, usable);
@@ -1688,7 +1695,8 @@ export class DurevcodeAgent extends BaseAgent {
             if (paid.length > 0) return ref(paid[0]);
             if (api.length > 0) return ref(api[0]);
         }
-        if (kind === 'claudecode') {
+        const family = engineModelFamily(kind, provider);
+        if (family === 'claude') {
             const exact = find(go, 'claude-haiku-5-5') ?? find(usable, 'claude-haiku-5-5');
             const haiku = go.find((model) => text(model).includes('haiku'))
                 ?? usable.find((model) => text(model).includes('haiku'));
@@ -1696,7 +1704,7 @@ export class DurevcodeAgent extends BaseAgent {
                 ?? usable.find((model) => text(model).includes('claude'));
             return ref(exact ?? haiku ?? claude ?? go[0] ?? usable[0]);
         }
-        if (kind === 'dseek') {
+        if (family === 'deepseek') {
             const flash1017 = go.find((model) => {
                 const label = text(model);
                 return label.includes('deepseek') && label.includes('v4.1') && label.includes('flash') && label.includes('1017');
@@ -1708,17 +1716,17 @@ export class DurevcodeAgent extends BaseAgent {
                 ?? usable.find((model) => text(model).includes('deepseek'));
             return ref(exact ?? deepseek ?? go[0] ?? usable[0]);
         }
-        if (kind === 'opencode' || (kind === 'durevengine' && provider === 'modelsdev')) {
-            const flash1017 = go.find((model) => {
-                const label = text(model);
-                return label.includes('deepseek') && label.includes('v4.1') && label.includes('flash') && label.includes('1017');
-            });
-            const exact = flash1017
-                ?? find(go, 'deepseek-v4.1-flash')
-                ?? find(usable, 'deepseek-v4.1-flash');
-            const deepseek = go.find((model) => text(model).includes('deepseek'))
-                ?? usable.find((model) => text(model).includes('deepseek'));
-            return ref(exact ?? deepseek ?? go[0] ?? usable[0]);
+        if (family === 'codex') {
+            const configuredCodex = this.configuredCodexModel(usable);
+            if (configuredCodex) return ref(configuredCodex.model, configuredCodex.variant);
+            const luna = (model: ModelApiInfo): boolean => /gpt[-_/\s]?6[-_/\s]?luna/i.test(text(model));
+            const exact = go.find(luna)
+                ?? usable.find(luna)
+                ?? find(go, 'gpt-6-luna')
+                ?? find(usable, 'gpt-6-luna');
+            const gpt = go.find((model) => /gpt|codex/i.test(text(model)))
+                ?? usable.find((model) => /gpt|codex/i.test(text(model)));
+            return ref(exact ?? gpt ?? go[0] ?? usable[0]);
         }
         return ref(usable.find((model) => model.providerID === provider) ?? usable[0]);
     }
@@ -1735,7 +1743,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached(engine);
         } catch (error) {
-            console.debug(`Durevcode engine default catalog skipped (engine=${kind}):`, errorText(error));
+            this.log.debug(`Durevcode engine default catalog skipped (engine=${kind}):`, errorText(error));
             return null;
         }
         if (kind === 'durevengine') models = this.normalizeCatalogModels(models);
@@ -1754,7 +1762,7 @@ export class DurevcodeAgent extends BaseAgent {
             const ok = await engine.setModel(row.id, picked);
             if (!ok) return null;
         } catch (error) {
-            console.debug(`Durevcode engine default model skipped (engine=${kind} session=${row.id}):`, errorText(error));
+            this.log.debug(`Durevcode engine default model skipped (engine=${kind} session=${row.id}):`, errorText(error));
             return null;
         }
         this.stampModelByEngine.set(kind, picked.id);
@@ -1771,7 +1779,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached(target);
         } catch (error) {
-            console.debug('Durevcode engine model catalog failed:', errorText(error));
+            this.log.debug('Durevcode engine model catalog failed:', errorText(error));
             return;
         }
         models = this.normalizeCatalogModels(models);
@@ -1793,7 +1801,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 await target.setModel(id, JSON.parse(next) as { id: string; providerID: string; variant?: string });
             } catch (error) {
-                console.debug(`Durevcode engine model apply skipped (session=${id}): ${errorText(error)}`);
+                this.log.debug(`Durevcode engine model apply skipped (session=${id}): ${errorText(error)}`);
             }
         }
     }
@@ -1823,12 +1831,7 @@ export class DurevcodeAgent extends BaseAgent {
     private requestedEngineFromText(text: string): DurevengineKind | null {
         const match = /^\/(?:engine|eng)(?:@[A-Za-z0-9_]+)?\s+([^\s]+)/i.exec(String(text || '').trim());
         if (!match) return null;
-        const raw = match[1].trim().toLowerCase();
-        if (raw === 'durevengine' || raw === 'durevcode') return 'durevengine';
-        if (raw === 'opencode') return 'opencode';
-        if (raw === 'claudecode' || raw === 'claude' || raw === 'claude-code') return 'claudecode';
-        if (raw === 'dseek' || raw === 'dsh' || raw === 'deepseek' || raw === 'deepseek-harness' || raw === 'deepseekharness') return 'dseek';
-        return null;
+        return normalizeEngineKind(match[1]) ?? null;
     }
 
     private providerForKind(kind: DurevengineKind): DurevengineProvider | null {
@@ -1857,7 +1860,7 @@ export class DurevcodeAgent extends BaseAgent {
             watched.pinnedThreadId = null;
         }
         if (first) {
-            console.warn(
+            this.log.warn(
                 `Durevcode topic ${threadId} is gone for session ${sessionId}; attach is paused for ` +
                     `${Math.round(MISSING_TOPIC_BACKOFF_MS / 60_000)} min. No replacement topic was created.`,
             );
@@ -1897,7 +1900,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             return await this.listSessionsOnce(source, limit);
         } catch (error) {
-            console.debug('Durevcode engine session list failed:', errorText(error));
+            this.log.debug('Durevcode engine session list failed:', errorText(error));
             return [];
         }
     }
@@ -1961,7 +1964,7 @@ export class DurevcodeAgent extends BaseAgent {
                     Math.max(AUTO_PICK_WINDOW_MIN, max * AUTO_PICK_WINDOW_MULT),
                 );
             } catch (error) {
-                console.debug('Durevcode engine session carry-over list failed:', errorText(error));
+                this.log.debug('Durevcode engine session carry-over list failed:', errorText(error));
             }
         }
         const byId = new Map(latest.map((row) => [row.id, row]));
@@ -1979,7 +1982,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const row = await source.getSession(id);
                 if (row && !isSubagentSession(row) && !this.managedSubagents.has(row.id)) rows.push(row);
             } catch (error) {
-                console.debug(`Durevcode engine carry-over skipped session ${id}: ${errorText(error)}`);
+                this.log.debug(`Durevcode engine carry-over skipped session ${id}: ${errorText(error)}`);
             }
         }
         return rows;
@@ -1998,9 +2001,9 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 const imported = target.importSessions(rows);
                 importedAll = imported === rows.length;
-                if (imported > 0) console.log(`Durevcode carried ${imported} session(s) into the active engine.`);
+                if (imported > 0) this.log.info(`Durevcode carried ${imported} session(s) into the active engine.`);
             } catch (error) {
-                console.warn(`Durevcode engine session import failed: ${errorText(error)}`);
+                this.log.warn(`Durevcode engine session import failed: ${errorText(error)}`);
             }
         }
         const knownIds = listed && listed.length > 0 ? new Set(listed.map((row) => row.id)) : null;
@@ -2044,7 +2047,7 @@ export class DurevcodeAgent extends BaseAgent {
                 );
                 ids = new Set(rows.map((row) => row.id));
             } catch (error) {
-                console.debug('Durevcode engine rekey session list failed:', errorText(error));
+                this.log.debug('Durevcode engine rekey session list failed:', errorText(error));
             }
         }
         let changed = false;
@@ -2077,7 +2080,6 @@ export class DurevcodeAgent extends BaseAgent {
         delete entry.delivered;
         delete entry.partials;
         delete entry.promptAt;
-        delete entry.confirming;
         if (!entry.engineKey) entry.engineKey = previousEngineKey;
     }
 
@@ -2170,12 +2172,13 @@ export class DurevcodeAgent extends BaseAgent {
         await this.activatePlugin(PLUGIN_NAMES.OPENCODE, this.config.opencode);
         await this.activatePlugin(PLUGIN_NAMES.CLAUDECODE, this.claudeCodeConfig());
         await this.activatePlugin(PLUGIN_NAMES.DSEEK, this.dseekConfig());
+        await this.activatePlugin(PLUGIN_NAMES.CODEX, this.codexConfig());
         for (const kind of this.readyProviderKinds()) {
             try {
                 const provider = await this.buildEngineProvider(kind);
                 if (provider) this.engineProviders.set(kind, provider);
             } catch (error) {
-                console.debug(`Durevcode provider ${kind} initialization failed:`, errorText(error));
+                this.log.debug(`Durevcode provider ${kind} initialization failed:`, errorText(error));
             }
         }
         if (!this.engineProviders.has(this.activeProvider)) {
@@ -2189,13 +2192,13 @@ export class DurevcodeAgent extends BaseAgent {
 
     private async prefetchEngineSessionLists(): Promise<void> {
         const window = Math.max(AUTO_PICK_WINDOW_MIN, (this.config.durevcode.maxSessions ?? 0) * AUTO_PICK_WINDOW_MULT);
-        for (const name of [PLUGIN_NAMES.OPENCODE, PLUGIN_NAMES.CLAUDECODE, PLUGIN_NAMES.DSEEK, PLUGIN_NAMES.DUREVENGINE]) {
+        for (const name of [PLUGIN_NAMES.OPENCODE, PLUGIN_NAMES.CLAUDECODE, PLUGIN_NAMES.DSEEK, PLUGIN_NAMES.CODEX, PLUGIN_NAMES.DUREVENGINE]) {
             const plugin = this.getPlugin<OpencodePlugin>(name);
             if (!plugin) continue;
             try {
                 await this.listSessionsOnce(plugin, window);
             } catch (error) {
-                console.debug(`Durevcode ${name} session list prefetch failed:`, errorText(error));
+                this.log.debug(`Durevcode ${name} session list prefetch failed:`, errorText(error));
             }
         }
     }
@@ -2347,7 +2350,7 @@ export class DurevcodeAgent extends BaseAgent {
         const timer = setTimeout(() => {
             this.reconcileTimers.delete(kind);
             if (this.agentStopping) return;
-            void this.pollSchedule().catch((error) => console.error('Durevcode reconcile poll failed:', error));
+            void this.pollSchedule().catch((error) => this.log.error('Durevcode reconcile poll failed:', error));
         }, 25);
         timer.unref?.();
         this.reconcileTimers.set(kind, timer);
@@ -2363,7 +2366,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 engine = this.engineOrNull({ engine: kind });
             } catch (error) {
-                console.error('Durevcode engine event binding failed:', errorText(error));
+                this.log.error('Durevcode engine event binding failed:', errorText(error));
             }
             if (!engine) continue;
             const source = engine;
@@ -2393,7 +2396,7 @@ export class DurevcodeAgent extends BaseAgent {
                     const now = Date.now();
                     if (now - reportedAt < 30000) return;
                     reportedAt = now;
-                    console.debug(
+                    this.log.debug(
                         'Durevcode engine event source unavailable, polling stays active:',
                         errorText(error),
                     );
@@ -2419,14 +2422,14 @@ export class DurevcodeAgent extends BaseAgent {
         if (sessionId) {
             const previous = this.serverEventChains.get(sessionId) ?? Promise.resolve();
             task = previous.then(deliver)
-                .catch((error) => console.error('Durevcode server event failed:', error));
+                .catch((error) => this.log.error('Durevcode server event failed:', error));
             this.serverEventChains.set(sessionId, task);
             void task.then(() => {
                 if (this.serverEventChains.get(sessionId) === task) this.serverEventChains.delete(sessionId);
             });
         } else {
             task = deliver()
-                .catch((error) => console.error('Durevcode server event failed:', error));
+                .catch((error) => this.log.error('Durevcode server event failed:', error));
         }
         this.serverEventInFlight.add(task);
         const cleanup = (): void => {
@@ -2509,7 +2512,7 @@ export class DurevcodeAgent extends BaseAgent {
                     );
                 }
             } catch (error) {
-                console.error(`Durevcode engine switch to ${target} failed:`, errorText(error));
+                this.log.error(`Durevcode engine switch to ${target} failed:`, errorText(error));
                 await note(pack.ENGINE_SWITCH_FAILED);
             }
             return;
@@ -2539,7 +2542,7 @@ export class DurevcodeAgent extends BaseAgent {
                 );
             }
         } catch (error) {
-            console.error('Durevcode engine selection failed:', errorText(error));
+            this.log.error('Durevcode engine selection failed:', errorText(error));
             await note(pack.ENGINE_SWITCH_FAILED);
         }
     }
@@ -2579,7 +2582,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.savePersisted();
             await this.safePriorityReply(telegram, state, pack.engineSwitched(target));
         } catch (error) {
-            console.error(`Durevcode engine switch to ${target} failed:`, errorText(error));
+            this.log.error(`Durevcode engine switch to ${target} failed:`, errorText(error));
             await this.safePriorityReply(telegram, state, pack.ENGINE_SWITCH_FAILED);
         }
     }
@@ -2605,7 +2608,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.engineSwitchIndicatorTimers.delete(key);
             if (this.agentStopping) return;
             void this.renderEngineSwitchCard(telegram, this.currentSwitchState(state), messageId)
-                .catch((error) => console.debug('Durevcode engine switch indicator failed:', errorText(error)));
+                .catch((error) => this.log.debug('Durevcode engine switch indicator failed:', errorText(error)));
         }, 60);
         timer.unref?.();
         this.engineSwitchIndicatorTimers.set(key, timer);
@@ -2688,7 +2691,7 @@ export class DurevcodeAgent extends BaseAgent {
                         false,
                     );
                 } catch (error) {
-                    console.error('Durevcode engine switch failed:', errorText(error));
+                    this.log.error('Durevcode engine switch failed:', errorText(error));
                 } finally {
                     if (this.engineSwitchActive.get(key) === pending.target) this.engineSwitchActive.delete(key);
                 }
@@ -2696,11 +2699,11 @@ export class DurevcodeAgent extends BaseAgent {
                     const after = this.currentSwitchState(current);
                     this.cancelEngineSwitchIndicator(after, pending.messageId);
                     void this.renderEngineSwitchCard(telegram, after, pending.messageId)
-                        .catch((error) => console.debug('Durevcode engine switch card failed:', errorText(error)));
+                        .catch((error) => this.log.debug('Durevcode engine switch card failed:', errorText(error)));
                 }
             }
         }).catch((error) => {
-            console.error('Durevcode engine switch queue failed:', errorText(error));
+            this.log.error('Durevcode engine switch queue failed:', errorText(error));
         });
         const tail = run.then(() => undefined, () => undefined);
         this.engineSwitchChains.set(key, tail);
@@ -2785,7 +2788,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             created = await targetPlugin.createSession(directory);
         } catch (error) {
-            console.error(`Durevcode topic engine switch create failed (${target}):`, errorText(error));
+            this.log.error(`Durevcode topic engine switch create failed (${target}):`, errorText(error));
             await note(pack.ENGINE_SWITCH_FAILED);
             return false;
         }
@@ -2800,7 +2803,7 @@ export class DurevcodeAgent extends BaseAgent {
             const title = state.session.title;
             created = { ...created, title };
             void targetPlugin.renameSession(created.id, title).catch((error) => {
-                console.debug('Durevcode engine switch rename failed:', errorText(error));
+                this.log.debug('Durevcode engine switch rename failed:', errorText(error));
             });
         }
         const oldEntry = this.persisted[oldId];
@@ -2845,7 +2848,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await targetPlugin.deleteSession?.(created.id);
             } catch {
             }
-            console.error(`Durevcode topic engine switch attach failed (${target}):`, errorText(error));
+            this.log.error(`Durevcode topic engine switch attach failed (${target}):`, errorText(error));
             await note(pack.ENGINE_SWITCH_FAILED);
             return false;
         }
@@ -2897,7 +2900,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.rememberStampState(next);
         this.savePersisted();
         if (notifySuccess) await note(pack.engineSwitched(target));
-        console.log(`Durevcode switched session ${oldId} to ${created.id} (engine=${target}, provider=${provider}).`);
+        this.log.info(`Durevcode switched session ${oldId} to ${created.id} (engine=${target}, provider=${provider}).`);
         return true;
     }
 
@@ -2923,10 +2926,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private engineStampLabel(kind: DurevengineKind = this.activeEngine): string {
-        if (kind === 'durevengine') return enPack.ENGINE_DUREVENGINE_LABEL;
-        if (kind === 'claudecode') return enPack.ENGINE_CLAUDECODE_LABEL;
-        if (kind === 'dseek') return enPack.ENGINE_DSEEK_LABEL;
-        return enPack.ENGINE_OPENCODE_LABEL;
+        return enPack[engineDescriptor(kind).labelKey];
     }
 
     private stampProviderLabel(
@@ -2958,7 +2958,7 @@ export class DurevcodeAgent extends BaseAgent {
         state?: Pick<WatchedSession, 'engine' | 'engineProvider'> | null,
     ): ModelAccessCategory | undefined {
         const stateKind = this.engineKindOf(state);
-        if (stateKind !== 'opencode' && stateKind !== 'dseek') return undefined;
+        if (stateKind !== 'opencode' && stateKind !== 'dseek' && stateKind !== 'codex') return undefined;
         const catalog = this.cachedModelCatalog(state);
         if (!catalog || catalog.length === 0) return undefined;
         const bare = (id: string): string => (id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id);
@@ -2979,7 +2979,7 @@ export class DurevcodeAgent extends BaseAgent {
         const kind = this.engineKindOf(state);
         const source = modelID || this.stampModelByEngine.get(kind) || this.lastStampModel || '';
         const model = this.cleanStampPart(displayModel(source));
-        const category = kind === 'opencode' || kind === 'dseek'
+        const category = kind === 'opencode' || kind === 'dseek' || kind === 'codex'
             ? this.stampAccessCategory(providerID, model, state)
             : undefined;
         const provider = this.stampProviderLabel(
@@ -3092,7 +3092,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private stripRuntimeStamp(text: string, html: boolean): string {
-        const label = `(?:${enPack.ENGINE_DUREVENGINE_LABEL}|${enPack.ENGINE_OPENCODE_LABEL}|${enPack.ENGINE_CLAUDECODE_LABEL}|${enPack.ENGINE_DSEEK_LABEL})`;
+        const label = `(?:${enPack.ENGINE_DUREVENGINE_LABEL}|${enPack.ENGINE_OPENCODE_LABEL}|${enPack.ENGINE_CLAUDECODE_LABEL}|${enPack.ENGINE_DSEEK_LABEL}|${enPack.ENGINE_CODEX_LABEL})`;
         if (html) {
             return text.replace(new RegExp(`\\n{0,2}<i>${label}(?:, [^\\n<]*)?<\\/i>\\s*$`), '').trimEnd();
         }
@@ -3301,13 +3301,11 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private accessEngineLabel(pack: BotLangPack, kind: DurevengineKind = this.activeEngine): string {
-        if (kind === 'claudecode') return pack.ENGINE_CLAUDECODE_LABEL;
-        if (kind === 'dseek') return pack.ENGINE_DSEEK_LABEL;
-        return pack.ENGINE_OPENCODE_LABEL;
+        return pack[engineDescriptor(kind).labelKey];
     }
 
     private accessEngineKind(kind: DurevengineKind = this.activeEngine): ModelAccessEngine {
-        return kind === 'claudecode' ? 'claudecode' : 'opencode';
+        return engineDescriptor(kind).accessEngine ?? 'opencode';
     }
 
     private accessCategoryKind(
@@ -3331,24 +3329,25 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private accessHint(pack: BotLangPack, kind: DurevengineKind = this.activeEngine): string {
-        if (kind === 'claudecode') return pack.CLAUDE_ACCESS_HINT;
-        if (kind === 'dseek') return pack.DSEEK_ACCESS_HINT;
-        return pack.OPENCODE_ACCESS_HINT;
+        return pack[engineDescriptor(kind).accessHintKey];
+    }
+
+    private enginePickerLabel(pack: BotLangPack, kind: DurevengineKind): string {
+        const descriptor = engineDescriptor(kind);
+        const label = pack[descriptor.labelKey];
+        return descriptor.iconEmoji ? `${descriptor.iconEmoji} ${label}` : label;
     }
 
     private engineMarkup(pack: BotLangPack, state?: WatchedSession): InlineKeyboardMarkup {
         const target = state ?? this.newestWatchedState();
         const kind = this.engineKindOf(target);
-        const own = kind === 'durevengine' ? `✅ ${pack.ENGINE_DUREVENGINE_LABEL}` : pack.ENGINE_DUREVENGINE_LABEL;
-        const open = kind === 'opencode' ? `✅ ${pack.ENGINE_OPENCODE_LABEL}` : pack.ENGINE_OPENCODE_LABEL;
-        const claude = kind === 'claudecode' ? `✅ ${pack.ENGINE_CLAUDECODE_LABEL}` : pack.ENGINE_CLAUDECODE_LABEL;
-        const dseek = kind === 'dseek' ? `✅ ${pack.ENGINE_DSEEK_LABEL}` : pack.ENGINE_DSEEK_LABEL;
-        const rows: InlineKeyboardMarkup['inline_keyboard'] = [
-            [{ text: own, callback_data: 'engine:durevengine' }],
-            [{ text: open, callback_data: 'engine:opencode' }],
-            [{ text: claude, callback_data: 'engine:claudecode' }],
-            [{ text: dseek, callback_data: 'engine:dseek' }],
-        ];
+        const rows: InlineKeyboardMarkup['inline_keyboard'] = ENGINE_KINDS.map((item) => {
+            const label = this.enginePickerLabel(pack, item);
+            return [{
+                text: item === kind ? `${EMOJI.check} ${label}` : label,
+                callback_data: `engine:${item}`,
+            }];
+        });
         const categoryEngine = this.accessCategoryKind(target);
         if (categoryEngine) {
             const category = this.openCodeModelCategory(target, this.cachedModelCatalog(target));
@@ -3361,12 +3360,10 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private engineMenuRows(pack: BotLangPack, kind: DurevengineKind): InlineKeyboardButton[][] {
-        const engines: Array<{ kind: DurevengineKind; label: string }> = [
-            { kind: 'durevengine', label: pack.ENGINE_DUREVENGINE_LABEL },
-            { kind: 'opencode', label: pack.ENGINE_OPENCODE_LABEL },
-            { kind: 'claudecode', label: pack.ENGINE_CLAUDECODE_LABEL },
-            { kind: 'dseek', label: pack.ENGINE_DSEEK_LABEL },
-        ];
+        const engines: Array<{ kind: DurevengineKind; label: string }> = ENGINE_KINDS.map((item) => ({
+            kind: item,
+            label: this.enginePickerLabel(pack, item),
+        }));
         return engines.map((item) => ([{
             text: `${item.kind === kind ? `${EMOJI.check} ` : ''}${item.label}`,
             callback_data: `eng:${item.kind}`,
@@ -3415,7 +3412,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 models = await this.listModelsCached(engine);
             } catch (error) {
-                console.debug('Durevcode engine menu catalog failed:', errorText(error));
+                this.log.debug('Durevcode engine menu catalog failed:', errorText(error));
             }
         }
         if (kind === 'durevengine') models = this.normalizeCatalogModels(models);
@@ -3514,7 +3511,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await this.activateEngine('durevengine', token);
         } catch (error) {
-            console.error('Durevcode engine menu provider switch failed:', errorText(error));
+            this.log.error('Durevcode engine menu provider switch failed:', errorText(error));
             await this.safePriorityReply(telegram, state, pack.PROVIDER_SWITCH_FAILED, null, 'interactive');
             return;
         }
@@ -3554,7 +3551,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached(engine);
         } catch (error) {
-            console.debug('Durevcode engine menu model list failed:', errorText(error));
+            this.log.debug('Durevcode engine menu model list failed:', errorText(error));
             return false;
         }
         models = this.modelsForState(state, models);
@@ -3718,7 +3715,7 @@ export class DurevcodeAgent extends BaseAgent {
     private modelCardModels(state: WatchedSession, models: ModelApiInfo[]): ModelApiInfo[] {
         const categoryEngine = this.accessCategoryKind(state);
         if (categoryEngine) {
-            return filterModelsByAccess(models, this.openCodeModelCategory(state, models), categoryEngine);
+            return this.filterModelQuery(state, filterModelsByAccess(models, this.openCodeModelCategory(state, models), categoryEngine));
         }
         const filter = this.modelProviderFilterFor(state, models);
         if (!filter) return models;
@@ -3728,7 +3725,18 @@ export class DurevcodeAgent extends BaseAgent {
         const current = models.find((model) =>
             model.id === selection.id && (!selection.providerID || model.providerID === selection.providerID));
         if (current && !visible.some((model) => model === current)) visible = [...visible, current];
-        return visible;
+        return this.filterModelQuery(state, visible);
+    }
+
+    private filterModelQuery(state: WatchedSession, models: ModelApiInfo[]): ModelApiInfo[] {
+        const query = state.modelCardQuery?.trim().toLowerCase();
+        if (!query) return models;
+        const tokens = query.split(/\s+/).filter((token) => token.length > 0);
+        if (tokens.length === 0) return models;
+        return models.filter((model) => {
+            const text = `${model.id} ${model.providerID ?? ''} ${model.name ?? ''}`.toLowerCase();
+            return tokens.every((token) => text.includes(token));
+        });
     }
 
     private openCodeCategoryRow(
@@ -3805,7 +3813,7 @@ export class DurevcodeAgent extends BaseAgent {
             } catch (error) {
                 if (isMessageNotModifiedError(error)) return;
                 if (!isMessageGoneError(error)) {
-                    console.debug('Durevcode provider card edit failed:', errorText(error));
+                    this.log.debug('Durevcode provider card edit failed:', errorText(error));
                 }
             }
         }
@@ -3835,7 +3843,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             providers = await this.listProvidersCached(engine);
         } catch (error) {
-            console.debug('Durevcode DurevEngine providers list failed:', errorText(error));
+            this.log.debug('Durevcode DurevEngine providers list failed:', errorText(error));
         }
         if (providers.length === 0) {
             await this.safePriorityReply(telegram, state, pack.ENGINE_NOT_READY, null, 'interactive');
@@ -3875,18 +3883,14 @@ export class DurevcodeAgent extends BaseAgent {
                 models = await this.listModelsCached(engine);
             } catch (error) {
                 failed = true;
-                console.debug(`Durevcode ${this.accessEngineLabel(pack, kind)} access models failed:`, errorText(error));
+                this.log.debug(`Durevcode ${this.accessEngineLabel(pack, kind)} access models failed:`, errorText(error));
             }
         } else {
             failed = true;
         }
         const counts = failed ? null : countModelsByAccess(models, this.accessEngineKind(kind));
         const current = this.openCodeModelCategory(state, models);
-        const title = kind === 'claudecode'
-            ? pack.CLAUDE_ACCESS_TITLE
-            : kind === 'dseek'
-                ? pack.DSEEK_ACCESS_TITLE
-                : pack.OPENCODE_ACCESS_TITLE;
+        const title = pack[engineDescriptor(kind).accessTitleKey];
         const lines = [
             `<b>${escapeHtml(title)}</b>`,
             `${EMOJI.check} ${escapeHtml(this.openCodeAccessLabel(pack, current, kind))}${counts ? ` · ${counts[current]}` : ''}`,
@@ -3919,7 +3923,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             base = this.providerEntriesFromModels(await this.listModelsCached(engine));
         } catch (error) {
-            console.debug('Durevcode DurevEngine provider models failed:', errorText(error));
+            this.log.debug('Durevcode DurevEngine provider models failed:', errorText(error));
         }
         const providers = this.modelProviderEntries(base);
         if (providers.length === 0) {
@@ -3968,7 +3972,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             info = await opencode.getUsageLimits();
         } catch (error) {
-            console.debug('Durevcode usage limits failed:', errorText(error));
+            this.log.debug('Durevcode usage limits failed:', errorText(error));
         }
         if (!info) {
             const pack = this.lp(this.stateScope(state));
@@ -3997,10 +4001,57 @@ export class DurevcodeAgent extends BaseAgent {
                 });
                 return;
             } catch (error) {
-                console.debug('Durevcode rich limits card failed:', errorText(error));
+                this.log.debug('Durevcode rich limits card failed:', errorText(error));
             }
         }
         await this.safePriorityReply(telegram, state, formatUsageLimits(info, planLabel), null, 'interactive');
+    }
+
+    private async sendUsageCard(
+        telegram: TelegramBotPlugin,
+        state: WatchedSession,
+    ): Promise<void> {
+        const en = this.lp(this.stateScope(state));
+        const states = [...this.watched.values()];
+        let totals: UsageAmounts = usageOf(null);
+        let cost = 0;
+        const engines = new Map<DurevengineKind, { label: string; sessions: number; tokens: number; cost: number }>();
+        const sessions = states.map((item) => {
+            const usage = this.usageTotalsOf(item);
+            const itemCost = this.estimatedCostOf(item);
+            totals = addUsage(totals, usage);
+            cost += itemCost;
+            const kind = this.engineKindOf(item);
+            const label = this.enginePickerLabel(en, kind);
+            const engine = engines.get(kind) ?? { label, sessions: 0, tokens: 0, cost: 0 };
+            const tokens = usageTokens(usage);
+            engine.sessions += 1;
+            engine.tokens += tokens;
+            engine.cost += itemCost;
+            engines.set(kind, engine);
+            return {
+                title: item.appliedTopicName || item.session.title || item.session.id,
+                engine: label,
+                tokens,
+                cost: itemCost,
+                at: item.session.time_updated,
+            };
+        }).sort((left, right) => right.at - left.at);
+        const budgetUsd = this.config.durevcode.dailyBudgetUsd;
+        const text = en.usageCardText({
+            watched: states.length,
+            active: states.filter((item) => !item.turnComplete).length,
+            tokensIn: totals.input,
+            tokensOut: totals.output,
+            reasoning: totals.reasoning,
+            cacheRead: totals.cacheRead,
+            cacheWrite: totals.cacheWrite,
+            cost,
+            ...(budgetUsd && budgetUsd > 0 ? { budgetUsd } : {}),
+            engines: [...engines.values()],
+            sessions: sessions.map((item) => ({ title: item.title, engine: item.engine, tokens: item.tokens, cost: item.cost })),
+        });
+        await this.safePriorityReply(telegram, state, text, null, 'interactive');
     }
 
     private async sendSkillsCard(
@@ -4017,7 +4068,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             skills = await opencode.listSkills();
         } catch (error) {
-            console.debug('Durevcode skills list failed:', errorText(error));
+            this.log.debug('Durevcode skills list failed:', errorText(error));
         }
         if (skills.length === 0) {
             await this.safePriorityReply(telegram, state, pack.NO_SKILLS_LOADED, null, 'interactive');
@@ -4046,21 +4097,23 @@ export class DurevcodeAgent extends BaseAgent {
         telegram: TelegramBotPlugin,
         opencode: Pick<OpencodePlugin, 'createSession' | 'renameSession'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'setModel' | 'setAgent' | 'deleteSession'>>,
         state: WatchedSession,
+        options?: { handoff?: string; handoffFrom?: DurevengineKind; compact?: boolean },
     ): Promise<void> {
+        const pack = this.lp(this.stateScope(state));
         const oldId = state.session.id;
         await opencode.interruptSession?.(oldId).catch(() => undefined);
         let created: SessionRow;
         try {
             created = await opencode.createSession(state.session.directory || this.config.durevcode.directory);
         } catch (error) {
-            console.debug('Durevcode session reset create failed:', errorText(error));
+            this.log.debug('Durevcode session reset create failed:', errorText(error));
             await this.safePriorityReply(telegram, state, this.lp(this.stateScope(state)).SESSION_RESET_CREATE_FAILED);
             return;
         }
         try {
             await opencode.renameSession(created.id, state.session.title);
         } catch (error) {
-            console.debug('Durevcode session reset rename failed:', errorText(error));
+            this.log.debug('Durevcode session reset rename failed:', errorText(error));
         }
         let next: WatchedSession;
         try {
@@ -4075,7 +4128,7 @@ export class DurevcodeAgent extends BaseAgent {
                 state.engineProvider,
             );
         } catch (error) {
-            console.debug('Durevcode session reset attach failed:', errorText(error));
+            this.log.debug('Durevcode session reset attach failed:', errorText(error));
             await opencode.deleteSession?.(created.id).catch(() => undefined);
             await this.safePriorityReply(telegram, state, this.lp(this.stateScope(state)).SESSION_RESET_ATTACH_FAILED);
             return;
@@ -4093,14 +4146,14 @@ export class DurevcodeAgent extends BaseAgent {
                     ...(modelTarget.variant ? { variant: modelTarget.variant } : {}),
                 });
             } catch (error) {
-                console.debug('Durevcode session reset model failed:', errorText(error));
+                this.log.debug('Durevcode session reset model failed:', errorText(error));
             }
         }
         if (next.sessionAgent && typeof opencode.setAgent === 'function') {
             try {
                 await opencode.setAgent(next.session.id, next.sessionAgent);
             } catch (error) {
-                console.debug('Durevcode session reset agent failed:', errorText(error));
+                this.log.debug('Durevcode session reset agent failed:', errorText(error));
             }
         }
         this.watched.delete(oldId);
@@ -4121,12 +4174,123 @@ export class DurevcodeAgent extends BaseAgent {
             this.persistThreadBinding(next.session.id, state.threadId, state.userNamed);
             this.prunePersistedThreadRivals(next.session.id, state.threadId);
         }
+        if (options?.handoff) {
+            next.engineHandoff = options.handoff;
+            next.engineHandoffFrom = options.handoffFrom ?? this.engineKindOf(state);
+            const entry = this.persisted[next.session.id];
+            if (entry) {
+                entry.handoff = options.handoff;
+                entry.handoffFrom = next.engineHandoffFrom;
+            }
+        }
         this.savePersisted();
         await this.safePriorityReply(
             telegram,
             state,
-            `Session reset. New session: <code>${escapeHtml(this.lp(this.stateScope(state)).sessionTagOf(next.session.id))}</code>`,
+            options?.compact
+                ? pack.compactDone(pack.sessionTagOf(next.session.id))
+                : `Session reset. New session: <code>${escapeHtml(pack.sessionTagOf(next.session.id))}</code>`,
         );
+    }
+
+    private async handleCompactCommand(
+        telegram: TelegramBotPlugin,
+        opencode: Pick<OpencodePlugin, 'createSession' | 'renameSession'> & Partial<Pick<OpencodePlugin, 'interruptSession' | 'setModel' | 'setAgent' | 'deleteSession' | 'readEvents'>>,
+        state: WatchedSession,
+    ): Promise<void> {
+        const pack = this.lp(this.stateScope(state));
+        const kind = this.engineKindOf(state);
+        const summary = await this.collectEngineHandoff(opencode, state.session.id, kind, true);
+        if (!summary) {
+            await this.safePriorityReply(telegram, state, pack.COMPACT_NOTHING);
+            return;
+        }
+        await this.resetSession(telegram, opencode, state, { handoff: summary, handoffFrom: kind, compact: true });
+    }
+
+    private async handlePresetCommand(
+        telegram: TelegramBotPlugin,
+        opencode: Partial<Pick<OpencodePlugin, 'setModel' | 'setAgent'>>,
+        state: WatchedSession,
+        text: string,
+    ): Promise<void> {
+        const en = this.lp(this.stateScope(state));
+        const parts = text.trim().split(/\s+/).slice(1);
+        const action = (parts[0] || 'list').toLowerCase();
+        const scope = this.stateScope(state);
+        const presets = this.modelPresets[scope] ?? {};
+        if (action === 'list' || parts.length === 0) {
+            const names = Object.keys(presets).sort();
+            await this.safePriorityReply(telegram, state, names.length > 0 ? en.presetListText(names) : en.PRESET_NONE);
+            return;
+        }
+        if (action === 'save') {
+            const name = (parts[1] || '').trim().toLowerCase();
+            if (!/^[a-z0-9_-]{1,24}$/.test(name)) {
+                await this.safePriorityReply(telegram, state, en.PRESET_USAGE);
+                return;
+            }
+            const model = state.session.model;
+            if (!modelRef(model).id) {
+                await this.safePriorityReply(telegram, state, en.PRESET_NO_MODEL);
+                return;
+            }
+            const bucket = this.modelPresets[scope] ?? (this.modelPresets[scope] = {});
+            if (Object.keys(bucket).length >= 20 && !bucket[name]) {
+                await this.safePriorityReply(telegram, state, en.PRESET_USAGE);
+                return;
+            }
+            bucket[name] = {
+                model,
+                buildMode: state.buildMode,
+                ...(state.sessionAgent ? { agent: state.sessionAgent } : {}),
+            };
+            this.savePersisted();
+            await this.safePriorityReply(telegram, state, en.presetSaved(name, displayModel(model)));
+            return;
+        }
+        const name = action;
+        const preset = presets[name];
+        if (!preset) {
+            await this.safePriorityReply(telegram, state, en.presetMissing(name));
+            return;
+        }
+        const target = this.sessionModelTarget(preset.model);
+        if (target && typeof opencode.setModel === 'function') {
+            try {
+                const switched = await opencode.setModel(state.session.id, {
+                    id: target.id,
+                    providerID: target.providerID,
+                    ...(target.variant ? { variant: target.variant } : {}),
+                });
+                if (!switched) {
+                    await this.safePriorityReply(telegram, state, en.OUTDATED_ASK_AGAIN);
+                    return;
+                }
+            } catch (error) {
+                if (isRateLimitError(error)) {
+                    this.absorbRateLimit('model-switch', error, 'preset apply', state.session.id);
+                    return;
+                }
+                this.log.debug('Durevcode preset model apply failed:', errorText(error));
+                await this.safePriorityReply(telegram, state, en.MODEL_SWITCH_FAILED);
+                return;
+            }
+        }
+        state.session = { ...state.session, model: preset.model };
+        state.buildMode = preset.buildMode;
+        if (preset.agent && typeof opencode.setAgent === 'function') {
+            try {
+                await opencode.setAgent(state.session.id, preset.agent);
+            } catch (error) {
+                this.log.debug('Durevcode preset agent apply failed:', errorText(error));
+            }
+            state.sessionAgent = preset.agent;
+        }
+        state.limitChecked = false;
+        this.rememberStampState(state);
+        this.savePersisted();
+        await this.safePriorityReply(telegram, state, en.presetApplied(name, displayModel(preset.model)));
     }
 
     private async switchProvider(
@@ -4178,7 +4342,7 @@ export class DurevcodeAgent extends BaseAgent {
                 );
             }
         } catch (error) {
-            console.error('Durevcode provider switch failed:', errorText(error));
+            this.log.error('Durevcode provider switch failed:', errorText(error));
             await this.safePriorityReply(telegram, state, pack.PROVIDER_SWITCH_FAILED);
         }
     }
@@ -4191,8 +4355,11 @@ export class DurevcodeAgent extends BaseAgent {
             { command: 'engine', description: pack.CMD_DESC_ENGINE },
             { command: 'providers', description: pack.CMD_DESC_PROVIDERS },
             { command: 'limits', description: `Show active ${pack.ENGINE_OPENCODE_LABEL} Go limits` },
+            { command: 'usage', description: pack.CMD_DESC_USAGE },
             { command: 'skills', description: 'List skills loaded from .opencode' },
             { command: 'reset', description: 'Start a fresh session in this topic' },
+            { command: 'compact', description: pack.CMD_DESC_COMPACT },
+            { command: 'preset', description: pack.CMD_DESC_PRESET },
             { command: 'mode', description: pack.CMD_DESC_MODE },
             { command: 'models', description: pack.CMD_DESC_MODELS },
             { command: 'settings', description: pack.CMD_DESC_SETTINGS },
@@ -4215,17 +4382,17 @@ export class DurevcodeAgent extends BaseAgent {
                     await telegram.setMyCommands({ commands, scope: { type: 'chat', chat_id: chatId } });
                     scoped += 1;
                 } catch (error) {
-                    console.warn(`Durevcode bot menu chat scope failed (chat=${chatId}): ${errorText(error)}.`);
+                    this.log.warn(`Durevcode bot menu chat scope failed (chat=${chatId}): ${errorText(error)}.`);
                 }
             }
-            console.log(`Durevcode bot menu: ${commands.length} commands registered (default + ${scoped} chat scopes)`);
+            this.log.info(`Durevcode bot menu: ${commands.length} commands registered (default + ${scoped} chat scopes)`);
         } catch (error) {
-            console.warn(`Durevcode bot menu registration failed: ${errorText(error)}.`);
+            this.log.warn(`Durevcode bot menu registration failed: ${errorText(error)}.`);
         }
     }
 
     protected async onStart(): Promise<void> {
-        console.log('Starting durevcode agent...');
+        this.log.info('Starting durevcode agent...');
         this.agentStopping = false;
 
         this.loadEngineSelection();
@@ -4233,14 +4400,17 @@ export class DurevcodeAgent extends BaseAgent {
         const engine = this.engine();
         await this.waitForOpencode(engine);
         if (this.activeEngine === 'opencode') {
-            console.log(`Durevcode opencode source: ${opencodeSourceDisplay(this.config.opencode.baseUrl)}`);
+            this.log.info(`Durevcode opencode source: ${opencodeSourceDisplay(this.config.opencode.baseUrl)}`);
         } else if (this.activeEngine === 'claudecode') {
-            console.log(`Durevcode engine: claudecode; bin: ${this.claudeCodeConfig().binPath}`);
+            this.log.info(`Durevcode engine: claudecode; bin: ${this.claudeCodeConfig().binPath}`);
         } else if (this.activeEngine === 'dseek') {
             const plugin = this.engineOrNull({ engine: 'dseek' }) as unknown as { resolvedBinPath?: () => string } | null;
-            console.log(`Durevcode engine: dseek; bin: ${plugin?.resolvedBinPath?.() ?? this.dseekConfig().binPath}`);
+            this.log.info(`Durevcode engine: dseek; bin: ${plugin?.resolvedBinPath?.() ?? this.dseekConfig().binPath}`);
+        } else if (this.activeEngine === 'codex') {
+            const plugin = this.engineOrNull({ engine: 'codex' }) as unknown as { resolvedBinPath?: () => string } | null;
+            this.log.info(`Durevcode engine: codex; bin: ${plugin?.resolvedBinPath?.() ?? this.codexConfig().binPath}`);
         } else {
-            console.log(`Durevcode engine: durevengine; provider: ${this.engineProviderKind()}`);
+            this.log.info(`Durevcode engine: durevengine; provider: ${this.engineProviderKind()}`);
         }
 
         if (!this.isPluginActive(PLUGIN_NAMES.TELEGRAM)) {
@@ -4252,12 +4422,12 @@ export class DurevcodeAgent extends BaseAgent {
         }
         await this.waitForTelegram(telegram);
         const me = await telegram.getMe();
-        console.log(`Durevcode bot: @${me.username ?? me.id}`);
+        this.log.info(`Durevcode bot: @${me.username ?? me.id}`);
         await this.setupBotCommands(telegram);
 
         if (this.config.whisper?.enabled === true && !this.isPluginActive(PLUGIN_NAMES.WHISPER)) {
             await this.activatePlugin(PLUGIN_NAMES.WHISPER, this.config.whisper);
-            console.log('Durevcode whisper: voice transcription enabled');
+            this.log.info('Durevcode whisper: voice transcription enabled');
         }
         this.applyChatModeConfig();
         this.loadPersisted();
@@ -4279,7 +4449,7 @@ export class DurevcodeAgent extends BaseAgent {
             const activeEngine = this.engineOrNull();
             if (!activeEngine) return;
             const task = this.handleCallback(telegram, activeEngine, query)
-                .catch((error) => console.error('Durevcode callback failed:', error));
+                .catch((error) => this.log.error('Durevcode callback failed:', error));
             this.callbackInFlight.add(task);
             void task.then(
                 () => this.callbackInFlight.delete(task),
@@ -4289,7 +4459,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.pollSub = telegram.onPoll((poll) => this.handlePollCount(poll));
         this.pollAnswerSub = telegram.onPollAnswer((answer) => {
             if (this.agentStopping) return;
-            const task = this.handlePollAnswer(answer).catch((error) => console.error('Durevcode poll answer failed:', error));
+            const task = this.handlePollAnswer(answer).catch((error) => this.log.error('Durevcode poll answer failed:', error));
             this.pollAnswerInFlight.add(task);
             void task.then(
                 () => this.pollAnswerInFlight.delete(task),
@@ -4299,16 +4469,16 @@ export class DurevcodeAgent extends BaseAgent {
         this.bindEngineEvents();
 
         this.pollTimer = setInterval(() => {
-            void this.pollSchedule().catch((error) => console.error('Durevcode poll failed:', error));
+            void this.pollSchedule().catch((error) => this.log.error('Durevcode poll failed:', error));
         }, this.config.durevcode.pollMs);
         this.typingTimer = setInterval(() => {
-            void this.typingTick().catch((error) => console.error('Durevcode typing tick failed:', error));
+            void this.typingTick().catch((error) => this.log.error('Durevcode typing tick failed:', error));
         }, TYPING_TICK_MS);
         await this.pollTick();
         this.reportStartupDoctor();
 
         const maxSessions = this.config.durevcode.maxSessions;
-        console.log(
+        this.log.info(
             `Durevcode watching ${this.watched.size} session(s) (limit ${maxSessions}; deleted sessions are skipped).`,
         );
     }
@@ -4343,7 +4513,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     protected async onStop(): Promise<void> {
-        console.log('Stopping durevcode agent...');
+        this.log.info('Stopping durevcode agent...');
         this.agentStopping = true;
         this.runtimeStarted = false;
         await this.drainInFlight(5000);
@@ -4499,7 +4669,10 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.isPluginActive(PLUGIN_NAMES.DSEEK)) {
             await this.deactivatePlugin(PLUGIN_NAMES.DSEEK);
         }
-        console.log('durevcode stopped');
+        if (this.isPluginActive(PLUGIN_NAMES.CODEX)) {
+            await this.deactivatePlugin(PLUGIN_NAMES.CODEX);
+        }
+        this.log.info('durevcode stopped');
     }
 
     private async waitForOpencode(opencode: OpencodePlugin): Promise<void> {
@@ -4521,7 +4694,7 @@ export class DurevcodeAgent extends BaseAgent {
                     at: Date.now(),
                     error: error instanceof Error ? error.message : String(error),
                 });
-                console.log(`opencode server not ready, attempt ${attempt}/${maxAttempts}`);
+                this.log.info(`opencode server not ready, attempt ${attempt}/${maxAttempts}`);
             }
             if (attempt < maxAttempts) {
                 await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -4549,7 +4722,7 @@ export class DurevcodeAgent extends BaseAgent {
                 if (me) return;
             } catch (error) {
                 lastError = error;
-                console.log(`Telegram bot not ready, attempt ${attempt}/${maxAttempts}`);
+                this.log.info(`Telegram bot not ready, attempt ${attempt}/${maxAttempts}`);
             }
             if (attempt < maxAttempts) {
                 await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -4581,7 +4754,7 @@ export class DurevcodeAgent extends BaseAgent {
             const rawStampModels = (parsed as Record<string, unknown>).stampModels;
             if (rawStampModels && typeof rawStampModels === 'object' && !Array.isArray(rawStampModels)) {
                 for (const [kind, model] of Object.entries(rawStampModels as Record<string, unknown>)) {
-                    if (kind !== 'opencode' && kind !== 'durevengine' && kind !== 'claudecode' && kind !== 'dseek') continue;
+                    if (!isEngineKind(kind)) continue;
                     if (typeof model !== 'string' || model.length === 0) continue;
                     this.stampModelByEngine.set(kind, model.slice(0, 120));
                 }
@@ -4626,6 +4799,28 @@ export class DurevcodeAgent extends BaseAgent {
                     }
                 }
             }
+            const rawPresets = (parsed as Record<string, unknown>).presets;
+            if (rawPresets && typeof rawPresets === 'object' && !Array.isArray(rawPresets)) {
+                const cleanPresets: Record<string, Record<string, { model: string; buildMode: boolean; agent?: string }>> = {};
+                for (const [scope, bucket] of Object.entries(rawPresets as Record<string, unknown>)) {
+                    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+                    const entries: Record<string, { model: string; buildMode: boolean; agent?: string }> = {};
+                    for (const [name, value] of Object.entries(bucket as Record<string, unknown>)) {
+                        if (!/^[a-z0-9_-]{1,24}$/.test(name)) continue;
+                        const record = value && typeof value === 'object' && !Array.isArray(value)
+                            ? value as Record<string, unknown>
+                            : {};
+                        if (typeof record.model !== 'string' || !record.model.trim()) continue;
+                        entries[name] = {
+                            model: record.model.slice(0, 500),
+                            buildMode: record.buildMode !== false,
+                            ...(typeof record.agent === 'string' && record.agent ? { agent: record.agent.slice(0, 100) } : {}),
+                        };
+                    }
+                    if (Object.keys(entries).length > 0) cleanPresets[scope] = entries;
+                }
+                this.modelPresets = cleanPresets;
+            }
             const rawPlainLanes = (parsed as Record<string, unknown>).plainLanes;
             if (this.plainLanes.size === 0 && rawPlainLanes && typeof rawPlainLanes === 'object' && !Array.isArray(rawPlainLanes)) {
                 for (const [key, sessionId] of Object.entries(rawPlainLanes as Record<string, unknown>)) {
@@ -4662,7 +4857,11 @@ export class DurevcodeAgent extends BaseAgent {
                     typeof record.contextMessageId === 'number' ? record.contextMessageId : null;
                 const pinnedThreadId =
                     typeof record.pinnedThreadId === 'number' ? record.pinnedThreadId : null;
-                if (threadId === null && contextMessageId === null) continue;
+                if (
+                    threadId === null
+                    && contextMessageId === null
+                    && this.plainLaneChatOfSession(id) === null
+                ) continue;
                 let cursor: Record<string, number> | undefined;
                 const rawCursor = record.knownParts;
                 if (rawCursor && typeof rawCursor === 'object' && !Array.isArray(rawCursor)) {
@@ -4759,31 +4958,6 @@ export class DurevcodeAgent extends BaseAgent {
                         if (valid.some((key) => key !== '')) promptQueueKeys = valid;
                     }
                 }
-                let confirming: PersistedSession['confirming'] | undefined;
-                const rawConfirming = record.confirming;
-                if (rawConfirming && typeof rawConfirming === 'object' && !Array.isArray(rawConfirming)) {
-                    const rec = rawConfirming as Record<string, unknown>;
-                    if (typeof rec.messageId === 'string' && rec.messageId && typeof rec.text === 'string' && rec.text) {
-                        const since = typeof rec.since === 'number' && Number.isFinite(rec.since) && rec.since > 0 ? rec.since : Date.now();
-                        const laneRaw = rec.lane && typeof rec.lane === 'object' && !Array.isArray(rec.lane) ? rec.lane as Record<string, unknown> : null;
-                        confirming = {
-                            messageId: rec.messageId,
-                            text: rec.text.slice(0, PERSISTED_PROMPT_CAP),
-                            since,
-                            notified: rec.notified === true,
-                            ...(laneRaw ? {
-                                lane: {
-                                    replyTo: typeof laneRaw.replyTo === 'number' ? laneRaw.replyTo : null,
-                                    mention: typeof laneRaw.mention === 'string' ? laneRaw.mention.slice(0, 100) : '',
-                                    ...(typeof laneRaw.uid === 'number' ? { uid: laneRaw.uid } : {}),
-                                    ...(typeof laneRaw.chatId === 'number' ? { chatId: laneRaw.chatId } : {}),
-                                },
-                            } : {}),
-                            ...(typeof rec.key === 'string' && rec.key ? { key: rec.key.slice(0, 32) } : {}),
-                            ...(typeof rec.at === 'number' && Number.isFinite(rec.at) && rec.at > 0 ? { at: rec.at } : {}),
-                        };
-                    }
-                }
                 let promptLane: PersistedSession['promptLane'] | undefined;
                 const rawPromptLane = record.promptLane;
                 if (promptQueue && Array.isArray(rawPromptLane)) {
@@ -4863,15 +5037,11 @@ export class DurevcodeAgent extends BaseAgent {
                     }
                     if (validQuests.length > 0) questRefs = validQuests;
                 }
-                const handoffFrom = record.handoffFrom === 'durevengine' || record.handoffFrom === 'opencode' || record.handoffFrom === 'claudecode' || record.handoffFrom === 'dseek'
-                    ? record.handoffFrom
-                    : undefined;
+                const handoffFrom = normalizeEngineKind(record.handoffFrom);
                 let handoffApplied: EngineHandoffApplied | undefined;
                 if (record.handoffApplied && typeof record.handoffApplied === 'object' && !Array.isArray(record.handoffApplied)) {
                     const applied = record.handoffApplied as Record<string, unknown>;
-                    const from = applied.from === 'durevengine' || applied.from === 'opencode' || applied.from === 'claudecode' || applied.from === 'dseek'
-                        ? applied.from
-                        : undefined;
+                    const from = normalizeEngineKind(applied.from);
                     const chars = typeof applied.chars === 'number' && Number.isFinite(applied.chars) && applied.chars >= 0
                         ? Math.floor(applied.chars)
                         : null;
@@ -4916,7 +5086,6 @@ export class DurevcodeAgent extends BaseAgent {
                     ...(promptQueue ? { promptQueue } : {}),
                     ...(promptQueueAt ? { promptQueueAt } : {}),
                     ...(promptQueueKeys ? { promptQueueKeys } : {}),
-                    ...(confirming ? { confirming } : {}),
                     ...(promptLane ? { promptLane } : {}),
                     ...(questRefs ? { questMsgs: questRefs } : {}),
                 };
@@ -4931,7 +5100,7 @@ export class DurevcodeAgent extends BaseAgent {
                 if (tag === null || tag === en.sessionTagOf(id)) continue;
                 delete entry.appliedTopicName;
                 entry.userNamed = false;
-                console.warn(
+                this.log.warn(
                     `Durevcode dropped a topic name that belongs to another session ` +
                         `(session=${id} tag=${tag}); its own name is restored on the next sync.`,
                 );
@@ -4999,9 +5168,9 @@ export class DurevcodeAgent extends BaseAgent {
             const backup = `${path}.corrupt-${Date.now()}`;
             try {
                 if (existsSync(path)) renameSync(path, backup);
-                console.warn(`Durevcode state load failed; corrupt file preserved at ${backup}: ${errorText(error)}`);
+                this.log.warn(`Durevcode state load failed; corrupt file preserved at ${backup}: ${errorText(error)}`);
             } catch (renameError) {
-                console.warn(`Durevcode state load failed and could not preserve the file: ${errorText(renameError)}`);
+                this.log.warn(`Durevcode state load failed and could not preserve the file: ${errorText(renameError)}`);
             }
             this.persisted = {};
         }
@@ -5106,17 +5275,6 @@ export class DurevcodeAgent extends BaseAgent {
             ...(promptQueue.length > 0 ? { promptQueue } : {}),
             ...(promptQueueAt.length > 0 ? { promptQueueAt } : {}),
             ...(promptQueueKeys.length > 0 ? { promptQueueKeys } : {}),
-            ...(state.confirming ? {
-                confirming: {
-                    messageId: state.confirming.messageId,
-                    text: state.confirming.text.slice(0, PERSISTED_PROMPT_CAP),
-                    since: state.confirming.since,
-                    notified: state.confirming.notified,
-                    ...(state.confirming.lane ? { lane: state.confirming.lane } : {}),
-                    ...(state.confirming.key ? { key: state.confirming.key } : {}),
-                    ...(state.confirming.at ? { at: state.confirming.at } : {}),
-                },
-            } : {}),
             ...(promptLane.length > 0 ? { promptLane } : {}),
             ...(questRefs.length > 0 ? { questMsgs: questRefs.slice(-8) } : {}),
         };
@@ -5172,6 +5330,7 @@ export class DurevcodeAgent extends BaseAgent {
             stampModels: Object.fromEntries(this.stampModelByEngine),
             settings: this.settingsOverrides,
             settingsScopes: this.settingsScopes,
+            presets: this.modelPresets,
             engineHandoffEnabled: this.engineHandoffEnabled,
             plainLanes: Object.fromEntries([...this.plainLanes.entries()].map(([chatId, sessionId]) => [String(chatId), sessionId])),
         });
@@ -5195,7 +5354,7 @@ export class DurevcodeAgent extends BaseAgent {
             writeAtomic(this.config.durevcode.statePath, this.persistedSnapshot());
             this.persistApplied = seq;
         } catch (error) {
-            console.warn('Durevcode state save failed:', errorText(error));
+            this.log.warn('Durevcode state save failed:', errorText(error));
         }
     }
 
@@ -5205,7 +5364,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             entry = { seq: ++this.persistSeq, payload: this.persistedSnapshot() };
         } catch (error) {
-            console.warn('Durevcode state save failed:', errorText(error));
+            this.log.warn('Durevcode state save failed:', errorText(error));
             return;
         }
         this.persistPending = entry;
@@ -5251,7 +5410,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.persistFailures = 0;
         } catch (error) {
             await fsPromises.unlink(tmp).catch(() => {});
-            console.warn('Durevcode state save failed:', errorText(error));
+            this.log.warn('Durevcode state save failed:', errorText(error));
             if (this.persistFailures < 3) {
                 this.persistFailures += 1;
                 const timer = setTimeout(() => {
@@ -5400,7 +5559,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             row = await opencode.getSession(id);
         } catch (error) {
-            console.debug('Durevcode bound session check failed:', errorText(error));
+            this.log.debug('Durevcode bound session check failed:', errorText(error));
             return null;
         }
         this.boundVerifyCache.set(id, { row, at: now });
@@ -5457,13 +5616,13 @@ export class DurevcodeAgent extends BaseAgent {
                 this.dropSessionRefs(id);
                 pruned += 1;
             } catch (error) {
-                console.debug('Durevcode dead binding check failed:', errorText(error));
+                this.log.debug('Durevcode dead binding check failed:', errorText(error));
                 return;
             }
         }
         if (pruned === 0) return;
         this.savePersisted();
-        console.warn(
+        this.log.warn(
             `Durevcode pruned ${pruned} persisted topic binding(s) whose opencode session no longer exists ` +
                 `so their topics can be reused.`,
         );
@@ -5483,7 +5642,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (known && known.sessionId === state.session.id && !this.tombstonedSessions.has(state.session.id)) {
             state.threadId = known.threadId;
             this.persistThreadBinding(state.session.id, known.threadId);
-            console.log(
+            this.log.info(
                 `Durevcode reused existing topic ${known.threadId} for session ${state.session.id} ` +
                     `(binding was lost, tag ${tag}).`,
             );
@@ -5507,7 +5666,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.persistThreadBinding(state.session.id, topic.message_thread_id);
                 if (!withIcon) {
                     this.rejectedTopicIcons.add(iconId);
-                    console.warn(`Durevcode topic icon rejected, created plain topic (session=${state.session.id}, icon=${iconId}).`);
+                    this.log.warn(`Durevcode topic icon rejected, created plain topic (session=${state.session.id}, icon=${iconId}).`);
                 }
                 return state.threadId;
             } catch (error) {
@@ -5521,7 +5680,7 @@ export class DurevcodeAgent extends BaseAgent {
             ? (attempted[attempted.length - 1].error as Error).message.slice(0, 160)
             : 'unknown error';
         this.threadRetryAt.set(state.session.id, Date.now() + THREAD_RETRY_MS);
-        console.warn(
+        this.log.warn(
             `Durevcode forum topic creation failed, retrying later (session=${state.session.id}): ${detail}`,
         );
         if (Date.now() - this.threadNoticeAt >= THREAD_NOTICE_MS) {
@@ -5614,7 +5773,7 @@ export class DurevcodeAgent extends BaseAgent {
                     if (Date.now() - last > TOPIC_CLOSED_WARN_MS) {
                         this.closedWarnedAt.set(thread, Date.now());
                         this.evictOldestByAt(this.closedWarnedAt, CLOSED_WARN_CAP, (at) => at);
-                        console.warn(
+                        this.log.warn(
                             `Durevcode topic ${thread} is closed; session ${state.session.id} kept. ` +
                                 `Reopen the topic to resume.`,
                         );
@@ -5663,20 +5822,67 @@ export class DurevcodeAgent extends BaseAgent {
         this.savePersisted();
     }
 
+    private usageTotalsOf(state: WatchedSession): UsageAmounts {
+        const hasAccumulated = state.usageIn !== undefined
+            || state.usageOut !== undefined
+            || state.usageReasoning !== undefined;
+        return usageOf({
+            input: state.usageIn ?? state.session.tokens_input,
+            output: state.usageOut ?? state.session.tokens_output,
+            reasoning: state.usageReasoning ?? state.session.tokens_reasoning,
+            cacheRead: hasAccumulated ? 0 : (state.snapshot?.cacheRead ?? 0),
+            cacheWrite: hasAccumulated ? 0 : (state.snapshot?.cacheWrite ?? 0),
+        });
+    }
+
+    private modelInfoForState(state: WatchedSession): ModelApiInfo | undefined {
+        const modelId = displayModel(state.session.model);
+        if (!modelId) return undefined;
+        let models = this.cachedModelCatalog(state);
+        if (!models || models.length === 0) {
+            models = [...this.modelCatalogCache.values()].find((entry) => entry.epoch === this.catalogEpoch)?.models;
+        }
+        if (!models || models.length === 0) return undefined;
+        const providerID = this.modelProviderOf(state);
+        return models.find((model) => model.id === modelId && (!providerID || model.providerID === providerID))
+            ?? models.find((model) => model.id === modelId);
+    }
+
+    private estimatedCostOf(state: WatchedSession): number {
+        const native = state.session.cost > 0 ? state.session.cost : (state.usageStepCost ?? 0);
+        if (native > 0) return native;
+        const model = this.modelInfoForState(state);
+        if (!model) return 0;
+        const hasAccumulated = state.usageIn !== undefined
+            || state.usageOut !== undefined
+            || state.usageReasoning !== undefined;
+        if (!hasAccumulated && state.snapshot) {
+            return estimateUsageCost(model, usageOf({
+                input: state.snapshot.input,
+                output: state.snapshot.output,
+                reasoning: state.snapshot.reasoning,
+                cacheRead: state.snapshot.cacheRead,
+                cacheWrite: state.snapshot.cacheWrite,
+            })) ?? 0;
+        }
+        return estimateUsageCost(model, this.usageTotalsOf(state)) ?? 0;
+    }
+
     private renderContextText(state: WatchedSession): string {
         const snapshot = state.snapshot;
-        const cumulative = state.session.tokens_input + state.session.tokens_output + state.session.tokens_reasoning;
+        const usage = this.usageTotalsOf(state);
+        const cumulative = usageTokens(usage);
         return formatContextPin({
             cumulative,
             cumulativeOnly: snapshot === null,
             occupancy: snapshot ? snapshot.input + snapshot.cacheRead + snapshot.cacheWrite : cumulative,
-            input: snapshot ? snapshot.input : state.session.tokens_input,
-            output: snapshot ? snapshot.output : state.session.tokens_output,
-            reasoning: snapshot ? snapshot.reasoning : state.session.tokens_reasoning,
+            input: snapshot ? snapshot.input : (state.usageIn ?? state.session.tokens_input),
+            output: snapshot ? snapshot.output : (state.usageOut ?? state.session.tokens_output),
+            reasoning: snapshot ? snapshot.reasoning : (state.usageReasoning ?? state.session.tokens_reasoning),
             cacheRead: snapshot ? snapshot.cacheRead : 0,
             cacheWrite: snapshot ? snapshot.cacheWrite : 0,
             limit: state.contextLimit,
-            cost: state.session.cost,
+            cost: this.estimatedCostOf(state),
             mode: state.buildMode ? 'Build' : 'Plan',
         });
     }
@@ -5700,14 +5906,14 @@ export class DurevcodeAgent extends BaseAgent {
             return 'ok';
         } catch (error) {
             if (isMessageGoneError(error)) {
-                console.debug(
+                this.log.debug(
                     `Durevcode context pin gone, will resend (chat=${this.config.durevcode.chatId} thread=${state.threadId} ` +
                         `message=${state.contextMessageId} session=${state.session.id}).`,
                 );
                 return 'gone';
             }
             if (isPinRightsError(error)) {
-                console.warn(
+                this.log.warn(
                     `Durevcode context pin failed ` +
                         `(chat=${this.config.durevcode.chatId} thread=${state.threadId} ` +
                         `message=${state.contextMessageId} session=${state.session.id}): ` +
@@ -5716,7 +5922,7 @@ export class DurevcodeAgent extends BaseAgent {
                 );
                 return 'rights';
             }
-            console.debug('Durevcode context pin failed:', errorText(error));
+            this.log.debug('Durevcode context pin failed:', errorText(error));
             return 'failed';
         }
     }
@@ -5734,7 +5940,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (!this.watched.has(state.session.id) || state.contextMessageId === null) return;
             void this.withInteractionLane(state, targetLane, () => this.pinContextMessage(telegram, state)).then((pinned) => {
                 if (pinned === 'failed') this.schedulePinRetry(telegram, state, attempt + 1, targetLane);
-            }).catch((error) => console.debug('Durevcode context pin retry failed:', errorText(error)));
+            }).catch((error) => this.log.debug('Durevcode context pin retry failed:', errorText(error)));
         }, delay);
         timer.unref();
     }
@@ -5743,7 +5949,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.isSideBotLane(state)) return false;
         if (this.isMissingTopicSuppressed(state.session.id)) return false;
         if (this.isForumLane(state) && state.threadId === null) {
-            console.debug(
+            this.log.debug(
                 `Durevcode context card deferred, no topic yet (session=${state.session.id} thread=${state.threadId}).`,
             );
             return false;
@@ -5813,9 +6019,9 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             const ok = await patchRules(missing);
             if (ok) this.gatedPermissionsAt.set(sessionId, Date.now());
-            else console.warn(`Durevcode permissions not applied, session gone (${sessionId}).`);
+            else this.log.warn(`Durevcode permissions not applied, session gone (${sessionId}).`);
         } catch (error) {
-            console.warn('Durevcode permissions failed:', errorText(error));
+            this.log.warn('Durevcode permissions failed:', errorText(error));
         }
     }
 
@@ -5905,6 +6111,17 @@ export class DurevcodeAgent extends BaseAgent {
             };
         }
         const external = session.external === true;
+        let activityAt = 0;
+        if (!external) {
+            try {
+                const plugin = this.getPlugin<OpencodePlugin>(enginePluginName(engine));
+                const activity = plugin?.lastActivityAt?.(session.id);
+                if (typeof activity === 'number' && Number.isFinite(activity) && activity > 0) activityAt = activity;
+            } catch (error) {
+                this.log.debug('Durevcode session activity probe failed:', errorText(error));
+            }
+        }
+        const baselineAt = external ? 0 : Math.max(session.time_updated, session.time_created, activityAt);
         const state: WatchedSession = {
             session,
             laneChatId: laneChatId ?? null,
@@ -5931,8 +6148,8 @@ export class DurevcodeAgent extends BaseAgent {
             turnTextSeen: false,
             toolCalls: 0,
             startedAt: Date.now(),
-            baselineAt: external ? 0 : Math.max(session.time_updated, session.time_created),
-            replayFloorAt: external ? 0 : Math.max(session.time_updated, session.time_created),
+            baselineAt,
+            replayFloorAt: baselineAt,
             replayFloorSealed: false,
             lastEventAt: 0,
             lastReconciliationAt: 0,
@@ -5955,9 +6172,7 @@ export class DurevcodeAgent extends BaseAgent {
             pending: [],
             pendingKeys: new Map(),
             engineHandoff: typeof stored?.handoff === 'string' && stored.handoff.trim() ? stored.handoff : null,
-            engineHandoffFrom: stored?.handoffFrom === 'durevengine' || stored?.handoffFrom === 'opencode' || stored?.handoffFrom === 'claudecode' || stored?.handoffFrom === 'dseek'
-                ? stored.handoffFrom
-                : null,
+            engineHandoffFrom: isEngineKind(stored?.handoffFrom) ? stored.handoffFrom : null,
             engineHandoffApplied: stored?.handoffApplied ? { ...stored.handoffApplied } : null,
             liveTool: null,
             liveCandidates: new Map(),
@@ -6127,7 +6342,7 @@ export class DurevcodeAgent extends BaseAgent {
                     const votes = Array.isArray(refRecord.votes) ? refRecord.votes.slice(0, POLL_OPTIONS_MAX) : [];
                     const fallback = refRecord.votersTracked === true && voters.size === 0 && votes.some((count) => count > 0);
                     if (fallback) {
-                        console.warn(
+                        this.log.warn(
                             `Durevcode poll ${refRecord.pollId} resumed without tracked voters; using aggregate counts.`,
                         );
                     }
@@ -6145,10 +6360,6 @@ export class DurevcodeAgent extends BaseAgent {
                     });
                 }
             }
-        }
-        if (stored?.confirming && cursorUsable
-            && (stored.engineKey !== undefined || Date.now() - stored.confirming.since < 600_000)) {
-            state.confirming = stored.confirming;
         }
         if (stored && Array.isArray(stored.promptQueue) && stored.promptQueue.length > 0) {
             state.promptQueue = stored.promptQueue.slice(0, MAX_QUEUED_PROMPTS);
@@ -6185,7 +6396,7 @@ export class DurevcodeAgent extends BaseAgent {
                 expired += 1;
             }
             if (expired > 0) {
-                console.warn(`Durevcode dropped ${expired} expired queued prompt(s) (session=${session.id}).`);
+                this.log.warn(`Durevcode dropped ${expired} expired queued prompt(s) (session=${session.id}).`);
                 await this.safeReply(
                     telegram,
                     state,
@@ -6201,7 +6412,7 @@ export class DurevcodeAgent extends BaseAgent {
                     const events = await replay.readEvents(session.id, 500);
                     this.dropQueueEchoes(state, events, stored?.lastSeen ?? 0);
                 } catch (error) {
-                    console.debug('Durevcode queued prompt echo check failed:', errorText(error));
+                    this.log.debug('Durevcode queued prompt echo check failed:', errorText(error));
                 }
             }
         }
@@ -6259,7 +6470,7 @@ export class DurevcodeAgent extends BaseAgent {
                             } else {
                                 state.stopButtonOn = false;
                                 if (!isMessageGoneError(error)) {
-                                    console.debug('Durevcode stop button reset failed:', errorText(error));
+                                    this.log.debug('Durevcode stop button reset failed:', errorText(error));
                                 }
                             }
                         }
@@ -6271,9 +6482,9 @@ export class DurevcodeAgent extends BaseAgent {
         }
         this.persisted[session.id] = this.persistedFromState(state);
         this.savePersisted();
-        console.log(`Durevcode attached session ${session.id} (${session.title.slice(0, 60)})`);
+        this.log.info(`Durevcode attached session ${session.id} (${session.title.slice(0, 60)})`);
         void this.syncSessionMode(telegram, state, !reusePin)
-            .catch((error) => console.debug('Durevcode mode sync failed:', errorText(error)));
+            .catch((error) => this.log.debug('Durevcode mode sync failed:', errorText(error)));
         return state;
     }
 
@@ -6291,7 +6502,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (list.length === 0) return;
             agents = pickModeAgents(list);
         } catch (error) {
-            console.debug('Durevcode agent list failed:', errorText(error));
+            this.log.debug('Durevcode agent list failed:', errorText(error));
             return;
         }
         const wanted = state.buildMode ? agents.build : agents.plan;
@@ -6305,14 +6516,14 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             switched = await opencode.setAgent(state.session.id, wanted);
         } catch (error) {
-            console.debug('Durevcode mode sync failed:', errorText(error));
+            this.log.debug('Durevcode mode sync failed:', errorText(error));
             return;
         }
         if (!switched) return;
         state.sessionAgent = wanted;
         state.modeSynced = true;
         this.savePersisted();
-        console.log(
+        this.log.info(
             `Durevcode session ${state.session.id} mode ${state.buildMode ? 'Build' : 'Plan'} applied (agent=${wanted}).`,
         );
         if (refreshContext && state.contextMessageId !== null) await this.refreshContext(telegram, state);
@@ -6341,14 +6552,14 @@ export class DurevcodeAgent extends BaseAgent {
                 ids = picked ? [picked] : [];
             }
         } catch (error) {
-            console.debug('Durevcode session list failed:', errorText(error));
+            this.log.debug('Durevcode session list failed:', errorText(error));
             return;
         }
         if (ids.length === 0 && this.watched.size === 0) {
-            console.debug(`Durevcode: no sessions yet for directory: ${this.config.durevcode.directory}`);
+            this.log.debug(`Durevcode: no sessions yet for directory: ${this.config.durevcode.directory}`);
             if (Date.now() - this.directoryNoticeAt >= DIRECTORY_NOTICE_MS) {
                 this.directoryNoticeAt = Date.now();
-                console.warn(
+                this.log.warn(
                     `Durevcode: 0 opencode sessions for directory "${this.config.durevcode.directory}". ` +
                         `If your sessions live elsewhere, set DUREVCODE_DIR (defaults to process.cwd()).`,
                 );
@@ -6372,7 +6583,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 session = await opencode.getSession(id);
             } catch (error) {
-                console.debug('Durevcode session read failed:', errorText(error));
+                this.log.debug('Durevcode session read failed:', errorText(error));
                 continue;
             }
             if (!session) continue;
@@ -6386,11 +6597,10 @@ export class DurevcodeAgent extends BaseAgent {
                 && this.plainLaneChatOfSession(id) === null
                 && Math.max(session.time_updated, session.time_created) < this.enginePickFloorAt
             ) {
-                const now = Date.now();
-                if (now - (this.pickSkipNoticedAt.get(id) ?? 0) >= PICK_SKIP_NOTICE_MS) {
-                    this.pickSkipNoticedAt.set(id, now);
+                if (!this.pickSkipNoticedAt.has(id)) {
+                    this.pickSkipNoticedAt.set(id, Date.now());
                     this.evictOldestEntries(this.pickSkipNoticedAt, TOMBSTONE_CAP);
-                    console.debug(
+                    this.log.debug(
                         `Durevcode session ${id} predates the engine switch; skipped instead of creating a topic.`,
                     );
                 }
@@ -6401,7 +6611,7 @@ export class DurevcodeAgent extends BaseAgent {
                 && !this.hasTopicBinding(id)
                 && this.plainLaneChatOfSession(id) === null
             ) {
-                console.debug(`Durevcode DurevEngine session ${id} has no existing topic; skipped instead of creating one.`);
+                this.log.debug(`Durevcode DurevEngine session ${id} has no existing topic; skipped instead of creating one.`);
                 continue;
             }
             if (
@@ -6410,13 +6620,13 @@ export class DurevcodeAgent extends BaseAgent {
                 && this.plainLaneChatOfSession(id) === null
                 && !this.settingBool('newTopics', this.scopeKeyOf(this.config.durevcode.chatId, null))
             ) {
-                console.debug(`Durevcode session ${id} has no topic and new topics are disabled; skipped.`);
+                this.log.debug(`Durevcode session ${id} has no topic and new topics are disabled; skipped.`);
                 continue;
             }
             if (boundSnapshot.has(id)) {
                 const pre = this.persisted[id];
                 if (!pre || pre.threadId === null) {
-                    console.debug(`Durevcode attach skipped for session ${id}: its topic binding was dropped during this pass.`);
+                    this.log.debug(`Durevcode attach skipped for session ${id}: its topic binding was dropped during this pass.`);
                     continue;
                 }
             }
@@ -6432,7 +6642,7 @@ export class DurevcodeAgent extends BaseAgent {
                     Date.now() >= this.attachSuppressedUntil,
                 );
                 if (this.engineEpoch !== epoch) {
-                    console.debug(`Durevcode attach for session ${id} dropped after an engine switch.`);
+                    this.log.debug(`Durevcode attach for session ${id} dropped after an engine switch.`);
                     continue;
                 }
                 this.watched.set(id, state);
@@ -6444,7 +6654,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.savePersisted();
             } catch (error) {
                 if (this.tombstonedSessions.has(id)) {
-                    console.log(
+                    this.log.info(
                         `Durevcode attach stopped for session ${id}: its topic was deleted, ` +
                             `the session was dropped on purpose (not an error).`,
                     );
@@ -6452,10 +6662,10 @@ export class DurevcodeAgent extends BaseAgent {
                 }
                 if (isThreadGoneError(error) || isThreadClosedError(error)) {
                     this.suppressMissingTopic(id, this.persisted[id]?.threadId ?? null);
-                    console.debug(`Durevcode attach paused for session ${id} (topic gone or closed): ${errorText(error)}`);
+                    this.log.debug(`Durevcode attach paused for session ${id} (topic gone or closed): ${errorText(error)}`);
                     continue;
                 }
-                console.error(`Durevcode attach failed for session ${id}:`, error);
+                this.log.error(`Durevcode attach failed for session ${id}:`, error);
             }
         }
         if (this.perTopicEngineEnabled()) {
@@ -6469,7 +6679,7 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     rows = await this.listSessionsForSwitch(plugin, window);
                 } catch (error) {
-                    console.debug(`Durevcode ${kind} session restore list failed:`, errorText(error));
+                    this.log.debug(`Durevcode ${kind} session restore list failed:`, errorText(error));
                     continue;
                 }
                 for (const row of rows) {
@@ -6505,13 +6715,13 @@ export class DurevcodeAgent extends BaseAgent {
                             this.prunePersistedThreadRivals(row.id, state.threadId);
                         }
                         this.savePersisted();
-                        console.log(`Durevcode restored topic session ${row.id} (engine=${kind}).`);
+                        this.log.info(`Durevcode restored topic session ${row.id} (engine=${kind}).`);
                     } catch (error) {
                         if (isThreadGoneError(error) || isThreadClosedError(error)) {
                             this.suppressMissingTopic(row.id, entry.threadId ?? null);
                             continue;
                         }
-                        console.error(`Durevcode ${kind} session restore failed (${row.id}):`, error);
+                        this.log.error(`Durevcode ${kind} session restore failed (${row.id}):`, error);
                     }
                 }
             }
@@ -6526,7 +6736,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (!state.finalized && !isStaleEmptyWatch(state, now)) continue;
             this.watched.delete(id);
             this.dropSessionRefs(id);
-            console.log(`Durevcode detached session ${id} (out of auto-pick window)`);
+            this.log.info(`Durevcode detached session ${id} (out of auto-pick window)`);
         }
         for (const sessionId of this.plainLanes.values()) {
             if (this.watched.has(sessionId)) seen.add(sessionId);
@@ -6573,11 +6783,11 @@ export class DurevcodeAgent extends BaseAgent {
             this.watched.delete(id);
             this.dropSessionRefs(id);
             evicted += 1;
-            console.log(`Durevcode evicted session ${id} (watch limit ${limit})`);
+            this.log.info(`Durevcode evicted session ${id} (watch limit ${limit})`);
         }
         if (evicted > 0) {
             this.savePersisted();
-            console.warn(
+            this.log.warn(
                 `Durevcode evicted ${evicted} watched session(s) above the limit ` +
                     `(${this.watched.size}/${limit} watched now).`,
             );
@@ -6629,6 +6839,13 @@ export class DurevcodeAgent extends BaseAgent {
                 break;
             }
             case 'step': {
+                if (event.cost > 0) state.usageStepCost = (state.usageStepCost ?? 0) + event.cost;
+                if (typeof event.tokensIn === 'number' && event.tokensIn > 0) {
+                    state.usageIn = (state.usageIn ?? 0) + event.tokensIn;
+                }
+                if (typeof event.tokensOut === 'number' && event.tokensOut > 0) {
+                    state.usageOut = (state.usageOut ?? 0) + event.tokensOut;
+                }
                 const finish = event.finish.trim().toLowerCase();
                 state.turnPending = false;
                 if (finish === 'stop') {
@@ -6732,7 +6949,7 @@ export class DurevcodeAgent extends BaseAgent {
             const engine = this.engineOrNull({ engine: run.engine });
             if (!engine?.interruptSession) continue;
             void engine.interruptSession(run.sessionId).catch((error) => {
-                console.debug('Durevcode orphan subagent interrupt failed:', errorText(error));
+                this.log.debug('Durevcode orphan subagent interrupt failed:', errorText(error));
             });
         }
         this.contendedRuns = this.contendedRuns.filter((run) => run.ownerId !== sessionId);
@@ -6786,7 +7003,7 @@ export class DurevcodeAgent extends BaseAgent {
             const deleted = await opencode.deleteSession(sessionId);
             return deleted ? 'deleted' : 'already-gone';
         } catch (error) {
-            console.warn(
+            this.log.warn(
                 `Durevcode opencode deleteSession(${sessionId}) failed: ` +
                     `${error instanceof Error ? error.message : String(error)}`,
             );
@@ -6806,7 +7023,7 @@ export class DurevcodeAgent extends BaseAgent {
         const strikes = (this.goneStrikes.get(key) ?? 0) + 1;
         if (strikes < TOPIC_GONE_STRIKES) {
             this.goneStrikes.set(key, strikes);
-            console.warn(
+            this.log.warn(
                 `Durevcode topic ${state.threadId} looks gone for session ${key} ` +
                     `(strike ${strikes}/${TOPIC_GONE_STRIKES}); waiting for another signal.`,
             );
@@ -6856,7 +7073,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
         }
         this.savePersisted();
-        console.warn(
+        this.log.warn(
             `Durevcode topic gone (chat=${this.config.durevcode.chatId} thread=${threadId} session=${sessionId}): ` +
                 `opencode session ${outcome}` +
                 `${outcome === 'failed' ? '; binding and topic link kept for reuse' : ''}` +
@@ -6894,7 +7111,7 @@ export class DurevcodeAgent extends BaseAgent {
         const loserTagEntry = this.topicTags.get(loserTag);
         if (loserTagEntry?.sessionId === loserId) this.topicTags.delete(loserTag);
         this.savePersisted();
-        console.warn(
+        this.log.warn(
             `Durevcode resolved duplicate binding for topic ${state.threadId}: ` +
                 `detached ${loserId}, kept ${stateNewer ? state.session.id : rivalId}`,
         );
@@ -6906,14 +7123,14 @@ export class DurevcodeAgent extends BaseAgent {
             await this.deliverMessage(telegram, state, text);
         } catch (error) {
             if (isAmbiguousDeliveryError(error)) {
-                console.warn(`Durevcode reply delivery is uncertain and was not retried (session=${state.session.id}): ${errorText(error)}`);
+                this.log.warn(`Durevcode reply delivery is uncertain and was not retried (session=${state.session.id}): ${errorText(error)}`);
                 return;
             }
             if (depth >= 3) {
-                console.warn(`Durevcode reply dropped after ${depth} retries (session=${state.session.id}): ${errorText(error)}`);
+                this.log.warn(`Durevcode reply dropped after ${depth} retries (session=${state.session.id}): ${errorText(error)}`);
                 return;
             }
-            console.debug(`Durevcode reply failed (attempt ${depth + 1}):`, errorText(error));
+            this.log.debug(`Durevcode reply failed (attempt ${depth + 1}):`, errorText(error));
             const retryMs = isRateLimitError(error)
                 ? this.delayAfterRateLimit(getRetryAfterSec(error) ?? 5, 300)
                 : this.quietRetryDelay(2400 * (depth + 1), 400);
@@ -6930,7 +7147,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await this.deliverMessage(telegram, state, text, undefined, { force: true });
         } catch (error) {
-            console.debug('Durevcode error reply failed, scheduling retry:', errorText(error));
+            this.log.debug('Durevcode error reply failed, scheduling retry:', errorText(error));
             await this.safeReply(telegram, state, text);
         }
     }
@@ -6945,7 +7162,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.chatPacer.noteRateLimit(chatId, waitSec);
         }
         this.governor.note429(scope, waitSec);
-        console.warn(`Durevcode ${label} rate limited, retry after ${waitSec}s (session=${sessionId}).`);
+        this.log.warn(`Durevcode ${label} rate limited, retry after ${waitSec}s (session=${sessionId}).`);
         return waitSec;
     }
 
@@ -7044,7 +7261,7 @@ export class DurevcodeAgent extends BaseAgent {
     private queuePriorityReply(state: WatchedSession, text: string, markup: InlineKeyboardMarkup | null = null): void {
         if (state.priorityReplies.length >= MAX_PRIORITY_REPLIES) {
             state.priorityReplies.shift();
-            console.warn(`Durevcode priority reply queue overflow, dropping oldest (session=${state.session.id}).`);
+            this.log.warn(`Durevcode priority reply queue overflow, dropping oldest (session=${state.session.id}).`);
         }
         state.priorityReplies.push({ text, markup });
     }
@@ -7064,7 +7281,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.queuePriorityReply(state, text, markup);
                 return;
             }
-            console.debug('Durevcode priority reply failed:', errorText(error));
+            this.log.debug('Durevcode priority reply failed:', errorText(error));
         }
     }
 
@@ -7087,7 +7304,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
         } catch (error) {
             if (isMessageNotModifiedError(error) || isMessageGoneError(error)) return;
-            console.debug('Durevcode engine card edit failed:', errorText(error));
+            this.log.debug('Durevcode engine card edit failed:', errorText(error));
         }
     }
 
@@ -7107,7 +7324,7 @@ export class DurevcodeAgent extends BaseAgent {
                     state.priorityReplies.unshift(part);
                     return;
                 }
-                console.debug('Durevcode priority reply dropped:', errorText(error));
+                this.log.debug('Durevcode priority reply dropped:', errorText(error));
             }
         }
     }
@@ -7211,7 +7428,7 @@ export class DurevcodeAgent extends BaseAgent {
             pruned += 1;
         }
         if (pruned > 0) {
-            console.warn(`Durevcode pruned ${pruned} already-sent queued prompt(s) (session=${state.session.id}).`);
+            this.log.warn(`Durevcode pruned ${pruned} already-sent queued prompt(s) (session=${state.session.id}).`);
         }
         if (state.promptQueue.length === 0) state.turnPending = false;
     }
@@ -7375,7 +7592,7 @@ export class DurevcodeAgent extends BaseAgent {
             const follow = this.fanoutFollows.get(sessionId);
             if (follow === undefined) continue;
             this.fanoutFollows.delete(sessionId);
-            console.debug(`Durevcode fanout dissolved for follower (session=${sessionId}).`);
+            this.log.debug(`Durevcode fanout dissolved for follower (session=${sessionId}).`);
         }
     }
 
@@ -7399,7 +7616,7 @@ export class DurevcodeAgent extends BaseAgent {
             : { replyTo: null, mention: '' };
         this.fanoutFollows.set(state.session.id, { primary, fingerprint, attribution, at: Date.now() });
         group.followers.add(state.session.id);
-        this.logger.info(`Durevcode fanout joined (follower=${state.session.id} primary=${primary}).`);
+        this.log.info(`Durevcode fanout joined (follower=${state.session.id} primary=${primary}).`);
         try {
         const en = this.lp(this.stateScope(state));
             await this.safeReply(
@@ -7408,7 +7625,7 @@ export class DurevcodeAgent extends BaseAgent {
                 en.FANOUT_COPIED_ELSEWHERE,
             );
         } catch (error) {
-            console.debug('Durevcode fanout join notice failed:', errorText(error));
+            this.log.debug('Durevcode fanout join notice failed:', errorText(error));
         }
     }
 
@@ -7431,7 +7648,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.shiftPrompt(state);
             this.consumeLaneHead(state);
         }
-        console.debug(`Durevcode fanout group ended (session=${state.session.id}, held duplicates discarded).`);
+        this.log.debug(`Durevcode fanout group ended (session=${state.session.id}, held duplicates discarded).`);
     }
 
     private dissolveFanoutFollow(state: WatchedSession): void {
@@ -7442,7 +7659,7 @@ export class DurevcodeAgent extends BaseAgent {
         group?.followers.delete(state.session.id);
         const heldHead = state.promptQueue[0];
         if (heldHead) this.fanoutBounce.set(state.session.id, this.fanoutFingerprint(state, heldHead));
-        console.debug(`Durevcode fanout dissolved on follower activity (session=${state.session.id}).`);
+        this.log.debug(`Durevcode fanout dissolved on follower activity (session=${state.session.id}).`);
     }
 
     private async mirrorAnswerToFollowers(telegram: TelegramBotPlugin, state: WatchedSession, answer: string): Promise<void> {
@@ -7462,7 +7679,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const text = leadText ? `${leadText} ${answer}` : answer;
                 await this.deliverFreshPart(telegram, followerState, text, this.quotedTarget(follow.attribution, followerScope));
             } catch (error) {
-                console.debug('Durevcode fanout mirror failed:', errorText(error));
+                this.log.debug('Durevcode fanout mirror failed:', errorText(error));
                 this.fanoutFollows.delete(sessionId);
                 group.followers.delete(sessionId);
             }
@@ -7493,7 +7710,7 @@ export class DurevcodeAgent extends BaseAgent {
         const next = previous
             .then(() => this.handleInbound(telegram, opencode, message))
             .catch(async (error) => {
-                console.error('Durevcode inbound failed:', error);
+                this.log.error('Durevcode inbound failed:', error);
                 if (this.agentStopping) return;
                 await new Promise<void>((resolve) => {
                     const timer = setTimeout(resolve, 1000);
@@ -7502,7 +7719,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const retryEngine = this.engineOrNull();
                 if (!retryEngine) return;
                 await this.handleInbound(telegram, retryEngine, message).catch((retryError) => {
-                    console.error('Durevcode inbound retry failed:', retryError);
+                    this.log.error('Durevcode inbound retry failed:', retryError);
                 });
             });
         this.inboundChains.set(key, next);
@@ -7543,19 +7760,19 @@ export class DurevcodeAgent extends BaseAgent {
         const from = message.from;
         if (!from || from.is_bot) return;
         if (!this.isManagedChat(message.chat.id)) {
-            console.debug(`Durevcode inbound ignored: foreign chat ${message.chat.id} message ${message.message_id}.`);
+            this.log.debug(`Durevcode inbound ignored: foreign chat ${message.chat.id} message ${message.message_id}.`);
             return;
         }
         const threadId = message.message_thread_id ?? null;
         if (threadId === null) {
             if (this.config.durevcode.botEnabled === false) {
-                console.debug(
+                this.log.debug(
                     `Durevcode inbound ignored: no topic and DUREVCODE_BOT_ENABLED=0 (message=${message.message_id}).`,
                 );
                 return;
             }
             if (message.is_topic_message === true) {
-                console.debug(
+                this.log.debug(
                     `Durevcode inbound ignored: topic flag without id (message=${message.message_id}).`,
                 );
                 return;
@@ -7564,7 +7781,7 @@ export class DurevcodeAgent extends BaseAgent {
             return;
         }
         if (message.chat.id !== this.config.durevcode.chatId) {
-            console.debug(
+            this.log.debug(
                 `Durevcode inbound ignored: topical message outside the forum lane (chat=${message.chat.id} thread=${threadId}).`,
             );
             return;
@@ -7699,12 +7916,12 @@ export class DurevcodeAgent extends BaseAgent {
         const from = message.from;
         if (!from || from.is_bot) return;
         if (!(await this.isUserPermitted(telegram, from.id))) {
-            console.warn(`Durevcode plain chat denied for user ${from.id} (chat=${chatId}).`);
+            this.log.warn(`Durevcode plain chat denied for user ${from.id} (chat=${chatId}).`);
             return;
         }
         if (chatId === this.config.durevcode.chatId) {
             if (this.activeEngine === 'durevengine') {
-                console.debug(
+                this.log.debug(
                     `Durevcode no-topic message ignored in forum chat while DurevEngine is active; ` +
                         `send it in an existing topic (message=${message.message_id}).`,
                 );
@@ -7714,14 +7931,14 @@ export class DurevcodeAgent extends BaseAgent {
         }
         const text = (message.text || message.caption || '').trim();
         if (!text && !hasMediaMessage(message)) {
-            console.debug(
+            this.log.debug(
                 `Durevcode plain chat ignored: empty provider message (message=${message.message_id}).`,
             );
             return;
         }
         const state = await this.ensurePlainLane(telegram, opencode, chatId, from.id);
         if (!state) {
-            console.warn(
+            this.log.warn(
                 `Durevcode plain chat: no session to bind (chat=${chatId} message=${message.message_id}).`,
             );
             return;
@@ -7733,7 +7950,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.plainChatMode) return;
         this.plainChatMode = true;
         this.threadsEnabled = false;
-        console.log(
+        this.log.info(
             `Durevcode plain chat detected for chat ${this.config.durevcode.chatId}: it has no topics, the lane binds one session.`,
         );
     }
@@ -7755,7 +7972,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.plainLanes.get(chatId) === sessionId) return;
         this.plainLanes.set(chatId, sessionId);
         this.savePersisted();
-        console.log(`Durevcode plain chat ${chatId} bound to session ${sessionId}.`);
+        this.log.info(`Durevcode plain chat ${chatId} bound to session ${sessionId}.`);
     }
 
     private async ensurePlainLane(
@@ -7790,12 +8007,12 @@ export class DurevcodeAgent extends BaseAgent {
             const now = Date.now();
             if (now - this.plainLaneWarnAt >= PLAIN_LANE_WARN_TTL_MS) {
                 this.plainLaneWarnAt = now;
-                console.warn('Durevcode plain chat: watch only is on and there is no session to bind.');
+                this.log.warn('Durevcode plain chat: watch only is on and there is no session to bind.');
             }
             return null;
         }
         if (this.automaticSessionCreationBlocked()) {
-            console.warn(
+            this.log.warn(
                 `Durevcode plain chat ${chatId} has no session to bind and automatic session creation is disabled; ` +
                     `the message was ignored.`,
             );
@@ -7807,10 +8024,10 @@ export class DurevcodeAgent extends BaseAgent {
             const fresh = await this.attachSession(telegram, created, undefined, userId, chatId);
             this.watched.set(created.id, fresh);
             this.bindPlainLane(chatId, created.id);
-            console.log(`Durevcode plain chat created session ${created.id}.`);
+            this.log.info(`Durevcode plain chat created session ${created.id}.`);
             return fresh;
         } catch (error) {
-            console.warn(`Durevcode plain chat session creation failed: ${errorText(error)}`);
+            this.log.warn(`Durevcode plain chat session creation failed: ${errorText(error)}`);
             return null;
         }
     }
@@ -7846,21 +8063,21 @@ export class DurevcodeAgent extends BaseAgent {
             if (!row) {
                 const strikes = (this.deadStrikes.get(sessionId) ?? 0) + 1;
                 this.deadStrikes.set(sessionId, strikes);
-                console.debug(
+                this.log.debug(
                     `Durevcode plain lane attach read failed (${strikes}/${DEAD_STRIKES}): ${errorText(lastError)}`,
                 );
                 if (strikes >= DEAD_STRIKES && this.plainLanes.get(chatId) === sessionId) {
                     this.deadStrikes.delete(sessionId);
                     this.plainLanes.delete(chatId);
                     this.savePersisted();
-                    console.warn(`Durevcode plain lane binding dropped: session ${sessionId} is unreachable.`);
+                    this.log.warn(`Durevcode plain lane binding dropped: session ${sessionId} is unreachable.`);
                 }
                 return null;
             }
         }
         this.deadStrikes.delete(sessionId);
         if (!row || isSubagentSession(row)) {
-            console.debug(`Durevcode plain lane attach: session ${sessionId} is unknown.`);
+            this.log.debug(`Durevcode plain lane attach: session ${sessionId} is unknown.`);
             return null;
         }
         const state = await this.attachSession(
@@ -7896,7 +8113,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             row = await plugin.getSession(id);
         } catch (error) {
-            console.debug(`Durevcode plain lane switch read failed: ${errorText(error)}`);
+            this.log.debug(`Durevcode plain lane switch read failed: ${errorText(error)}`);
         }
         if (!row || isSubagentSession(row)) return;
         const title = (row.title || '').trim() || en.sessionTagOf(row.id);
@@ -7904,7 +8121,7 @@ export class DurevcodeAgent extends BaseAgent {
             const tracked = this.watched.get(row.id) ?? null;
             const state = tracked ?? await this.attachPlainLaneSession(telegram, opencode, row.id, chatId, userId ?? 0);
             if (!state) {
-                console.warn(`Durevcode plain lane switch failed: session ${row.id} did not attach.`);
+                this.log.warn(`Durevcode plain lane switch failed: session ${row.id} did not attach.`);
                 return;
             }
             this.bindPlainLane(chatId, row.id);
@@ -7920,7 +8137,7 @@ export class DurevcodeAgent extends BaseAgent {
                 en.switchedTo(title, en.sessionTagOf(row.id)),
             );
         } catch (error) {
-            console.debug(`Durevcode plain lane switch failed: ${errorText(error)}`);
+            this.log.debug(`Durevcode plain lane switch failed: ${errorText(error)}`);
         }
     }
 
@@ -7929,7 +8146,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await this.refreshContext(telegram, state);
         } catch (error) {
-            console.debug(`Durevcode lane switch card refresh failed (session=${state.session.id}): ${errorText(error)}`);
+            this.log.debug(`Durevcode lane switch card refresh failed (session=${state.session.id}): ${errorText(error)}`);
             return;
         }
         if (before === null || state.contextMessageId === null) return;
@@ -7937,7 +8154,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await this.pinContextMessage(telegram, state);
         } catch (error) {
-            console.debug(`Durevcode lane switch pin failed (session=${state.session.id}): ${errorText(error)}`);
+            this.log.debug(`Durevcode lane switch pin failed (session=${state.session.id}): ${errorText(error)}`);
         }
     }
 
@@ -7953,7 +8170,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (!from || from.is_bot) return;
         const tag = `thread=${threadId ?? 'dm'}`;
         if (!(await this.isUserPermitted(telegram, from.id))) {
-            console.warn(
+            this.log.warn(
                 `Durevcode inbound denied for user ${from.id} (session=${state.session.id} ${tag}).`,
             );
             return;
@@ -7983,10 +8200,10 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.settingBool('watchOnly', this.scopeKeyOf(message.chat.id, threadId))) {
             if (message.voice) {
                 await this.withInteractionLane(state, lane, () => this.inboundVoice(telegram, state, message));
-                console.debug(`Durevcode plain mode: transcript posted, no prompt (session=${state.session.id} message=${message.message_id}).`);
+                this.log.debug(`Durevcode plain mode: transcript posted, no prompt (session=${state.session.id} message=${message.message_id}).`);
                 return;
             }
-            console.debug(`Durevcode plain mode: ignored (session=${state.session.id} ${tag} message=${message.message_id}).`);
+            this.log.debug(`Durevcode plain mode: ignored (session=${state.session.id} ${tag} message=${message.message_id}).`);
             return;
         }
         if (text && replyTo !== undefined) {
@@ -8001,30 +8218,30 @@ export class DurevcodeAgent extends BaseAgent {
             await this.withInteractionLane(state, lane, () => this.inboundMediaMessage(telegram, state, message, text));
             const inboundMark = Date.now();
             await this.pumpPrompts(telegram, opencode, state);
-            console.log(
+            this.log.info(
                 `Durevcode inbound pump took ${Date.now() - inboundMark}ms (session=${state.session.id} ${tag} queue=${state.promptQueue.length}).`,
             );
             if (state.promptQueue.length > before) await this.syncStopKeyboard(telegram, state);
             return;
         }
         if (!text) {
-            console.debug(
+            this.log.debug(
                 `Durevcode inbound ignored: empty text (session=${state.session.id} ${tag} message=${message.message_id}).`,
             );
             return;
         }
         this.enqueuePrompt(state, text, lane, this.inboundSourceKey(message));
-        console.debug(
+        this.log.debug(
             `Durevcode prompt queued (session=${state.session.id} ${tag} queue=${state.promptQueue.length}).`,
         );
         const inboundMark = Date.now();
         await this.pumpPrompts(telegram, opencode, state);
-        console.log(
+        this.log.info(
             `Durevcode inbound pump took ${Date.now() - inboundMark}ms (session=${state.session.id} ${tag} queue=${state.promptQueue.length}).`,
         );
         const syncMark = Date.now();
         await this.syncStopKeyboard(telegram, state);
-        console.log(
+        this.log.info(
             `Durevcode inbound sync took ${Date.now() - syncMark}ms (session=${state.session.id} ${tag}).`,
         );
     }
@@ -8048,6 +8265,9 @@ export class DurevcodeAgent extends BaseAgent {
         }
         if (command === '/models' || command === '/model') {
             if (!(await this.adminCardGate(telegram, state))) return true;
+            const query = text.trim().split(/\s+/).slice(1).join(' ').trim();
+            state.modelCardQuery = query.length > 0 ? query : undefined;
+            state.modelCardPage = 0;
             await this.sendModelCard(telegram, opencode, state);
             return true;
         }
@@ -8090,6 +8310,10 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.switchEngineByCommand(telegram, state, 'dseek');
                 return true;
             }
+            if (target === 'codex' || target === 'codex-cli') {
+                await this.switchEngineByCommand(telegram, state, 'codex');
+                return true;
+            }
             await this.sendEngineCard(telegram, state);
             return true;
         }
@@ -8098,9 +8322,14 @@ export class DurevcodeAgent extends BaseAgent {
             await this.sendProviderCard(telegram, state);
             return true;
         }
-        if (command === '/limits' || command === '/usage') {
+        if (command === '/limits') {
             if (!(await this.adminCardGate(telegram, state))) return true;
             await this.sendLimitsCard(telegram, opencode, state);
+            return true;
+        }
+        if (command === '/usage') {
+            if (!(await this.adminCardGate(telegram, state))) return true;
+            await this.sendUsageCard(telegram, state);
             return true;
         }
         if (command === '/skills') {
@@ -8111,6 +8340,16 @@ export class DurevcodeAgent extends BaseAgent {
         if (command === '/reset' || command === '/new') {
             if (!(await this.adminCardGate(telegram, state))) return true;
             await this.resetSession(telegram, opencode, state);
+            return true;
+        }
+        if (command === '/compact') {
+            if (!(await this.adminCardGate(telegram, state))) return true;
+            await this.handleCompactCommand(telegram, opencode, state);
+            return true;
+        }
+        if (command === '/preset') {
+            if (!(await this.adminCardGate(telegram, state))) return true;
+            await this.handlePresetCommand(telegram, opencode, state, text);
             return true;
         }
         if (command === '/sessions') {
@@ -8189,7 +8428,7 @@ export class DurevcodeAgent extends BaseAgent {
         }
         if (!this.naturalTextCommandsEnabled()) return false;
         if (this.matchVoiceStop(text)) {
-            console.debug(`Durevcode voice command: stop by text (session=${state.session.id}).`);
+            this.log.debug(`Durevcode voice command: stop by text (session=${state.session.id}).`);
             await this.stopActiveTarget(telegram, opencode, state);
             return true;
         }
@@ -8296,14 +8535,14 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached(opencode);
         } catch (error) {
-            console.debug('Durevcode model voice list failed:', errorText(error));
+            this.log.debug('Durevcode model voice list failed:', errorText(error));
             return false;
         }
         const entries = en.modelCardEntries(models, displayModel(state.session.model), this.modelProviderOf(state));
         const index = this.spokenModelIndex(text, entries);
         const picked = index !== null ? entries[index] : undefined;
         if (index === null || !picked) return false;
-        console.debug(`Durevcode voice command: model pick #${index + 1} of ${entries.length} (session=${state.session.id}).`);
+        this.log.debug(`Durevcode voice command: model pick #${index + 1} of ${entries.length} (session=${state.session.id}).`);
         await this.switchSessionModel(telegram, opencode, state, picked.id, '', state.modelCardMessageId, async (noteText?: string) => {
             await this.safeReply(telegram, state, noteText ?? en.modelSwitched(picked.id));
         });
@@ -8337,7 +8576,7 @@ export class DurevcodeAgent extends BaseAgent {
             await this.safeReply(telegram, state, en.CONTINUE_NOTHING);
             return true;
         }
-        console.debug(`Durevcode voice command: continue (session=${state.session.id}).`);
+        this.log.debug(`Durevcode voice command: continue (session=${state.session.id}).`);
         this.enqueuePrompt(state, last.text);
         await this.safeReply(telegram, state, en.CONTINUE_QUEUED);
         return true;
@@ -8406,7 +8645,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (pendingQuest.questions.length === 1) {
                 const label = this.spokenQuestionOption(pendingQuest.questions[0], text);
                 if (label !== null) {
-                    console.debug(`Durevcode voice command: question option (session=${state.session.id}).`);
+                    this.log.debug(`Durevcode voice command: question option (session=${state.session.id}).`);
                     await this.resolveQuestion(telegram, opencode, state, pendingQuest, [[label]]);
                     return true;
                 }
@@ -8427,7 +8666,7 @@ export class DurevcodeAgent extends BaseAgent {
         const from = message.from;
         if (!from || from.is_bot) return false;
         if (!(await this.isUserPermitted(telegram, from.id))) {
-            console.warn(`Durevcode foreign-engine rebind denied for user ${from.id} (thread=${threadId}).`);
+            this.log.warn(`Durevcode foreign-engine rebind denied for user ${from.id} (thread=${threadId}).`);
             return true;
         }
         const oldId = this.findPersistedSessionIdByThread(threadId);
@@ -8443,7 +8682,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (existing) created = existing as Awaited<ReturnType<OpencodePlugin['createSession']>>;
         } catch (error) {
             readFailed = true;
-            console.warn(`Durevcode foreign-engine session read failed (session=${oldId}): ${errorText(error)}`);
+            this.log.warn(`Durevcode foreign-engine session read failed (session=${oldId}): ${errorText(error)}`);
         }
         if (!created && !readFailed) {
             const recoveredId = this.findRecoveredSessionIdByThread(threadId);
@@ -8453,7 +8692,7 @@ export class DurevcodeAgent extends BaseAgent {
                     if (recovered) created = recovered as Awaited<ReturnType<OpencodePlugin['createSession']>>;
                 } catch (error) {
                     readFailed = true;
-                    console.warn(`Durevcode foreign-engine recovery read failed (session=${recoveredId}): ${errorText(error)}`);
+                    this.log.warn(`Durevcode foreign-engine recovery read failed (session=${recoveredId}): ${errorText(error)}`);
                 }
             }
         }
@@ -8473,7 +8712,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 created = await opencode.createSession(this.config.durevcode.directory);
             } catch (error) {
-                console.warn(
+                this.log.warn(
                     `Durevcode topic ${threadId} belongs to session ${oldId} from another engine; ` +
                         `a fresh session could not be created: ${errorText(error)}`,
                 );
@@ -8488,7 +8727,7 @@ export class DurevcodeAgent extends BaseAgent {
                 }
                 return true;
             }
-            console.log(
+            this.log.info(
                 `Durevcode topic ${threadId} belongs to session ${oldId} from another engine; ` +
                     `created fresh session ${created.id} in the active engine.`,
             );
@@ -8520,11 +8759,11 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             state = await this.attachSession(telegram, created as SessionRow, threadId, from.id);
         } catch (error) {
-            console.warn(`Durevcode engine rebind attach failed (session=${created.id} thread=${threadId}): ${errorText(error)}`);
+            this.log.warn(`Durevcode engine rebind attach failed (session=${created.id} thread=${threadId}): ${errorText(error)}`);
             return false;
         }
         this.watched.set(created.id, state);
-        console.log(`Durevcode rebound topic ${threadId} from ${oldId} to ${created.id} after engine switch.`);
+        this.log.info(`Durevcode rebound topic ${threadId} from ${oldId} to ${created.id} after engine switch.`);
         this.creatingThreads.set(threadId, []);
         await this.drainCreatingThread(telegram, opencode, state, threadId, message);
         return true;
@@ -8538,40 +8777,40 @@ export class DurevcodeAgent extends BaseAgent {
     ): Promise<void> {
         const en = this.lp(this.scopeKeyOf(message.chat?.id, threadId));
         if (Date.now() < this.attachSuppressedUntil && !this.interactiveThreads.has(threadId)) {
-            console.debug(`Durevcode unknown topic ignored during engine-switch attach window (thread=${threadId}).`);
+            this.log.debug(`Durevcode unknown topic ignored during engine-switch attach window (thread=${threadId}).`);
             return;
         }
         if (!this.isForumLaneChat(message.chat.id)) {
-            console.debug(`Durevcode unknown topic ignored: not a forum lane (chat=${message.chat.id} thread=${threadId}).`);
+            this.log.debug(`Durevcode unknown topic ignored: not a forum lane (chat=${message.chat.id} thread=${threadId}).`);
             return;
         }
         if (threadId === 1) {
-            console.debug(`Durevcode unknown topic ignored: general topic (message=${message.message_id}).`);
+            this.log.debug(`Durevcode unknown topic ignored: general topic (message=${message.message_id}).`);
             return;
         }
         const inboundScope = this.scopeKeyOf(message.chat.id, threadId);
         if (!this.settingBool('newTopics', inboundScope)) {
-            console.debug(`Durevcode unknown topic ignored: new topics disabled (thread=${threadId}).`);
+            this.log.debug(`Durevcode unknown topic ignored: new topics disabled (thread=${threadId}).`);
             return;
         }
         if (this.settingBool('watchOnly', inboundScope)) {
-            console.debug(`Durevcode plain mode: new topic session not created (thread=${threadId}).`);
+            this.log.debug(`Durevcode plain mode: new topic session not created (thread=${threadId}).`);
             return;
         }
         const from = message.from;
         if (!from || from.is_bot) return;
         if (!(await this.isUserPermitted(telegram, from.id))) {
-            console.warn(`Durevcode new-topic denied for user ${from.id} (thread=${threadId}).`);
+            this.log.warn(`Durevcode new-topic denied for user ${from.id} (thread=${threadId}).`);
             return;
         }
         const replyTo = message.reply_to_message?.message_id;
         if (replyTo !== undefined && this.permReplies.has(replyTo)) {
-            console.debug(`Durevcode unknown topic ignored: permission reply (thread=${threadId}).`);
+            this.log.debug(`Durevcode unknown topic ignored: permission reply (thread=${threadId}).`);
             return;
         }
         const text = (message.text || message.caption || '').trim();
         if (!text && !hasMediaMessage(message)) {
-            console.debug(`Durevcode unknown topic ignored: empty text (thread=${threadId} message=${message.message_id}).`);
+            this.log.debug(`Durevcode unknown topic ignored: empty text (thread=${threadId} message=${message.message_id}).`);
             return;
         }
         const pending = this.creatingThreads.get(threadId);
@@ -8581,7 +8820,7 @@ export class DurevcodeAgent extends BaseAgent {
         }
         const requestedEngine = this.requestedEngineFromText(text);
         if (requestedEngine && !(await this.isForumAdmin(telegram, from.id))) {
-            console.warn(`Durevcode new-topic engine selection denied for user ${from.id} (thread=${threadId}).`);
+            this.log.warn(`Durevcode new-topic engine selection denied for user ${from.id} (thread=${threadId}).`);
             try {
                 await telegram.sendMessage({
                     chat_id: this.chatId(),
@@ -8609,14 +8848,14 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     existing = await reboundEngine.getSession(reboundId);
                 } catch (error) {
-                    console.debug('Durevcode rebind read failed:', errorText(error));
+                    this.log.debug('Durevcode rebind read failed:', errorText(error));
                     throw error;
                 }
                 if (!existing) {
                     const strikes = (this.deadStrikes.get(reboundId) ?? 0) + 1;
                     if (strikes < DEAD_STRIKES) {
                         this.deadStrikes.set(reboundId, strikes);
-                        console.warn(
+                        this.log.warn(
                             `Durevcode session ${reboundId} unreadable for topic ${threadId} ` +
                                 `(strike ${strikes}/${DEAD_STRIKES}); keeping the binding, retry on the next message.`,
                         );
@@ -8629,7 +8868,7 @@ export class DurevcodeAgent extends BaseAgent {
                         if (entry.sessionId === reboundId) this.topicTags.delete(tag);
                     }
                     this.savePersisted();
-                    console.warn(`Durevcode dropped stale topic binding: session ${reboundId} is gone, thread ${threadId} will get a fresh one`);
+                    this.log.warn(`Durevcode dropped stale topic binding: session ${reboundId} is gone, thread ${threadId} will get a fresh one`);
                 } else if (!this.watched.has(existing.id)) {
                     const state = await this.attachSession(
                         telegram,
@@ -8644,13 +8883,13 @@ export class DurevcodeAgent extends BaseAgent {
                     this.watched.set(existing.id, state);
                     this.prunePersistedThreadRivals(existing.id, threadId);
                     this.savePersisted();
-                    console.log(`Durevcode rebound session ${existing.id} to topic ${threadId}`);
+                    this.log.info(`Durevcode rebound session ${existing.id} to topic ${threadId}`);
                     await this.drainCreatingThread(telegram, reboundEngine, state, threadId, message);
                     return;
                 } else {
                     const state = this.watched.get(existing.id)!;
                     if (state.threadId !== null && state.threadId !== threadId) {
-                        console.warn(
+                        this.log.warn(
                             `Durevcode topic ${threadId} points at session ${existing.id}, but that session is ` +
                                 `already bound to topic ${state.threadId}; the stale link was dropped.`,
                         );
@@ -8658,13 +8897,13 @@ export class DurevcodeAgent extends BaseAgent {
                         this.savePersisted();
                     } else {
                         if (state.threadId === null) {
-                            console.log(`Durevcode rebinds watched session ${existing.id} to topic ${threadId}`);
+                            this.log.info(`Durevcode rebinds watched session ${existing.id} to topic ${threadId}`);
                             state.threadId = threadId;
                             state.userNamed = true;
                             this.persistThreadBinding(existing.id, threadId, true);
                             this.prunePersistedThreadRivals(existing.id, threadId);
                             this.savePersisted();
-                            console.log(`Durevcode restored topic ${threadId} for watched session ${existing.id}`);
+                            this.log.info(`Durevcode restored topic ${threadId} for watched session ${existing.id}`);
                         }
                         await this.drainCreatingThread(telegram, this.engineOrNull(state) ?? reboundEngine, state, threadId, message);
                         return;
@@ -8682,7 +8921,7 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     recovered = await recoveredEngine.getSession(recoveredId);
                 } catch (error) {
-                    console.debug('Durevcode topic recovery read failed:', errorText(error));
+                    this.log.debug('Durevcode topic recovery read failed:', errorText(error));
                     try {
                         await telegram.sendMessage({
                             chat_id: this.chatId(),
@@ -8701,7 +8940,7 @@ export class DurevcodeAgent extends BaseAgent {
                             ? tracked.threadId !== threadId
                             : this.plainLaneChatOfSession(recovered.id) !== null);
                     if (hijack) {
-                        console.warn(
+                        this.log.warn(
                             `Durevcode topic ${threadId} still maps to session ${recovered.id}, but that session ` +
                                 `is already watched elsewhere; the stale link was ignored instead of posting there.`,
                         );
@@ -8717,7 +8956,7 @@ export class DurevcodeAgent extends BaseAgent {
                             recoveredEntry?.engineProvider,
                         );
                         if (state.threadId !== null && state.threadId !== threadId) {
-                            console.warn(
+                            this.log.warn(
                                 `Durevcode topic ${threadId} still maps to session ${recovered.id}, but that session ` +
                                     `is bound to topic ${state.threadId}; the stale link was ignored instead of posting there.`,
                             );
@@ -8728,7 +8967,7 @@ export class DurevcodeAgent extends BaseAgent {
                             this.persistThreadBinding(recovered.id, threadId, true);
                             this.prunePersistedThreadRivals(recovered.id, threadId);
                             this.savePersisted();
-                            console.log(`Durevcode recovered session ${recovered.id} for topic ${threadId} (tag map)`);
+                            this.log.info(`Durevcode recovered session ${recovered.id} for topic ${threadId} (tag map)`);
                             await this.drainCreatingThread(telegram, recoveredEngine, state, threadId, message);
                             return;
                         }
@@ -8739,7 +8978,7 @@ export class DurevcodeAgent extends BaseAgent {
             const explicitTarget = preferredKind !== null;
             const targetProvider = this.providerForKind(targetKind);
             if (!targetProvider) {
-                console.warn(
+                this.log.warn(
                     `Durevcode new-topic session for engine ${targetKind} is not ready ` +
                         `(thread=${threadId}); no session was created.`,
                 );
@@ -8755,15 +8994,27 @@ export class DurevcodeAgent extends BaseAgent {
                 return;
             }
             if (!explicitTarget && this.automaticSessionCreationBlocked()) {
-                console.warn(
+                this.log.warn(
                     `Durevcode new-topic session creation is disabled for the active engine ` +
                         `(thread=${threadId}); no session was created.`,
                 );
                 return;
             }
             const targetEngine = this.engineOrNull({ engine: targetKind }) ?? opencode;
-            const session = await targetEngine.createSession(this.config.durevcode.directory);
+            let session = await targetEngine.createSession(this.config.durevcode.directory);
             this.noteSessionCreated(targetEngine, session);
+            const modelEngine = targetEngine as Pick<OpencodePlugin, 'listModels'> & Partial<Pick<OpencodePlugin, 'setModel'>>;
+            if (targetKind === 'codex' && typeof modelEngine.setModel === 'function') {
+                const category = this.defaultAccessCategory(targetKind, targetProvider);
+                const defaultModel = await this.applyEngineDefaultModel(
+                    targetKind,
+                    targetProvider,
+                    modelEngine as Pick<OpencodePlugin, 'listModels' | 'setModel'>,
+                    session,
+                    category,
+                );
+                if (defaultModel) session = { ...session, model: JSON.stringify(defaultModel) };
+            }
             let state: WatchedSession;
             try {
                 state = await this.attachSession(
@@ -8788,14 +9039,14 @@ export class DurevcodeAgent extends BaseAgent {
             this.persistThreadBinding(session.id, threadId, true);
             this.prunePersistedThreadRivals(session.id, threadId);
             this.savePersisted();
-            console.log(`Durevcode created session ${session.id} for new topic ${threadId} (engine=${targetKind})`);
+            this.log.info(`Durevcode created session ${session.id} for new topic ${threadId} (engine=${targetKind})`);
             await this.drainCreatingThread(telegram, targetEngine, state, threadId, message);
         } catch (error) {
             if (isThreadGoneError(error) || isThreadClosedError(error)) {
-                console.debug(`Durevcode new topic unusable (thread=${threadId}): ${errorText(error)}`);
+                this.log.debug(`Durevcode new topic unusable (thread=${threadId}): ${errorText(error)}`);
                 return;
             }
-            console.error(`Durevcode new-topic session create failed (thread=${threadId}):`, error);
+            this.log.error(`Durevcode new-topic session create failed (thread=${threadId}):`, error);
             try {
                 await telegram.sendMessage({
                     chat_id: this.chatId(),
@@ -8823,7 +9074,7 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     const author = queuedMessage.from;
                     if (author && (author.is_bot || !(await this.isUserPermitted(telegram, author.id)))) {
-                        console.warn(
+                        this.log.warn(
                             `Durevcode queued message denied for user ${author.id ?? 'unknown'} ` +
                                 `(session=${state.session.id} thread=${threadId} message=${queuedMessage.message_id}).`,
                         );
@@ -8844,7 +9095,7 @@ export class DurevcodeAgent extends BaseAgent {
                         this.enqueuePrompt(state, queuedText, null, this.inboundSourceKey(queuedMessage));
                     }
                 } catch (error) {
-                    console.warn(
+                    this.log.warn(
                         `Durevcode queued message failed (session=${state.session.id} thread=${threadId} message=${queuedMessage.message_id}): ${errorText(error)}`,
                     );
                 }
@@ -8941,7 +9192,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.shiftPrompt(state);
             this.consumeLaneHead(state);
             state.queueNotice = 'queue full';
-            console.warn(`Durevcode prompt queue full, dropping oldest prompt (session=${state.session.id}).`);
+            this.log.warn(`Durevcode prompt queue full, dropping oldest prompt (session=${state.session.id}).`);
         }
         const turnChatId = laneChatId === undefined
             ? (state.laneChatId ?? this.config.durevcode.chatId)
@@ -9153,7 +9404,7 @@ export class DurevcodeAgent extends BaseAgent {
             const opencode = this.engineOrNull(state);
             const naturalCommands = this.naturalTextCommandsEnabled();
             if (naturalCommands && opencode && this.matchVoiceStop(text)) {
-                console.debug(`Durevcode voice command: stop (session=${state.session.id}).`);
+                this.log.debug(`Durevcode voice command: stop (session=${state.session.id}).`);
                 await this.stopActiveTarget(telegram, opencode, state);
                 return;
             }
@@ -9169,22 +9420,22 @@ export class DurevcodeAgent extends BaseAgent {
                     return;
                 }
                 if (spoken === 'status') {
-                    console.debug(`Durevcode voice command: status card (session=${state.session.id}).`);
+                    this.log.debug(`Durevcode voice command: status card (session=${state.session.id}).`);
                     await this.sendStatusCard(telegram, state);
                 } else if (spoken === 'settings') {
-                    console.debug(`Durevcode voice command: settings card (session=${state.session.id}).`);
+                    this.log.debug(`Durevcode voice command: settings card (session=${state.session.id}).`);
                     await this.sendSettingsCard(telegram, state);
                 } else if (spoken === 'models') {
-                    console.debug(`Durevcode voice command: model card (session=${state.session.id}).`);
+                    this.log.debug(`Durevcode voice command: model card (session=${state.session.id}).`);
                     await this.sendModelCard(telegram, opencode, state);
                 } else {
-                    console.debug(`Durevcode voice command: mode card (session=${state.session.id}).`);
+                    this.log.debug(`Durevcode voice command: mode card (session=${state.session.id}).`);
                     await this.sendModeCard(telegram, opencode, state);
                 }
                 return;
             }
             if (this.settingBool('watchOnly', voiceScope)) {
-                console.debug(`Durevcode plain mode: transcript posted without prompting (session=${state.session.id}).`);
+                this.log.debug(`Durevcode plain mode: transcript posted without prompting (session=${state.session.id}).`);
                 return;
             }
             if (naturalCommands && opencode && this.matchVoiceContinue(text) && !this.hasRunningWork(state)) {
@@ -9193,7 +9444,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
             this.enqueuePrompt(state, text, undefined, this.inboundSourceKey(message));
         } catch (error) {
-            console.error('Durevcode voice transcription failed:', errorText(error));
+            this.log.error('Durevcode voice transcription failed:', errorText(error));
             await this.safeReply(telegram, state, en.VOICE_FAILED);
         }
     }
@@ -9223,7 +9474,7 @@ export class DurevcodeAgent extends BaseAgent {
             const data = await telegram.downloadFile(fileId);
             return Buffer.isBuffer(data) ? data : Buffer.from(String(data));
         } catch (error) {
-            console.debug(`Durevcode ${label} download failed:`, errorText(error));
+            this.log.debug(`Durevcode ${label} download failed:`, errorText(error));
             await this.safeReply(telegram, state, en.FILE_DOWNLOAD_FAILED);
             return null;
         }
@@ -9256,7 +9507,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             mkdirSync(dir, { recursive: true });
         } catch (error) {
-            console.debug('Durevcode inbox mkdir failed:', errorText(error));
+            this.log.debug('Durevcode inbox mkdir failed:', errorText(error));
             await this.safeReply(telegram, state, en.FILE_STORE_FAILED);
             return;
         }
@@ -9266,7 +9517,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             writeAtomic(join(dir, stored), buffer);
         } catch (error) {
-            console.debug('Durevcode inbox write failed:', errorText(error));
+            this.log.debug('Durevcode inbox write failed:', errorText(error));
             await this.safeReply(telegram, state, en.FILE_STORE_FAILED);
             return;
         } finally {
@@ -9363,13 +9614,13 @@ export class DurevcodeAgent extends BaseAgent {
             }
         });
         child.on('error', (cause: unknown) => {
-            console.warn(`Durevcode CLI run failed to spawn (session=${state.session.id}): ${errorText(cause)}.`);
+            this.log.warn(`Durevcode CLI run failed to spawn (session=${state.session.id}): ${errorText(cause)}.`);
             if (state.cliRun === child) {
                 state.cliRun = null;
                 void this.safeReply(telegram, state, en.CLI_SPAWN_FAILED);
             }
         });
-        console.log(
+        this.log.info(
             `Durevcode prompt executing via CLI fallback (session=${state.session.id})` +
                 (unlandedSec === null ? '.' : ` after ${unlandedSec}s unlanded.`),
         );
@@ -9463,7 +9714,7 @@ export class DurevcodeAgent extends BaseAgent {
                     try {
                         await this.safeReply(telegram, state, note);
                     } catch (error) {
-                        console.debug('Durevcode fanout hold notice failed:', errorText(error));
+                        this.log.debug('Durevcode fanout hold notice failed:', errorText(error));
                     }
                 }
                 return;
@@ -9490,7 +9741,7 @@ export class DurevcodeAgent extends BaseAgent {
                         handoffText = '';
                     }
                 } catch (error) {
-                    console.debug('Durevcode handoff history seed failed:', errorText(error));
+                    this.log.debug('Durevcode handoff history seed failed:', errorText(error));
                 }
             }
         }
@@ -9517,7 +9768,7 @@ export class DurevcodeAgent extends BaseAgent {
                     return;
                 }
             } catch (error) {
-                console.debug('Durevcode CLI-first spawn failed, trying server:', errorText(error));
+                this.log.debug('Durevcode CLI-first spawn failed, trying server:', errorText(error));
             } finally {
                 state.promptPumping = false;
             }
@@ -9563,7 +9814,7 @@ export class DurevcodeAgent extends BaseAgent {
             this.savePersisted();
             state.lastPromptAt = Date.now();
             state.promptErrorText = null;
-            console.log(`Durevcode prompt sent (session=${state.session.id} thread=${state.threadId}) in ${Date.now() - pumpMark}ms.`);
+            this.log.info(`Durevcode prompt sent (session=${state.session.id} thread=${state.threadId}) in ${Date.now() - pumpMark}ms.`);
             await this.ensureStopControl(telegram, state);
             return;
         } catch (error) {
@@ -9616,7 +9867,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await opencode.ensureServer?.();
             } catch {
             }
-            console.warn(
+            this.log.warn(
                 `Durevcode prompt transient failure, keeping it queued (session=${state.session.id}):`,
                 errorText(error),
             );
@@ -9682,7 +9933,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached({ listModels: () => listModels.call(opencode) });
         } catch (error) {
-            console.debug('Durevcode subagent model catalog failed:', errorText(error));
+            this.log.debug('Durevcode subagent model catalog failed:', errorText(error));
             return null;
         }
         const preferred = this.modelProviderOf(state);
@@ -9813,7 +10064,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (typeof opencode.createSession !== 'function') return false;
         const activeRuns = this.contendedRuns.filter((entry) => entry.ownerId === state.session.id && !entry.finished).length;
         if (activeRuns >= SUBAGENT_PARALLEL_CAP) {
-            console.debug(`Durevcode subagent parallel cap reached (${activeRuns}), prompt stays queued (session=${state.session.id}).`);
+            this.log.debug(`Durevcode subagent parallel cap reached (${activeRuns}), prompt stays queued (session=${state.session.id}).`);
             return false;
         }
         let child: SessionRow;
@@ -9822,7 +10073,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (!created) return false;
             child = created;
         } catch (error) {
-            console.debug('Durevcode contended session create failed:', errorText(error));
+            this.log.debug('Durevcode contended session create failed:', errorText(error));
             return false;
         }
         const run: ContendedRun = {
@@ -9857,7 +10108,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 await opencode.setAgent(run.sessionId, state.session.agent);
             } catch (error) {
-                console.debug('Durevcode subagent agent sync failed:', errorText(error));
+                this.log.debug('Durevcode subagent agent sync failed:', errorText(error));
             }
         }
         const modelTarget = await this.resolveSubagentModel(opencode, state);
@@ -9870,11 +10121,11 @@ export class DurevcodeAgent extends BaseAgent {
                     ...(modelTarget.variant ? { variant: modelTarget.variant } : {}),
                 });
             } catch (error) {
-                console.debug('Durevcode subagent model sync failed:', errorText(error));
+                this.log.debug('Durevcode subagent model sync failed:', errorText(error));
             }
             if (!applied) {
                 await opencode.deleteSession?.(run.sessionId).catch(() => undefined);
-                console.warn(`Durevcode subagent model could not be applied (session=${run.sessionId}).`);
+                this.log.warn(`Durevcode subagent model could not be applied (session=${run.sessionId}).`);
                 return false;
             }
         }
@@ -9883,14 +10134,14 @@ export class DurevcodeAgent extends BaseAgent {
             if (!receipt.admitted || receipt.busy) throw new Error('subagent session did not admit the prompt');
             run.receiptId = receipt.messageId ?? null;
         } catch (error) {
-            console.warn('Durevcode subagent prompt failed:', errorText(error));
+            this.log.warn('Durevcode subagent prompt failed:', errorText(error));
             await opencode.deleteSession?.(run.sessionId).catch(() => undefined);
             return false;
         }
         this.contendedRuns.push(run);
         this.managedSubagents.add(run.sessionId);
         this.evictOldestEntries(this.managedSubagents, MANAGED_SUBAGENT_CAP);
-        console.log(`Durevcode contended prompt routed to a parallel subagent (session=${state.session.id} subagent=${run.sessionId}).`);
+        this.log.info(`Durevcode contended prompt routed to a parallel subagent (session=${state.session.id} subagent=${run.sessionId}).`);
         const parallel = this.contendedRuns.filter((entry) => entry.ownerId === state.session.id && !entry.finished).length;
         const runPack = this.lp(this.runScopeOf(run));
         run.dispatchMessageId = (await this.subagentSend(
@@ -9952,11 +10203,11 @@ export class DurevcodeAgent extends BaseAgent {
                         }
                         continue;
                     } catch (retryError) {
-                        console.debug('Durevcode subagent resend failed:', errorText(retryError));
+                        this.log.debug('Durevcode subagent resend failed:', errorText(retryError));
                     }
                     return { firstId: firstMessageId, delivered, total: parts.length, remaining: parts.slice(i).join('') };
                 }
-                console.debug('Durevcode subagent send failed:', errorText(error));
+                this.log.debug('Durevcode subagent send failed:', errorText(error));
                 return { firstId: firstMessageId, delivered, total: parts.length, remaining: parts.slice(i).join('') };
             }
         }
@@ -10016,11 +10267,11 @@ export class DurevcodeAgent extends BaseAgent {
                 run.finishedAt = previousFinishedAt;
                 run.turnComplete = true;
             }
-            console.warn(`Durevcode subagent follow-up failed (subagent=${run.sessionId}): ${errorText(error)}`);
+            this.log.warn(`Durevcode subagent follow-up failed (subagent=${run.sessionId}): ${errorText(error)}`);
             await this.safeReply(telegram, state, pack.SUBAGENT_CONTINUE_FAILED);
             return;
         }
-        console.log(`Durevcode subagent follow-up queued (owner=${state.session.id} subagent=${run.sessionId}).`);
+        this.log.info(`Durevcode subagent follow-up queued (owner=${state.session.id} subagent=${run.sessionId}).`);
         await this.subagentSend(telegram, run, pack.SUBAGENT_CONTINUED, true);
     }
 
@@ -10038,7 +10289,7 @@ export class DurevcodeAgent extends BaseAgent {
             run.landed = false;
             run.lastEventAt = Date.now();
         } catch (error) {
-            console.debug('Durevcode subagent nudge failed:', errorText(error));
+            this.log.debug('Durevcode subagent nudge failed:', errorText(error));
             await this.subagentSend(telegram, run, pack.SUBAGENT_CONTINUE_FAILED);
         }
     }
@@ -10100,7 +10351,7 @@ export class DurevcodeAgent extends BaseAgent {
                 { priority: 'interactive' },
             );
         } catch (error) {
-            console.debug('Durevcode subagents card send failed:', errorText(error));
+            this.log.debug('Durevcode subagents card send failed:', errorText(error));
         }
     }
 
@@ -10117,7 +10368,7 @@ export class DurevcodeAgent extends BaseAgent {
                 Math.max(NATIVE_SUBAGENT_SCAN_LIMIT, (this.config.durevcode.maxSessions ?? 0) * AUTO_PICK_WINDOW_MULT),
             );
         } catch (error) {
-            console.debug('Durevcode native subagent list failed:', errorText(error));
+            this.log.debug('Durevcode native subagent list failed:', errorText(error));
             return [];
         }
         const cutoff = maxAgeMs > 0 ? Date.now() - maxAgeMs : 0;
@@ -10200,7 +10451,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.trackSubagentMessage(chatId, sent.message_id, run.sessionId);
             } catch (error) {
                 if (isRateLimitError(error)) this.absorbRateLimit('topic-send', error, 'subagent thinking', run.ownerId);
-                else console.debug('Durevcode subagent thinking paint failed:', errorText(error));
+                else this.log.debug('Durevcode subagent thinking paint failed:', errorText(error));
             }
             return;
         }
@@ -10214,7 +10465,7 @@ export class DurevcodeAgent extends BaseAgent {
                 return;
             }
             if (isRateLimitError(error)) this.absorbRateLimit('topic-edit', error, 'subagent thinking', run.ownerId);
-            else console.debug('Durevcode subagent thinking edit failed:', errorText(error));
+            else this.log.debug('Durevcode subagent thinking edit failed:', errorText(error));
         }
     }
 
@@ -10232,7 +10483,7 @@ export class DurevcodeAgent extends BaseAgent {
         } catch (error) {
             if (isMessageNotModifiedError(error) || isMessageGoneError(error)) return;
             if (isRateLimitError(error)) this.absorbRateLimit('topic-edit', error, 'subagent thought', run.ownerId);
-            else console.debug('Durevcode subagent thought fold failed:', errorText(error));
+            else this.log.debug('Durevcode subagent thought fold failed:', errorText(error));
         }
     }
 
@@ -10246,7 +10497,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
         } catch (error) {
             if (!isMessageNotModifiedError(error) && !isMessageGoneError(error)) {
-                console.debug('Durevcode subagent stop card reset failed:', errorText(error));
+                this.log.debug('Durevcode subagent stop card reset failed:', errorText(error));
             }
         }
     }
@@ -10263,7 +10514,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 await opencode.interruptSession(run.sessionId);
             } catch (error) {
-                console.debug('Durevcode failed subagent interrupt failed:', errorText(error));
+                this.log.debug('Durevcode failed subagent interrupt failed:', errorText(error));
             }
         }
         run.finished = true;
@@ -10289,7 +10540,7 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     run.landed = await opencode.hasMessage(run.sessionId, run.receiptId);
                 } catch (error) {
-                    console.debug('Durevcode subagent confirm failed:', errorText(error));
+                    this.log.debug('Durevcode subagent confirm failed:', errorText(error));
                 }
                 if (!run.landed) return;
             }
@@ -10306,7 +10557,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             pairs = await opencode.readEvents(run.sessionId, EVENT_READ_LIMIT);
         } catch (error) {
-            console.debug('Durevcode subagent parts read failed:', errorText(error));
+            this.log.debug('Durevcode subagent parts read failed:', errorText(error));
             return;
         }
         for (const { key, event } of pairs) {
@@ -10353,7 +10604,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (run.turnComplete && !run.finished) {
             run.finished = true;
             run.finishedAt = Date.now();
-            this.logger.info(`Durevcode subagent finished (owner=${run.ownerId} subagent=${run.sessionId}).`);
+            this.log.info(`Durevcode subagent finished (owner=${run.ownerId} subagent=${run.sessionId}).`);
             await this.foldSubagentThinking(telegram, run);
             const runScope = this.runScopeOf(run);
             const en = this.lp(runScope);
@@ -10398,7 +10649,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 await opencode?.interruptSession(run.sessionId);
             } catch (error) {
-                console.debug('Durevcode subagent interrupt failed:', errorText(error));
+                this.log.debug('Durevcode subagent interrupt failed:', errorText(error));
             }
             run.finished = true;
             run.finishedAt = Date.now();
@@ -10424,7 +10675,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const interrupted = await opencode.interruptSession(row.id);
                 if (interrupted === true) stopped += 1;
             } catch (error) {
-                console.debug('Durevcode native subagent interrupt failed:', errorText(error));
+                this.log.debug('Durevcode native subagent interrupt failed:', errorText(error));
             }
         }
         if (stopped > 0 && announce) {
@@ -10457,7 +10708,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached(opencode);
         } catch (error) {
-            console.debug('Durevcode model list failed:', errorText(error));
+            this.log.debug('Durevcode model list failed:', errorText(error));
             await this.safeReply(telegram, state, en.COULD_NOT_LOAD_MODELS);
             return;
         }
@@ -10493,7 +10744,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             state.modelCardMessageId = await this.deliverMessage(telegram, state, text, markup, { priority: 'interactive' });
         } catch (error) {
-            console.debug('Durevcode model card failed:', errorText(error));
+            this.log.debug('Durevcode model card failed:', errorText(error));
         }
     }
 
@@ -10542,7 +10793,7 @@ export class DurevcodeAgent extends BaseAgent {
                     return;
                 }
                 if (isMessageGoneError(error)) state.modelCardMessageId = null;
-                console.debug('Durevcode model card edit failed:', errorText(error));
+                this.log.debug('Durevcode model card edit failed:', errorText(error));
             }
         }
         try {
@@ -10554,313 +10805,34 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private doctorBinaryPresent(value: string): boolean {
-        const bin = String(value || '').trim();
-        if (!bin) return false;
-        if (bin.includes('/')) {
-            try {
-                accessSync(bin, fsConstants.X_OK);
-                return true;
-            } catch {
-                return false;
-            }
-        }
-        for (const dir of (process.env.PATH || '').split(':')) {
-            if (!dir) continue;
-            try {
-                accessSync(join(dir, bin), fsConstants.X_OK);
-                return true;
-            } catch {
-            }
-        }
-        return false;
+        return checkDoctorBinaryPresent(value);
     }
 
     private doctorChecks(): DoctorCheckView[] {
-        const checks: DoctorCheckView[] = [];
-        const add = (id: DoctorCheckId, status: 'ok' | 'warn' | 'fail', detail: string): void => {
-            checks.push({ id, status, detail });
-        };
-
-        const lockPaths = [
-            lockPathFor(this.config.durevcode.statePath),
-            sharedChatLockPath(this.config.durevcode.chatId),
-        ];
-        let lockStatus: 'ok' | 'warn' | 'fail' = 'ok';
-        const lockParts: string[] = [];
-        for (const lockPath of lockPaths) {
-            if (!existsSync(lockPath)) {
-                lockParts.push(`${basename(lockPath)}:missing`);
-                if (lockStatus === 'ok') lockStatus = 'warn';
-                continue;
-            }
-            try {
-                const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
-                const pid = typeof parsed.pid === 'number' && Number.isFinite(parsed.pid) ? Math.floor(parsed.pid) : 0;
-                const own = pid === process.pid;
-                const alive = pid > 0 && isPidAlive(pid);
-                lockParts.push(`${basename(lockPath)}:pid ${pid}${own ? ' (current)' : alive ? ' (alive)' : ' (stale)'}`);
-                if (!own && alive) lockStatus = 'fail';
-                else if (!alive && lockStatus === 'ok') lockStatus = 'warn';
-            } catch {
-                lockParts.push(`${basename(lockPath)}:unreadable`);
-                if (lockStatus === 'ok') lockStatus = 'warn';
-            }
-        }
-        add('locks', lockStatus, lockParts.join(' · '));
-
-        const statePath = this.config.durevcode.statePath;
-        try {
-            accessSync(dirname(statePath), fsConstants.W_OK);
-            if (existsSync(statePath)) {
-                const stat = statSync(statePath);
-                const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as unknown;
-                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('state root is not an object');
-                add('state', 'ok', `${statePath} · ${stat.size}B · writable`);
-            } else {
-                add('state', 'ok', `${statePath} · new · dir writable`);
-            }
-        } catch (error) {
-            add('state', 'fail', `${statePath} · ${errorText(error)}`);
-        }
-
-        let engineInfo: {
-            path: string;
-            recovery?: {
-                migratedFrom: string | null;
-                recoveredFrom: string | null;
-                corruptFiles: string[];
-                skippedJournalLines: number;
-                lastWriteError: string | null;
-            };
-        } | null = null;
-        try {
-            const plugin = this.engineOrNull({ engine: 'durevengine' }) as unknown as {
-                storeInfo?: () => {
-                    path: string;
-                    recovery: {
-                        migratedFrom: string | null;
-                        recoveredFrom: string | null;
-                        corruptFiles: string[];
-                        skippedJournalLines: number;
-                        lastWriteError: string | null;
-                    };
-                };
-            } | null;
-            if (plugin && typeof plugin.storeInfo === 'function') engineInfo = plugin.storeInfo();
-        } catch {
-            engineInfo = null;
-        }
-        const engineStorePath = engineInfo?.path
-            || this.config.engineStatePath
-            || process.env.DUREVCODE_ENGINE_STATE_PATH
-            || join(homedir(), '.local', 'share', 'durevcode', 'engine.json');
-        try {
-            accessSync(dirname(engineStorePath), fsConstants.W_OK);
-            let detail = `path=${engineStorePath}`;
-            let engineStatus: 'ok' | 'warn' | 'fail' = 'ok';
-            if (existsSync(engineStorePath)) {
-                const stat = statSync(engineStorePath);
-                const head = readFileSync(engineStorePath).subarray(0, 15).toString('latin1');
-                const sqlite = head === 'SQLite format 3';
-                detail += ` · ${stat.size}B · ${sqlite ? 'sqlite-wal' : 'legacy-json'}`;
-                if (!sqlite) engineStatus = 'warn';
-            } else {
-                detail += ' · new';
-            }
-            if (engineInfo?.recovery?.lastWriteError) engineStatus = 'fail';
-            else if (
-                engineStatus === 'ok'
-                && engineInfo?.recovery
-                && ((engineInfo.recovery.corruptFiles?.length ?? 0) > 0 || engineInfo.recovery.skippedJournalLines > 0)
-            ) engineStatus = 'warn';
-            add('engineStorage', engineStatus, detail);
-            if (engineInfo?.recovery) {
-                const recovery = engineInfo.recovery;
-                const recoveryDetail = [
-                    `migrated=${recovery.migratedFrom === null ? 'no' : 'yes'}`,
-                    `recovered=${recovery.recoveredFrom === null ? 'no' : 'yes'}`,
-                    `corrupt=${recovery.corruptFiles?.length ?? 0}`,
-                    `skippedJournal=${recovery.skippedJournalLines}`,
-                    `lastError=${recovery.lastWriteError ?? 'none'}`,
-                ].join(' · ');
-                const recoveryStatus: 'ok' | 'warn' | 'fail' = recovery.lastWriteError
-                    ? 'fail'
-                    : (recovery.recoveredFrom !== null || (recovery.corruptFiles?.length ?? 0) > 0 || recovery.skippedJournalLines > 0)
-                        ? 'warn'
-                        : 'ok';
-                add('recovery', recoveryStatus, recoveryDetail);
-            }
-        } catch (error) {
-            add('engineStorage', 'fail', `path=${engineStorePath} · ${errorText(error)}`);
-        }
-
-        const permissionsPath = this.config.permissionsPath
-            || process.env.DUREVCODE_PERMISSIONS_PATH
-            || join(homedir(), '.local', 'share', 'durevcode', 'permissions.db');
-        try {
-            accessSync(dirname(permissionsPath), fsConstants.W_OK);
-            if (existsSync(permissionsPath)) {
-                const stat = statSync(permissionsPath);
-                add('permissions', 'ok', `${permissionsPath} · ${stat.size}B`);
-            } else {
-                add('permissions', 'ok', `${permissionsPath} · new · dir writable`);
-            }
-        } catch (error) {
-            add('permissions', 'fail', `${permissionsPath} · ${errorText(error)}`);
-        }
-
-        const bridgePath = process.env.DUREVCODE_TOOL_BRIDGE_DIR || join(tmpdir(), 'durevcode-tool-bridge');
-        try {
-            if (existsSync(bridgePath)) {
-                const lstat = lstatSync(bridgePath);
-                if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
-                    add('bridge', 'fail', `${bridgePath} · not a real directory`);
-                } else if (typeof process.getuid === 'function' && lstat.uid !== process.getuid()) {
-                    add('bridge', 'fail', `${bridgePath} · owned by another user`);
-                } else {
-                    accessSync(bridgePath, fsConstants.W_OK);
-                    add('bridge', 'ok', `${bridgePath} · writable`);
-                }
-            } else {
-                accessSync(dirname(bridgePath), fsConstants.W_OK);
-                add('bridge', 'ok', `${bridgePath} · new · parent writable`);
-            }
-        } catch (error) {
-            add('bridge', 'fail', `${bridgePath} · ${errorText(error)}`);
-        }
-
-        const dseekPlugin = this.engineOrNull({ engine: 'dseek' }) as unknown as { resolvedBinPath?: () => string } | null;
-        const binaryChecks = [
-            { name: 'opencode', bin: this.config.opencode.binPath || process.env.OPENCODE_BIN || 'opencode', active: this.activeEngine === 'opencode' },
-            { name: 'claude', bin: this.claudeCodeConfig().binPath, active: this.activeEngine === 'claudecode' },
-            { name: 'dseek', bin: dseekPlugin?.resolvedBinPath?.() ?? this.dseekConfig().binPath, active: this.activeEngine === 'dseek' },
-        ];
-        let binaryStatus: 'ok' | 'warn' | 'fail' = 'ok';
-        const binaryParts: string[] = [];
-        for (const item of binaryChecks) {
-            const present = this.doctorBinaryPresent(item.bin);
-            binaryParts.push(`${item.name}=${present ? 'ok' : 'missing'} (${item.bin})`);
-            if (!present) {
-                if (item.active) binaryStatus = 'fail';
-                else if (binaryStatus === 'ok') binaryStatus = 'warn';
-            }
-        }
-        add('binaries', binaryStatus, binaryParts.join(' · '));
-
-        const eventServerEnabled = !['0', 'false', 'no', 'off'].includes((process.env.DUREVENGINE_EVENT_SERVER || '').trim().toLowerCase());
-        const eventHost = (process.env.DUREVENGINE_EVENT_HOST || '127.0.0.1').trim();
-        const eventPort = (process.env.DUREVENGINE_EVENT_PORT || '0').trim();
-        const eventToken = (process.env.DUREVENGINE_EVENT_TOKEN || '').trim();
-        const loopback = eventHost === '127.0.0.1' || eventHost === '::1' || eventHost === 'localhost';
-        if (!eventServerEnabled) {
-            add('eventServer', 'warn', 'disabled · polling only');
-        } else if (!loopback && !eventToken) {
-            add('eventServer', 'fail', `host=${eventHost} port=${eventPort} · token=missing`);
-        } else {
-            add('eventServer', 'ok', `host=${eventHost} port=${eventPort} · token=${eventToken ? 'set' : 'loopback-only'}`);
-        }
-
-        const usedKinds = new Set<DurevengineKind>([this.activeEngine]);
-        for (const state of this.watched.values()) usedKinds.add(this.engineKindOf(state));
-        let streamStatus: 'ok' | 'warn' | 'fail' = 'ok';
-        const streamParts: string[] = [];
-        for (const kind of usedKinds) {
-            const status = this.eventSources.get(kind)?.status();
-            if (!status) {
-                streamParts.push(`${kind}=none`);
-                if (kind === this.activeEngine && streamStatus === 'ok') streamStatus = 'warn';
-                continue;
-            }
-            streamParts.push(
-                `${kind}=${status.transport}/${status.state} reconnects=${status.reconnects} resync=${status.resyncs}`
-                + (status.lastError ? ` error=${status.lastError}` : ''),
-            );
-            if (status.state === 'reconnecting' || status.state === 'disabled' || status.state === 'stopped') {
-                if (streamStatus === 'ok') streamStatus = 'warn';
-            }
-        }
-        add('eventStream', streamStatus, streamParts.join(' · '));
-
-        let watcherDetail = 'not running';
-        let watcherStatus: 'ok' | 'warn' | 'fail' = 'ok';
-        try {
-            const claude = this.engineOrNull({ engine: 'claudecode' }) as unknown as {
-                watcherStatus?: () => {
-                    mode: string;
-                    lastTickAt: number;
-                    lastWatchAt: number;
-                    watchError?: string | null;
-                    files?: number;
-                    pendingFiles?: number;
-                    deliveryLagMs?: number;
-                } | null;
-            } | null;
-            const watcher = claude?.watcherStatus?.() ?? null;
-            if (watcher) {
-                watcherDetail = `${watcher.mode} · files=${watcher.files ?? 0} pending=${watcher.pendingFiles ?? 0} lag=${watcher.deliveryLagMs ?? 0}ms`
-                    + ` · lastWatch=${watcher.lastWatchAt || 0} lastTick=${watcher.lastTickAt || 0}`
-                    + (watcher.watchError ? ` · error=${watcher.watchError}` : '');
-                if (watcher.watchError) watcherStatus = 'warn';
-            } else if (this.activeEngine === 'claudecode') {
-                watcherStatus = 'warn';
-                watcherDetail = 'watcher unavailable';
-            }
-        } catch (error) {
-            watcherStatus = 'warn';
-            watcherDetail = error instanceof Error ? error.message : String(error);
-        }
-        add('watcher', watcherStatus, watcherDetail);
-
-        const healthEntries = [...this.engineHealth.entries()];
-        if (healthEntries.length === 0) {
-            add('health', 'warn', 'no health samples yet');
-        } else {
-            const now = Date.now();
-            const parts: string[] = [];
-            let healthStatus: 'ok' | 'warn' | 'fail' = 'ok';
-            for (const [kind, health] of healthEntries) {
-                parts.push(`${kind}=${health.ok ? 'ok' : 'failed'} ${Math.max(0, Math.round((now - health.at) / 1000))}s ago${health.error ? ` (${health.error})` : ''}`);
-                if (!health.ok && healthStatus === 'ok') healthStatus = 'warn';
-            }
-            add('health', healthStatus, parts.join(' · '));
-        }
-
-        let queued = 0;
-        let pendingEvents = 0;
-        let activeSessions = 0;
-        for (const state of this.watched.values()) {
-            queued += state.promptQueue.length;
-            pendingEvents += state.pending.length;
-            if (!state.turnComplete) activeSessions += 1;
-        }
-        const activeRuns = this.contendedRuns.filter((run) => !run.finished).length;
-        const backoffActive = this.chatBackoffMs(this.config.durevcode.chatId) > 0 || Date.now() < this.upstreamBackoffUntil;
-        add(
-            'queues',
-            backoffActive ? 'warn' : 'ok',
-            `watched=${this.watched.size} active=${activeSessions} queued=${queued} pending=${pendingEvents}`
-            + ` inFlight=${this.serverEventInFlight.size} subagents=${activeRuns} timers=${this.wakeTimers.size + this.liveWakeTimers.size}`
-            + (backoffActive ? ' · backoff active' : ''),
-        );
-
-        const deprecated = ['DUREVCODE_POLL_FANOUT', 'DUREVCODE_PLAIN_MODE']
-            .filter((name) => process.env[name] !== undefined && process.env[name] !== '');
-        const missingEnv: string[] = [];
-        if (!process.env.TELEGRAM_BOT_API_TOKEN) missingEnv.push('TELEGRAM_BOT_API_TOKEN');
-        if (!process.env.DUREVCODE_CHAT_ID) missingEnv.push('DUREVCODE_CHAT_ID');
-        const envWarnings: string[] = [];
-        if (deprecated.length > 0) envWarnings.push(`deprecated=${deprecated.join(',')}`);
-        if (this.config.durevcode.allowedUsers.length === 0 && this.config.durevcode.chatId < 0) {
-            envWarnings.push('DUREVCODE_ALLOWED_USERS=empty');
-        }
-        if (missingEnv.length > 0) {
-            add('env', 'fail', `missing=${missingEnv.join(',')}${envWarnings.length > 0 ? ` · ${envWarnings.join(' · ')}` : ''}`);
-        } else if (envWarnings.length > 0) {
-            add('env', 'warn', envWarnings.join(' · '));
-        } else {
-            add('env', 'ok', 'required variables set');
-        }
-        return checks;
+        return collectDoctorChecks({
+            statePath: this.config.durevcode.statePath,
+            chatId: this.config.durevcode.chatId,
+            allowedUsers: this.config.durevcode.allowedUsers,
+            permissionsPath: this.config.permissionsPath,
+            engineStatePath: this.config.engineStatePath,
+            opencodeBinPath: this.config.opencode.binPath,
+            activeEngine: this.activeEngine,
+            watched: this.watched,
+            eventSources: this.eventSources,
+            engineHealth: this.engineHealth,
+            contendedRuns: this.contendedRuns,
+            serverEventInFlight: this.serverEventInFlight,
+            wakeTimers: this.wakeTimers,
+            liveWakeTimers: this.liveWakeTimers,
+            upstreamBackoffUntil: this.upstreamBackoffUntil,
+            chatBackoffMs: (chatId) => this.chatBackoffMs(chatId),
+            engineKindOf: (state) => this.engineKindOf(state as Pick<WatchedSession, 'engine'> | null | undefined),
+            engineOrNull: (state) => this.engineOrNull(state as Pick<WatchedSession, 'engine' | 'engineProvider'> | null | undefined),
+            claudeCodeConfig: () => this.claudeCodeConfig(),
+            dseekConfig: () => this.dseekConfig(),
+            codexConfig: () => this.codexConfig(),
+            binaryPresent: (value) => this.doctorBinaryPresent(value),
+        });
     }
 
     private reportStartupDoctor(): void {
@@ -10868,15 +10840,15 @@ export class DurevcodeAgent extends BaseAgent {
             const checks = this.doctorChecks();
             const problems = checks.filter((check) => check.status !== 'ok');
             if (problems.length === 0) {
-                console.log('Durevcode doctor: all checks passed.');
+                this.log.info('Durevcode doctor: all checks passed.');
                 return;
             }
-            console.warn(
+            this.log.warn(
                 `Durevcode doctor: ${problems.length} warning(s)/failure(s): `
                 + problems.map((check) => `${check.id}=${check.status} (${check.detail})`).join('; '),
             );
         } catch (error) {
-            console.warn('Durevcode doctor startup check failed:', errorText(error));
+            this.log.warn('Durevcode doctor startup check failed:', errorText(error));
         }
     }
 
@@ -10994,7 +10966,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await this.deliverMessage(telegram, state, text, markup, { priority: 'interactive' });
         } catch (error) {
-            console.debug('Durevcode status card send failed:', errorText(error));
+            this.log.debug('Durevcode status card send failed:', errorText(error));
         }
     }
 
@@ -11018,7 +10990,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-edit', error, 'status card', state.session.id);
                 return;
             }
-            console.debug('Durevcode status card edit failed:', errorText(error));
+            this.log.debug('Durevcode status card edit failed:', errorText(error));
         }
     }
 
@@ -11035,7 +11007,8 @@ export class DurevcodeAgent extends BaseAgent {
             ? mark.snapshot.input + mark.snapshot.cacheRead + mark.snapshot.cacheWrite
             : session.tokens_input + session.tokens_output + session.tokens_reasoning;
         const title = mark?.appliedTopicName ?? session.title;
-        return en.sessionRowLabel(title, mark !== null && !mark.turnComplete, occupancy, session.cost);
+        const cost = mark ? this.estimatedCostOf(mark) : session.cost;
+        return en.sessionRowLabel(title, mark !== null && !mark.turnComplete, occupancy, cost);
     }
 
     private sessionsCardPairs(extras: SessionRow[]): Array<{ session: SessionRow; mark: WatchedSession | null }> {
@@ -11078,7 +11051,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             ids = await this.resolveSessionIds();
         } catch (error) {
-            console.debug('Durevcode plain sessions lookup failed:', errorText(error));
+            this.log.debug('Durevcode plain sessions lookup failed:', errorText(error));
             return [];
         }
         const need = ids.filter((id) => !this.watched.has(id)).slice(0, this.config.durevcode.maxSessions);
@@ -11088,7 +11061,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const row = await opencode.getSession(id);
                 if (row) rows.push(row);
             } catch (error) {
-                console.debug(`Durevcode plain session preview failed (${id}):`, errorText(error));
+                this.log.debug(`Durevcode plain session preview failed (${id}):`, errorText(error));
             }
         }
         return rows;
@@ -11106,7 +11079,7 @@ export class DurevcodeAgent extends BaseAgent {
                 { priority: 'interactive' },
             );
         } catch (error) {
-            console.debug('Durevcode sessions card send failed:', errorText(error));
+            this.log.debug('Durevcode sessions card send failed:', errorText(error));
         }
     }
 
@@ -11126,7 +11099,7 @@ export class DurevcodeAgent extends BaseAgent {
                 reply_markup: this.statusCardMarkup(target),
             });
         } catch (error) {
-            console.debug('Durevcode session focus card send failed:', errorText(error));
+            this.log.debug('Durevcode session focus card send failed:', errorText(error));
         }
     }
 
@@ -11246,17 +11219,18 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private async collectEngineHandoff(
-        plugin: Pick<OpencodePlugin, 'readEvents'> | null,
+        plugin: Partial<Pick<OpencodePlugin, 'readEvents'>> | null,
         sessionId: string,
         from: DurevengineKind,
+        force = false,
     ): Promise<string | null> {
-        if (!this.engineHandoffEnabled) return null;
+        if (!this.engineHandoffEnabled && !force) return null;
         if (!plugin || typeof plugin.readEvents !== 'function') return null;
         let pairs: SessionEvent[];
         try {
             pairs = await plugin.readEvents(sessionId, 200);
         } catch (error) {
-            console.debug(`Durevcode handoff read failed (session=${sessionId}, engine=${from}):`, errorText(error));
+            this.log.debug(`Durevcode handoff read failed (session=${sessionId}, engine=${from}):`, errorText(error));
             return null;
         }
         const entries: Array<{ role: 'user' | 'assistant' | 'tool' | 'files'; text: string; at: number }> = [];
@@ -11368,7 +11342,7 @@ export class DurevcodeAgent extends BaseAgent {
     private patchWhisperPlugin(patch: { language?: string; threads?: number; autoServe?: boolean }): void {
         const plugin = this.getPlugin<WhisperPlugin>(PLUGIN_NAMES.WHISPER);
         if (!plugin) return;
-        void plugin.applySettings(patch).catch((error) => console.debug('Durevcode whisper settings patch failed:', errorText(error)));
+        void plugin.applySettings(patch).catch((error) => this.log.debug('Durevcode whisper settings patch failed:', errorText(error)));
     }
 
     private applySetting(key: string, value: boolean | number | string): void {
@@ -11474,55 +11448,35 @@ export class DurevcodeAgent extends BaseAgent {
 
     private settingDisplay(def: SettingDef, scope: string): string {
         const en = this.lp(scope);
-        const value = this.settingValue(def.key, scope);
-        if (def.bool) return en.settingOnOff(value === true);
-        if (def.key === 'chatLang' && value === 'bot') return `bot · ${botLangOf()}`;
-        return String(value);
+        return settingDisplayText(en, def, this.settingValue(def.key, scope), botLangOf());
     }
 
     private settingsCardText(scope: string): string {
         const en = this.lp(scope);
-        const where = scope.startsWith('t') ? 'topic' : 'chat';
-        return en.settingsCardText(
-            SETTINGS_DEFS
-                .filter((def) => !LANGUAGE_SETTING_KEYS.has(def.key))
-                .map((def) => ({ label: en.settingsLabel(def.key), display: this.settingDisplay(def, scope) })),
-            where,
+        return buildSettingsCardText(
+            en,
+            scope.startsWith('t'),
+            (key) => this.settingValue(key, scope),
+            botLangOf(),
         );
     }
 
     private settingButtons(scope: string): InlineKeyboardButton[] {
         const en = this.lp(scope);
-        const buttons: InlineKeyboardButton[] = SETTINGS_DEFS
-            .filter((def) => !LANGUAGE_SETTING_KEYS.has(def.key))
-            .map((def) => ({
-                text: `${en.settingsLabel(def.key)} · ${this.settingDisplay(def, scope)}`,
-                callback_data: `set:${def.key}`,
-            }));
-        buttons.push({ text: en.SETTINGS_RESET_ALL, callback_data: 'set:reset' });
-        return buttons;
+        return buildSettingButtons(en, (key) => this.settingValue(key, scope), botLangOf());
     }
 
     private settingsCardMarkup(scope: string): InlineKeyboardMarkup {
-        const buttons = this.settingButtons(scope);
-        if (this.settingBool('twoColumns', scope)) {
-            const rows: InlineKeyboardButton[][] = [];
-            const last = buttons.length > 0 && buttons[buttons.length - 1].callback_data === 'set:reset'
-                ? buttons.slice(0, -1)
-                : buttons;
-            for (let i = 0; i < last.length; i += 2) rows.push(last.slice(i, i + 2));
-            if (last.length !== buttons.length) rows.push([buttons[buttons.length - 1]]);
-            return { inline_keyboard: rows };
-        }
-        return { inline_keyboard: buttons.map((button) => [button]) };
+        return buildSettingsCardMarkup(
+            this.settingButtons(scope),
+            this.settingBool('twoColumns', scope),
+        );
     }
 
     private relabeledSettingsMarkup(scope: string, current: InlineKeyboardButton[][] | undefined): InlineKeyboardMarkup {
-        if (!current || current.length === 0) return this.settingsCardMarkup(scope);
         const buttons = this.settingButtons(scope);
-        if (current.flat().length !== buttons.length) return this.settingsCardMarkup(scope);
-        let index = 0;
-        return { inline_keyboard: current.map((row) => row.map(() => buttons[index++])) };
+        const fallback = buildSettingsCardMarkup(buttons, this.settingBool('twoColumns', scope));
+        return relabelButtons(current, buttons, fallback);
     }
 
     private async sendSettingsCard(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
@@ -11536,7 +11490,7 @@ export class DurevcodeAgent extends BaseAgent {
                 { priority: 'interactive' },
             );
         } catch (error) {
-            console.debug('Durevcode settings card send failed:', errorText(error));
+            this.log.debug('Durevcode settings card send failed:', errorText(error));
         }
     }
 
@@ -11562,45 +11516,32 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-edit', error, 'settings card', state.session.id);
                 return;
             }
-            console.debug('Durevcode settings card edit failed:', errorText(error));
+            this.log.debug('Durevcode settings card edit failed:', errorText(error));
         }
     }
 
     private langButtons(scope: string): InlineKeyboardButton[] {
         const en = this.lp(scope);
-        const option = (def: SettingDef, code: string): InlineKeyboardButton => {
-            const label = en.LANG_NAMES[code] ?? code;
-            return {
-                text: code === String(this.settingValue(def.key, scope)) ? `${EMOJI.check} ${label}` : label,
-                callback_data: `lang:${def.key === 'lang' ? 'bot' : 'chat'}:${code}`,
-            };
-        };
-        return [
-            ...['en', 'ru', 'zh', 'hi'].map((code) => option(LANG_SETTING_DEFS[0], code)),
-            ...['en', 'ru', 'zh', 'hi'].map((code) => option(LANG_SETTING_DEFS[1], code)),
-        ];
+        return buildLangButtons(en, (key) => this.settingValue(key, scope));
     }
 
     private langsCardText(scope: string): string {
         const en = this.lp(scope);
-        const where = scope.startsWith('t') ? 'topic' : 'chat';
-        return en.langsCardText(
-            LANG_SETTING_DEFS.map((def) => ({ label: en.settingsLabel(def.key), display: this.settingDisplay(def, scope) })),
-            where,
+        return buildLangsCardText(
+            en,
+            scope.startsWith('t'),
+            (key) => this.settingValue(key, scope),
+            botLangOf(),
         );
     }
 
     private langsCardMarkup(scope: string): InlineKeyboardMarkup {
-        const buttons = this.langButtons(scope);
-        return { inline_keyboard: [buttons.slice(0, 4), buttons.slice(4)] };
+        return buildLangsCardMarkup(this.langButtons(scope));
     }
 
     private relabeledLangsMarkup(scope: string, current: InlineKeyboardButton[][] | undefined): InlineKeyboardMarkup {
-        if (!current || current.length === 0) return this.langsCardMarkup(scope);
         const buttons = this.langButtons(scope);
-        if (current.flat().length !== buttons.length) return this.langsCardMarkup(scope);
-        let index = 0;
-        return { inline_keyboard: current.map((row) => row.map(() => buttons[index++])) };
+        return relabelButtons(current, buttons, buildLangsCardMarkup(buttons));
     }
 
     private async sendLangsCard(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
@@ -11614,7 +11555,7 @@ export class DurevcodeAgent extends BaseAgent {
                 { priority: 'interactive' },
             );
         } catch (error) {
-            console.debug('Durevcode langs card send failed:', errorText(error));
+            this.log.debug('Durevcode langs card send failed:', errorText(error));
         }
     }
 
@@ -11640,7 +11581,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-edit', error, 'langs card', state.session.id);
                 return;
             }
-            console.debug('Durevcode langs card edit failed:', errorText(error));
+            this.log.debug('Durevcode langs card edit failed:', errorText(error));
         }
     }
 
@@ -11654,9 +11595,9 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 await this.registerPlugin(new WhisperPlugin());
                 await this.activatePlugin(PLUGIN_NAMES.WHISPER, whisper);
-                console.log('Durevcode whisper: plugin activated on demand (settings)');
+                this.log.info('Durevcode whisper: plugin activated on demand (settings)');
             } catch (error) {
-                console.debug('Durevcode whisper plugin activation failed:', errorText(error));
+                this.log.debug('Durevcode whisper plugin activation failed:', errorText(error));
             } finally {
                 this.whisperActivating = null;
             }
@@ -11690,7 +11631,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (agents.length === 0) return null;
             return pickModeAgents(agents);
         } catch (error) {
-            console.debug('Durevcode agent list failed:', errorText(error));
+            this.log.debug('Durevcode agent list failed:', errorText(error));
             return null;
         }
     }
@@ -11721,7 +11662,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             switched = await opencode.setAgent(state.session.id, agentId);
         } catch (error) {
-            console.debug('Durevcode mode switch failed:', errorText(error));
+            this.log.debug('Durevcode mode switch failed:', errorText(error));
             await this.safePriorityReply(telegram, state, en.MODE_SWITCH_FAILED);
             return;
         }
@@ -11768,11 +11709,11 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     await this.deliverMessage(telegram, state, text, this.modeMarkup(state.buildMode, this.stateScope(state)));
                 } catch (resendError) {
-                    console.debug('Durevcode mode card resend failed:', errorText(resendError));
+                    this.log.debug('Durevcode mode card resend failed:', errorText(resendError));
                 }
                 return;
             }
-            console.debug('Durevcode mode card edit failed:', errorText(error));
+            this.log.debug('Durevcode mode card edit failed:', errorText(error));
         }
     }
 
@@ -11811,7 +11752,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             models = await this.listModelsCached(opencode);
         } catch (error) {
-            console.debug('Durevcode model list failed:', errorText(error));
+            this.log.debug('Durevcode model list failed:', errorText(error));
             await note();
             await this.safePriorityReply(telegram, state, en.COULD_NOT_LOAD_MODELS);
             return;
@@ -11852,7 +11793,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('model-switch', error, 'model switch', state.session.id);
                 return;
             }
-            console.debug('Durevcode model switch failed:', errorText(error));
+            this.log.debug('Durevcode model switch failed:', errorText(error));
             await this.safePriorityReply(telegram, state, en.MODEL_SWITCH_FAILED);
             return;
         }
@@ -11879,7 +11820,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (state.contextMessageId !== null) await this.refreshContext(telegram, state);
         })().catch((error) => {
-            console.debug('Durevcode model context refresh failed:', errorText(error));
+            this.log.debug('Durevcode model context refresh failed:', errorText(error));
         });
         if (modelId === null && renderCard) {
             await this.safePriorityReply(telegram, state, en.effortSet(variant, picked.id));
@@ -11907,9 +11848,9 @@ export class DurevcodeAgent extends BaseAgent {
             );
             state.stopControlText = text;
             state.stopControlAt = Date.now();
-            console.log(`Durevcode stop control posted (session=${state.session.id} msg=${state.stopMessageId}).`);
+            this.log.info(`Durevcode stop control posted (session=${state.session.id} msg=${state.stopMessageId}).`);
         } catch (error) {
-            console.debug('Durevcode stop control failed:', errorText(error));
+            this.log.debug('Durevcode stop control failed:', errorText(error));
         } finally {
             state.stopControlSending = false;
         }
@@ -11936,7 +11877,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
             state.stopControlText = text;
             state.stopControlAt = Date.now();
-            console.log(`Durevcode stop control updated (session=${state.session.id}).`);
+            this.log.info(`Durevcode stop control updated (session=${state.session.id}).`);
         } catch (error) {
             if (isMessageNotModifiedError(error)) {
                 state.stopControlText = text;
@@ -11944,14 +11885,14 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (isMessageGoneError(error)) {
                 this.clearStopControlState(state);
-                console.log(`Durevcode stop control gone, will repost (session=${state.session.id}).`);
+                this.log.info(`Durevcode stop control gone, will repost (session=${state.session.id}).`);
                 return;
             }
             if (isRateLimitError(error)) {
                 this.absorbRateLimit('topic-markup', error, 'stop control', state.session.id);
                 return;
             }
-            console.debug('Durevcode stop control update failed:', errorText(error));
+            this.log.debug('Durevcode stop control update failed:', errorText(error));
         }
     }
 
@@ -12010,10 +11951,10 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             const messageId = await this.deliverMessage(telegram, state, fullHtml, undefined, { force: true });
             this.registerThoughtArchive(state.session.id, messageId, fullHtml, text);
-            console.log(`Durevcode thought posted without a live bubble (session=${state.session.id}).`);
+            this.log.info(`Durevcode thought posted without a live bubble (session=${state.session.id}).`);
         } catch (error) {
             if (isBackoffGateSignal(error)) return;
-            console.debug('Durevcode unpainted thought post failed:', errorText(error));
+            this.log.debug('Durevcode unpainted thought post failed:', errorText(error));
         }
     }
 
@@ -12071,7 +12012,7 @@ export class DurevcodeAgent extends BaseAgent {
                     this.scheduleThoughtPaintRetry(key, state, attempts - 1, apply);
                 }
             }).catch((error) => {
-                console.debug('Durevcode thought paint retry failed:', errorText(error));
+                this.log.debug('Durevcode thought paint retry failed:', errorText(error));
             });
         }, delay);
         timer.unref?.();
@@ -12117,11 +12058,11 @@ export class DurevcodeAgent extends BaseAgent {
                 reply_markup: markup,
             });
             this.registerThoughtArchive(sessionId, messageId, fullHtml, text);
-            console.log(`Durevcode thought finalized (session=${sessionId} folded=true).`);
+            this.log.info(`Durevcode thought finalized (session=${sessionId} folded=true).`);
         } catch (error) {
             if (isMessageNotModifiedError(error)) {
                 this.registerThoughtArchive(sessionId, messageId, fullHtml, text);
-                console.log(`Durevcode thought finalized already (session=${sessionId} folded=true).`);
+                this.log.info(`Durevcode thought finalized already (session=${sessionId} folded=true).`);
                 return;
             }
             if (isMessageGoneError(error)) return;
@@ -12134,7 +12075,7 @@ export class DurevcodeAgent extends BaseAgent {
                 }
                 return;
             }
-            console.debug('Durevcode thought finalize failed:', errorText(error));
+            this.log.debug('Durevcode thought finalize failed:', errorText(error));
             if (attempt < 4) {
                 this.scheduleThoughtRetry(() => {
                     void this.sendThought(telegram, sessionId, messageId, since, text, attempt + 1);
@@ -12196,7 +12137,7 @@ export class DurevcodeAgent extends BaseAgent {
                     await dismiss(en.rateLimitedRetry(waitSec));
                     return;
                 }
-                console.debug('Durevcode thought document failed:', errorText(error));
+                this.log.debug('Durevcode thought document failed:', errorText(error));
                 await dismiss(en.THOUGHT_DOC_FAILED);
                 await this.sendThoughtTextFallback(telegram, chatId, threadId, fullText);
             }
@@ -12233,7 +12174,7 @@ export class DurevcodeAgent extends BaseAgent {
                 });
             } catch (error) {
                 if (isRateLimitError(error)) this.absorbRateLimit('topic-send', error, 'thought text fallback', 'unknown');
-                console.debug('Durevcode thought text fallback failed:', errorText(error));
+                this.log.debug('Durevcode thought text fallback failed:', errorText(error));
                 return;
             }
         }
@@ -12259,12 +12200,12 @@ export class DurevcodeAgent extends BaseAgent {
                     message_id: controlId,
                 });
                 this.clearStopControlState(state);
-                console.log(`Durevcode stop control deleted (session=${state.session.id} control=${controlId}).`);
+                this.log.info(`Durevcode stop control deleted (session=${state.session.id} control=${controlId}).`);
                 return;
             } catch (error) {
                 if (isMessageNotModifiedError(error) || isMessageGoneError(error)) {
                     this.clearStopControlState(state);
-                    console.log(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
+                    this.log.info(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
                     return;
                 }
                 if (isRateLimitError(error)) {
@@ -12272,10 +12213,10 @@ export class DurevcodeAgent extends BaseAgent {
                     state.stopRetireRetryAt = Date.now() + this.delayAfterRateLimit(waitSec, 300);
                     return;
                 }
-                console.debug('Durevcode stop control delete failed:', errorText(error));
+                this.log.debug('Durevcode stop control delete failed:', errorText(error));
                 const retryMs = this.quietRetryDelay(STOP_RETIRE_FAIL_RETRY_MS, 400);
                 state.stopRetireRetryAt = Date.now() + retryMs;
-                console.debug(
+                this.log.debug(
                     `Durevcode stop control retire deferred (session=${state.session.id} control=${controlId} retryMs=${retryMs}).`,
                 );
                 return;
@@ -12288,11 +12229,11 @@ export class DurevcodeAgent extends BaseAgent {
                 reply_markup: EMPTY_INLINE_MARKUP,
             });
             this.clearStopControlState(state);
-            console.log(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
+            this.log.info(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
         } catch (error) {
             if (isMessageNotModifiedError(error)) {
                 this.clearStopControlState(state);
-                console.log(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
+                this.log.info(`Durevcode stop control retired (session=${state.session.id} control=${controlId}).`);
                 return;
             }
             if (isRateLimitError(error)) {
@@ -12302,13 +12243,13 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (isMessageGoneError(error)) {
                 this.clearStopControlState(state);
-                console.debug(`Durevcode stop control retired on gone message (session=${state.session.id} control=${controlId}).`);
+                this.log.debug(`Durevcode stop control retired on gone message (session=${state.session.id} control=${controlId}).`);
                 return;
             }
-            console.debug('Durevcode stop control retire failed:', errorText(error));
+            this.log.debug('Durevcode stop control retire failed:', errorText(error));
             const retryMs = this.quietRetryDelay(STOP_RETIRE_FAIL_RETRY_MS, 400);
             state.stopRetireRetryAt = Date.now() + retryMs;
-            console.debug(
+            this.log.debug(
                 `Durevcode stop control retire deferred (session=${state.session.id} control=${controlId} retryMs=${retryMs}).`,
             );
         }
@@ -12340,7 +12281,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
             state.stopButtonOn = want;
             this.governor.spend('topic-markup');
-            console.log(`Durevcode stop button ${want ? 'shown' : 'hidden'} (session=${state.session.id}).`);
+            this.log.info(`Durevcode stop button ${want ? 'shown' : 'hidden'} (session=${state.session.id}).`);
         } catch (error) {
             if (isMessageNotModifiedError(error)) {
                 state.stopButtonOn = want;
@@ -12351,7 +12292,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-markup', error, 'stop button', state.session.id);
                 return;
             }
-            console.debug('Durevcode stop button sync failed:', errorText(error));
+            this.log.debug('Durevcode stop button sync failed:', errorText(error));
         }
     }
 
@@ -12377,10 +12318,10 @@ export class DurevcodeAgent extends BaseAgent {
             if (typeof opencode.interruptSession === 'function') {
                 void opencode.interruptSession(sessionId).then(
                     (interrupted) => {
-                        console.log(`Durevcode stopped session ${sessionId} (interrupt=${interrupted}).`);
+                        this.log.info(`Durevcode stopped session ${sessionId} (interrupt=${interrupted}).`);
                     },
                     (error) => {
-                        console.debug('Durevcode interrupt failed:', errorText(error));
+                        this.log.debug('Durevcode interrupt failed:', errorText(error));
                     },
                 );
             }
@@ -12388,19 +12329,18 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     cliRun.kill('SIGTERM');
                 } catch (error) {
-                    console.debug('Durevcode CLI stop failed:', errorText(error));
+                    this.log.debug('Durevcode CLI stop failed:', errorText(error));
                 }
                 if (state.cliRun === cliRun) state.cliRun = null;
             }
             if (queued > 0) this.clearPrompts(state, queued);
             this.promptLane.delete(state.session.id);
-            this.savePersisted();
             if (confirming && state.confirming === confirming) state.confirming = null;
             state.pending = [];
             state.pendingKeys.clear();
             state.droppedEvents = 0;
             void this.finalizeLiveCard(telegram, state)
-                .catch((error) => console.debug('Durevcode live card finalize failed:', errorText(error)));
+                .catch((error) => this.log.debug('Durevcode live card finalize failed:', errorText(error)));
             state.liveTool = null;
             state.liveCandidates.clear();
             state.pendingTodos = false;
@@ -12410,6 +12350,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.lastEventAt = 0;
             state.lastPromptAt = Date.now();
             state.finalizedAt = 0;
+            this.savePersisted();
             const bounded = (call: Promise<void>): Promise<void> => Promise.race([
                 call,
                 new Promise<void>((resolve) => {
@@ -12453,11 +12394,16 @@ export class DurevcodeAgent extends BaseAgent {
                 }
                 if (!isMessageNotModifiedError(error) && !isMessageGoneError(error)) {
                     settled = false;
-                    console.debug(`Durevcode ${label} failed:`, errorText(error));
+                    this.log.debug(`Durevcode ${label} failed:`, errorText(error));
                 }
             }
         }
         return settled;
+    }
+
+    private permissionReminderMs(): number {
+        const raw = Number(process.env.DUREVCODE_PERMISSION_REMINDER_MS);
+        return Number.isFinite(raw) && raw >= 0 ? raw : 180000;
     }
 
     private async pollPermissions(
@@ -12471,19 +12417,49 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             current = await opencode.listPermissions(state.session.id);
         } catch (error) {
-            console.debug('Durevcode permissions read failed:', errorText(error));
+            this.log.debug('Durevcode permissions read failed:', errorText(error));
             return;
         }
         const alive = new Set<string>();
+        const seen = state.permSeenAt ?? (state.permSeenAt = {});
+        const reminded = state.permReminded ?? (state.permReminded = new Set<string>());
+        const reminderMs = this.permissionReminderMs();
+        const now = Date.now();
         for (const request of current) {
             alive.add(request.id);
-            if (state.knownPerms.includes(request.id)) continue;
+            if (!state.knownPerms.includes(request.id)) seen[request.id] = now;
+            if (state.knownPerms.includes(request.id)) {
+                const firstSeen = seen[request.id] ?? now;
+                seen[request.id] = firstSeen;
+                if (reminderMs > 0 && now - firstSeen >= reminderMs && !reminded.has(request.id)) {
+                    reminded.add(request.id);
+                    const lines = [en.PERMISSION_REMINDER_TITLE, `<b>${escapeHtml(request.action)}</b>`];
+                    if (request.resources.length > 0) {
+                        lines.push(`<code>${escapeHtml(truncate(request.resources.join('\n'), 500))}</code>`);
+                    }
+                    if (request.message) {
+                        lines.push(escapeHtml(truncate(request.message, 200)));
+                    }
+                    try {
+                        const sentId = await this.deliverMessage(
+                            telegram,
+                            state,
+                            lines.join('\n'),
+                            this.permKeyboard(request.id, this.stateScope(state)),
+                        );
+                        this.permReplies.set(sentId, { sessionId: state.session.id, permId: request.id });
+                    } catch (error) {
+                        this.log.debug('Durevcode permission reminder failed:', errorText(error));
+                    }
+                }
+                continue;
+            }
             if (!state.buildMode && isFileModifyingTool(request.action)) {
                 try {
                     await opencode.replyPermission(state.session.id, request.id, 'reject');
                     state.knownPerms.push(request.id);
                 } catch (error) {
-                    console.debug('Durevcode plain-mode deny failed, will retry:', errorText(error));
+                    this.log.debug('Durevcode plain-mode deny failed, will retry:', errorText(error));
                 }
                 continue;
             }
@@ -12502,12 +12478,19 @@ export class DurevcodeAgent extends BaseAgent {
                     this.permKeyboard(request.id, this.stateScope(state)),
                 );
                 state.knownPerms.push(request.id);
+                seen[request.id] = now;
                 this.permReplies.set(sentId, { sessionId: state.session.id, permId: request.id });
             } catch (error) {
-                console.debug('Durevcode permission notice failed, will retry:', errorText(error));
+                this.log.debug('Durevcode permission notice failed, will retry:', errorText(error));
             }
         }
         state.knownPerms = state.knownPerms.filter((id) => alive.has(id));
+        for (const id of Object.keys(seen)) {
+            if (!alive.has(id)) {
+                delete seen[id];
+                reminded.delete(id);
+            }
+        }
         const deadPermMsgIds: number[] = [];
         for (const [messageId, ref] of this.permReplies) {
             if (ref.sessionId === state.session.id && !alive.has(ref.permId)) deadPermMsgIds.push(messageId);
@@ -12555,7 +12538,7 @@ export class DurevcodeAgent extends BaseAgent {
                         if (isRateLimitError(error)) {
                             this.absorbRateLimit('topic-markup', error, 'permission cleanup', state.session.id);
                         } else {
-                            console.debug('Durevcode permission keyboard cleanup failed:', errorText(error));
+                            this.log.debug('Durevcode permission keyboard cleanup failed:', errorText(error));
                         }
                     }
                 }
@@ -12566,7 +12549,7 @@ export class DurevcodeAgent extends BaseAgent {
                     this.absorbRateLimit('topic-send', error, 'permission', state.session.id);
                     return;
                 }
-                console.warn('Durevcode permission reply failed:', errorText(error));
+                this.log.warn('Durevcode permission reply failed:', errorText(error));
                 await this.safeReply(telegram, state, en.DECISION_SEND_FAILED);
             }
         } finally {
@@ -12604,7 +12587,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             current = await opencode.listQuestions(state.session.id);
         } catch (error) {
-            console.debug('Durevcode questions read failed:', errorText(error));
+            this.log.debug('Durevcode questions read failed:', errorText(error));
             return;
         }
         const alive = new Set<string>();
@@ -12623,7 +12606,7 @@ export class DurevcodeAgent extends BaseAgent {
                     const sent = await this.sendQuestionPoll(telegram, state, draft, finToken);
                     sentId = sent.msgId;
                     pollId = sent.pollId;
-                    if (!pollId) console.debug('Durevcode question poll returned no poll id (session=' + state.session.id + ').');
+                    if (!pollId) this.log.debug('Durevcode question poll returned no poll id (session=' + state.session.id + ').');
                 } else {
                     const token = finToken;
                     const ctx: QuestionPick = {
@@ -12644,7 +12627,7 @@ export class DurevcodeAgent extends BaseAgent {
                     this.absorbRateLimit('topic-send', error, 'question poll', state.session.id);
                     return;
                 }
-                console.debug('Durevcode question notice failed, will retry:', errorText(error));
+                this.log.debug('Durevcode question notice failed, will retry:', errorText(error));
                 continue;
             }
             state.knownQuestions.push(request.id);
@@ -12768,7 +12751,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await telegram.stopPoll({ chat_id: this.chatIdOf(state), message_id: msgId });
         } catch (error) {
-            console.debug('Durevcode poll stop failed:', errorText(error));
+            this.log.debug('Durevcode poll stop failed:', errorText(error));
         }
     }
 
@@ -12799,7 +12782,7 @@ export class DurevcodeAgent extends BaseAgent {
         } else if (!voters.has(userId) && voters.size >= POLL_VOTERS_CAP) {
             tracked.votersTracked = false;
             voters.clear();
-            console.warn(`Durevcode poll ${answer.poll_id} exceeded ${POLL_VOTERS_CAP} tracked voters; using aggregate counts.`);
+            this.log.warn(`Durevcode poll ${answer.poll_id} exceeded ${POLL_VOTERS_CAP} tracked voters; using aggregate counts.`);
         } else {
             voters.set(userId, answer.option_ids.filter((id) => Number.isInteger(id) && id >= 0 && id < POLL_OPTIONS_MAX));
         }
@@ -12872,7 +12855,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await dismiss(en.rateLimitedRetry(waitSec));
                 return;
             }
-            console.debug('Durevcode poll finish failed:', errorText(error));
+            this.log.debug('Durevcode poll finish failed:', errorText(error));
             return;
         }
         tracked.closed = true;
@@ -12916,7 +12899,7 @@ export class DurevcodeAgent extends BaseAgent {
             if (isRateLimitError(error)) {
                 this.absorbRateLimit('topic-send', error, 'question poll', state.session.id);
             } else {
-                console.debug('Durevcode poll repost failed:', errorText(error));
+                this.log.debug('Durevcode poll repost failed:', errorText(error));
             }
             return false;
         }
@@ -12954,7 +12937,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (messageIds.length === 0 || attempt >= QUESTION_DISARM_RETRIES) return;
         const timer = setTimeout(() => {
             void this.settleStaleQuestionDisarm(telegram, state, messageIds, attempt + 1, targetChatId)
-                .catch((error) => console.debug('Durevcode stale question disarm failed:', errorText(error)));
+                .catch((error) => this.log.debug('Durevcode stale question disarm failed:', errorText(error)));
         }, QUESTION_DISARM_RETRY_MS);
         timer.unref?.();
     }
@@ -13028,7 +13011,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.resolvingQuestions.add(ref.reqId);
         const reply = (): Promise<boolean> => opencode.replyQuestion(state.session.id, ref.reqId, answers);
         const failOut = async (error: unknown): Promise<void> => {
-            console.debug('Durevcode question reply failed:', errorText(error));
+            this.log.debug('Durevcode question reply failed:', errorText(error));
             await this.safeReply(telegram, state, en.ANSWER_SEND_FAILED);
             this.resolvingQuestions.delete(ref.reqId);
         };
@@ -13065,7 +13048,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
         }
         if (!resolved) {
-            console.debug(`Durevcode question gone on server (session=${state.session.id} req=${ref.reqId}).`);
+            this.log.debug(`Durevcode question gone on server (session=${state.session.id} req=${ref.reqId}).`);
             const deadMsgIds: number[] = [];
             for (const [messageId, live] of this.questReplies) {
                 if (live.sessionId === state.session.id && live.reqId === ref.reqId) deadMsgIds.push(messageId);
@@ -13128,7 +13111,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-edit', error, 'question resolve', request.sessionID);
                 return false;
             }
-            console.debug('Durevcode question resolve edit failed:', errorText(error));
+            this.log.debug('Durevcode question resolve edit failed:', errorText(error));
             if (!resolved) return true;
             await this.safeReply(telegram, state, text);
             return false;
@@ -13144,7 +13127,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (state.finalized) return;
         state.lastStepErrorAt = Date.now();
         const text = stepFinishText(finish);
-        console.warn(`Durevcode step failed (session=${state.session.id}): ${text}`);
+        this.log.warn(`Durevcode step failed (session=${state.session.id}): ${text}`);
         if (Date.now() - state.lastStepNoticeAt < STEP_FAILURE_NOTICE_DEDUP_MS) {
             await this.finalizeSession(telegram, state);
             return;
@@ -13168,7 +13151,7 @@ export class DurevcodeAgent extends BaseAgent {
                 en.turnStoppedByServer(reason, engine),
             );
         } catch (error) {
-            console.debug('Durevcode step failure notice failed:', errorText(error));
+            this.log.debug('Durevcode step failure notice failed:', errorText(error));
         }
         await this.finalizeSession(telegram, state);
     }
@@ -13279,7 +13262,7 @@ export class DurevcodeAgent extends BaseAgent {
         const timer = setTimeout(() => {
             this.thinkingRenderTimers.delete(state.session.id);
             void this.typeThinkingStep(state)
-                .catch((error) => console.debug('Durevcode thinking type failed:', errorText(error)));
+                .catch((error) => this.log.debug('Durevcode thinking type failed:', errorText(error)));
         }, base + this.governor.uniform(Math.round(base * 0.3)));
         timer.unref?.();
         this.thinkingRenderTimers.set(state.session.id, timer);
@@ -13396,7 +13379,7 @@ export class DurevcodeAgent extends BaseAgent {
                         return false;
                     }
                     await this.settleThinkingPaint(state, text, rawText, folded, false, true);
-                    console.log(`Durevcode thinking posted (session=${state.session.id}).`);
+                    this.log.info(`Durevcode thinking posted (session=${state.session.id}).`);
                     return true;
                 } catch (error) {
                     if (isBackoffGateSignal(error)) return false;
@@ -13404,7 +13387,7 @@ export class DurevcodeAgent extends BaseAgent {
                         this.governor.note429('topic-send', getRetryAfterSec(error) ?? 10);
                     }
                     this.slowThinking(state);
-                    console.debug('Durevcode thinking post failed:', errorText(error));
+                    this.log.debug('Durevcode thinking post failed:', errorText(error));
                     this.scheduleThoughtPaintRetry(
                         `p${state.session.id}`,
                         state,
@@ -13463,7 +13446,7 @@ export class DurevcodeAgent extends BaseAgent {
                     return false;
                 }
                 this.slowThinking(state);
-                console.debug('Durevcode thinking update failed:', errorText(error));
+                this.log.debug('Durevcode thinking update failed:', errorText(error));
                 return false;
             }
         } finally {
@@ -13511,7 +13494,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (!text) return;
         const run = this.contendedRuns.find((entry) => entry.sessionId === sessionId && !entry.finished);
         if (run) {
-            console.warn(`Durevcode server error (subagent=${sessionId}): ${text.slice(0, 200)}`);
+            this.sessionLog(sessionId, kind).warn(`Durevcode server error (subagent=${sessionId}): ${text.slice(0, 200)}`);
             await this.failContendedRun(telegram, run, text);
             return;
         }
@@ -13528,7 +13511,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.freeLimitGated = true;
             state.freeLimitNagAt = now;
         }
-        console.warn(`Durevcode server error (session=${sessionId}): ${text.slice(0, 200)}`);
+        this.sessionLog(sessionId, kind).warn(`Durevcode server error (session=${sessionId}): ${text.slice(0, 200)}`);
         if (!duplicate) {
             const en = this.lp(this.stateScope(state));
             const engine = this.noticeEngine(state);
@@ -13553,7 +13536,7 @@ export class DurevcodeAgent extends BaseAgent {
         let owner = run ? this.watched.get(run.ownerId) : undefined;
         if (!run) {
             const engineKind = kind ?? this.activeEngine;
-            if (engineKind !== 'claudecode') return false;
+            if (engineKind !== 'claudecode' && engineKind !== 'dseek') return false;
             const plugin = this.engineOrNull({ engine: engineKind }) ?? this.engineOrNull();
             if (!plugin || typeof plugin.getSession !== 'function') return false;
             let row: SessionRow | null = null;
@@ -13564,7 +13547,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (!row || !row.parent_id) return false;
             owner = this.watched.get(row.parent_id);
-            if (!owner || this.engineKindOf(owner) !== 'claudecode') return false;
+            if (!owner || this.engineKindOf(owner) !== engineKind) return false;
             const pack = this.lp(this.stateScope(owner));
             run = {
                 ownerId: owner.session.id,
@@ -13628,7 +13611,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.freeLimitGated = true;
             state.freeLimitNagAt = now;
         }
-        console.warn(`Durevcode server retry (session=${sessionId} attempt=${attempt}): ${text.slice(0, 200)}`);
+        this.log.warn(`Durevcode server retry (session=${sessionId} attempt=${attempt}): ${text.slice(0, 200)}`);
         const en = this.lp(this.stateScope(state));
         await this.flushEvents(telegram, state);
         await this.safeErrorReply(
@@ -13651,7 +13634,7 @@ export class DurevcodeAgent extends BaseAgent {
             return;
         } catch (error) {
             if (!isUpstreamServerError(error)) {
-                console.debug(`Durevcode ${label} ack failed:`, errorText(error));
+                this.log.debug(`Durevcode ${label} ack failed:`, errorText(error));
                 return;
             }
         }
@@ -13659,7 +13642,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             await answer();
         } catch (error) {
-            console.debug(`Durevcode ${label} ack retry failed:`, errorText(error));
+            this.log.debug(`Durevcode ${label} ack retry failed:`, errorText(error));
         }
     }
 
@@ -13704,7 +13687,7 @@ export class DurevcodeAgent extends BaseAgent {
                 disable_notification: true,
             });
         } catch (error) {
-            console.debug('Durevcode callback notice failed:', errorText(error));
+            this.log.debug('Durevcode callback notice failed:', errorText(error));
         }
     }
 
@@ -13751,7 +13734,7 @@ export class DurevcodeAgent extends BaseAgent {
             ok = member.status === 'creator' || member.status === 'administrator'
                 || member.status === 'member' || restrictedMember;
         } catch (error) {
-            console.debug(`Durevcode member check failed for ${userId}:`, errorText(error));
+            this.log.debug(`Durevcode member check failed for ${userId}:`, errorText(error));
             return false;
         }
         if (!ok && this.config.durevcode.botChatId !== undefined) {
@@ -13759,7 +13742,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const member = await telegram.getChatMember({ chat_id: this.config.durevcode.botChatId, user_id: userId });
                 ok = member.status === 'member' || member.status === 'creator' || member.status === 'administrator';
             } catch (error) {
-                console.debug(`Durevcode bot lane member check failed for ${userId}:`, errorText(error));
+                this.log.debug(`Durevcode bot lane member check failed for ${userId}:`, errorText(error));
             }
         }
         this.memberGrant.set(userId, { ok, at: now });
@@ -13782,7 +13765,7 @@ export class DurevcodeAgent extends BaseAgent {
             const member = await telegram.getChatMember({ chat_id: this.chatId(), user_id: userId });
             ok = member.status === 'creator' || member.status === 'administrator';
         } catch (error) {
-            console.debug(`Durevcode admin check failed for ${userId}:`, errorText(error));
+            this.log.debug(`Durevcode admin check failed for ${userId}:`, errorText(error));
             return false;
         }
         if (!ok && this.config.durevcode.botChatId !== undefined) {
@@ -13792,7 +13775,7 @@ export class DurevcodeAgent extends BaseAgent {
                 const administrator = member.status === 'creator' || member.status === 'administrator';
                 ok = administrator || (chat.type === 'private' && member.status === 'member');
             } catch (error) {
-                console.debug(`Durevcode bot lane admin check failed for ${userId}:`, errorText(error));
+                this.log.debug(`Durevcode bot lane admin check failed for ${userId}:`, errorText(error));
             }
         }
         this.adminGrant.set(userId, { ok, at: now });
@@ -13818,7 +13801,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (!from || from.is_bot) return 'silent';
         if (query.message && !this.isManagedChat(query.message.chat.id)) return 'silent';
         if (!this.isAllowedUser(from.id)) {
-            console.warn(`Durevcode ${what} denied for user ${from.id}${detail}.`);
+            this.log.warn(`Durevcode ${what} denied for user ${from.id}${detail}.`);
             return 'deny';
         }
         return 'ok';
@@ -13901,7 +13884,7 @@ export class DurevcodeAgent extends BaseAgent {
         const dismiss = (text?: string): Promise<void> => this.ackCallback(telegram, query, 'callback', text);
         if (!query.from || query.from.is_bot) return;
         if (!(await this.isUserPermitted(telegram, query.from.id))) {
-            console.warn(`Durevcode callback denied for user ${query.from.id}.`);
+            this.log.warn(`Durevcode callback denied for user ${query.from.id}.`);
             await dismiss();
             return;
         }
@@ -13963,7 +13946,7 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     await engine.interruptSession?.(native.id);
                 } catch (error) {
-                    console.debug('Durevcode native subagent interrupt failed:', errorText(error));
+                    this.log.debug('Durevcode native subagent interrupt failed:', errorText(error));
                 }
                 await this.safeReply(telegram, target, this.lp(this.stateScope(target)).SUBAGENT_STOPPED);
                 return;
@@ -13972,7 +13955,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 await opencode.interruptSession?.(run.sessionId);
             } catch (error) {
-                console.debug('Durevcode subagent interrupt failed:', errorText(error));
+                this.log.debug('Durevcode subagent interrupt failed:', errorText(error));
             }
             run.finished = true;
             run.finishedAt = Date.now();
@@ -13993,7 +13976,7 @@ export class DurevcodeAgent extends BaseAgent {
             await this.finishPoll(telegram, opencode, query, pollFinMatch[1], dismiss);
             return;
         }
-        const engineMenuMatch = data.match(/^eng:(durevengine|opencode|claudecode|dseek)$/);
+        const engineMenuMatch = data.match(/^eng:(durevengine|opencode|claudecode|dseek|codex)$/);
         if (engineMenuMatch) {
             if (!(await this.gateCallback(query, 'engine', dismiss))) return;
             if (!(await this.isForumAdmin(telegram, query.from?.id))) {
@@ -14077,20 +14060,18 @@ export class DurevcodeAgent extends BaseAgent {
             if (typeof messageId === 'number') await this.renderEngineSwitchCard(telegram, state, messageId);
             return;
         }
-        const engineMatch = data.match(/^engine:(durevengine|durevcode|opencode|claudecode|dseek)$/);
+        const engineMatch = data.match(/^engine:([a-z0-9-]+)$/);
         if (engineMatch) {
             if (!(await this.gateCallback(query, 'engine', dismiss))) return;
             if (!(await this.isForumAdmin(telegram, query.from?.id))) {
                 await dismiss(this.lp(this.queryScope(query)).ADMIN_ONLY_ENGINE);
                 return;
             }
-            const target: DurevengineKind = engineMatch[1] === 'opencode'
-                ? 'opencode'
-                : engineMatch[1] === 'claudecode'
-                    ? 'claudecode'
-                    : engineMatch[1] === 'dseek'
-                        ? 'dseek'
-                        : 'durevengine';
+            const target = normalizeEngineKind(engineMatch[1]);
+            if (!target) {
+                await dismiss(en.OUTDATED_ASK_AGAIN);
+                return;
+            }
             await this.switchEngine(telegram, query, target);
             return;
         }
@@ -14241,7 +14222,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 models = await this.listModelsCached(opencode);
             } catch (error) {
-                console.debug('Durevcode OpenCode provider models failed:', errorText(error));
+                this.log.debug('Durevcode OpenCode provider models failed:', errorText(error));
                 await this.safePriorityReply(telegram, target, en.COULD_NOT_LOAD_MODELS, null, 'interactive');
                 return;
             }
@@ -14317,7 +14298,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 models = await this.listModelsCached(opencode);
             } catch (error) {
-                console.debug('Durevcode model list failed:', errorText(error));
+                this.log.debug('Durevcode model list failed:', errorText(error));
                 await this.safePriorityReply(telegram, target, en.COULD_NOT_LOAD_MODELS, null, 'interactive');
                 return;
             }
@@ -14373,7 +14354,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 pending = await opencode.listPermissions(permState.session.id);
             } catch (error) {
-                console.debug('Durevcode permission recheck failed:', errorText(error));
+                this.log.debug('Durevcode permission recheck failed:', errorText(error));
                 await dismiss();
                 return;
             }
@@ -14463,7 +14444,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-markup', error, 'question toggle', ctx.sessionId);
                 return;
             }
-            console.debug('Durevcode question toggle failed:', errorText(error));
+            this.log.debug('Durevcode question toggle failed:', errorText(error));
         }
     }
 
@@ -14502,7 +14483,7 @@ export class DurevcodeAgent extends BaseAgent {
                 try {
                     await this.sendProgressTyping(telegram, state);
                 } catch (error) {
-                    console.debug('Durevcode typing tick failed:', errorText(error));
+                    this.log.debug('Durevcode typing tick failed:', errorText(error));
                 }
             }));
         } finally {
@@ -14528,7 +14509,7 @@ export class DurevcodeAgent extends BaseAgent {
             const at = Date.now();
             state.nextPollAt = at + this.sessionPollDelay(state);
             void this.pollSession(telegram, opencode, state)
-                .catch((error) => console.error('Durevcode wake poll failed:', error));
+                .catch((error) => this.log.error('Durevcode wake poll failed:', error));
         }, delay);
         timer.unref?.();
         this.wakeTimers.set(sessionId, timer);
@@ -14553,7 +14534,7 @@ export class DurevcodeAgent extends BaseAgent {
             const stale = this.eventStreamHealthyFor(state)
                 && Date.now() - state.lastReconciliationAt >= staleAfter;
             void this.pollSession(telegram, opencode, state, stale ? undefined : { skipEventRead: true })
-                .catch((error) => console.error('Durevcode live render failed:', error));
+                .catch((error) => this.log.error('Durevcode live render failed:', error));
         }, WAKE_DEBOUNCE_MS);
         timer.unref?.();
         this.liveWakeTimers.set(sessionId, timer);
@@ -14638,7 +14619,7 @@ export class DurevcodeAgent extends BaseAgent {
     private launchBackgroundTask(key: string, label: string, run: () => Promise<void>): void {
         if (this.agentStopping || this.maintenanceInFlight.has(key)) return;
         const task = run().catch((error) => {
-            console.error(`Durevcode ${label} failed:`, error);
+            this.log.error(`Durevcode ${label} failed:`, error);
         });
         this.maintenanceInFlight.set(key, task);
         this.backgroundTasks.add(task);
@@ -14672,12 +14653,12 @@ export class DurevcodeAgent extends BaseAgent {
                 if (age < timeoutMs * 2) {
                     if (age >= timeoutMs && !this.sessionTickStuck.has(sessionId)) {
                         this.sessionTickStuck.add(sessionId);
-                        console.warn(`Durevcode session tick for ${sessionId} exceeded ${timeoutMs}ms; waiting for it to finish.`);
+                        this.log.warn(`Durevcode session tick for ${sessionId} exceeded ${timeoutMs}ms; waiting for it to finish.`);
                     }
                     return;
                 }
                 this.sessionTickStuck.add(sessionId);
-                console.warn(
+                this.log.warn(
                     `Durevcode session tick for ${sessionId} is stuck for ${age}ms; starting a replacement tick and abandoning the old one.`,
                 );
             } else {
@@ -14718,7 +14699,7 @@ export class DurevcodeAgent extends BaseAgent {
             && state.threadId === null
             && this.plainLaneChatOfSession(state.session.id) === null
         ) {
-            console.debug(`Durevcode DurevEngine session ${state.session.id} has no existing topic; no topic was created.`);
+            this.log.debug(`Durevcode DurevEngine session ${state.session.id} has no existing topic; no topic was created.`);
             return;
         }
         const tickMark = Date.now();
@@ -14732,7 +14713,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.updateSession(telegram, state, options);
                 if (Date.now() - state.nativeActiveAt >= 5000) {
                     await this.hasActiveNativeSubagents(state).catch((error) => {
-                        console.debug('Durevcode native subagent activity check failed:', errorText(error));
+                        this.log.debug('Durevcode native subagent activity check failed:', errorText(error));
                     });
                 }
                 await this.flushContendedRuns(telegram, state);
@@ -14744,17 +14725,22 @@ export class DurevcodeAgent extends BaseAgent {
                 if (!state.modeSynced) await this.syncSessionMode(telegram, state);
                 if (Date.now() - (this.gatedPermissionsAt.get(state.session.id) ?? 0) > GATED_PERMISSION_TTL_MS) {
                     void this.applyGatedPermissions(state.session.id, state.engine).catch((error) => {
-                        console.debug('Durevcode permission refresh failed:', errorText(error));
+                        this.log.debug('Durevcode permission refresh failed:', errorText(error));
                     });
                 }
             }
         } catch (error) {
             if (!options?.skipEventRead) this.pollErrorCount += 1;
-            console.error(`Durevcode update failed for session ${state.session.id}:`, error);
+            this.log.error(`Durevcode update failed for session ${state.session.id}:`, error);
         }
         const tickMs = Date.now() - tickMark;
         if (tickMs > SLOW_TICK_MS) {
-            console.warn(`Durevcode slow session tick ${tickMs}ms (session=${state.session.id}).`);
+            const now = Date.now();
+            if (now - (this.slowTickNoticedAt.get(state.session.id) ?? 0) >= SLOW_TICK_NOTICE_MS) {
+                this.slowTickNoticedAt.set(state.session.id, now);
+                this.evictOldestEntries(this.slowTickNoticedAt, TOMBSTONE_CAP);
+                this.log.warn(`Durevcode slow session tick ${tickMs}ms (session=${state.session.id}).`);
+            }
         }
     }
 
@@ -14774,7 +14760,7 @@ export class DurevcodeAgent extends BaseAgent {
                 error: String(errorText(error)),
             });
             if (this.serverOutageNoticed) return;
-            console.warn(`Durevcode opencode server unreachable, retrying (source=${opencodeSourceDisplay(this.config.opencode.baseUrl)}).`);
+            this.log.warn(`Durevcode opencode server unreachable, retrying (source=${opencodeSourceDisplay(this.config.opencode.baseUrl)}).`);
             this.logServiceNotice(
                 `${icon('warn')} opencode server unreachable, prompts are queued. Start it with: opencode serve --port 4096`,
             );
@@ -14794,7 +14780,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (storeErr) {
             if (!this.storeOutageNoticed) {
                 this.storeOutageNoticed = true;
-                console.warn(`Durevcode opencode database unavailable: ${storeErr}`);
+                this.log.warn(`Durevcode opencode database unavailable: ${storeErr}`);
                 this.logServiceNotice(`${icon('warn')} opencode database unavailable (${escapeHtml(storeErr)}). Streaming is degraded.`);
             }
         } else if (this.storeOutageNoticed) {
@@ -14804,7 +14790,7 @@ export class DurevcodeAgent extends BaseAgent {
     }
 
     private logServiceNotice(text: string): boolean {
-        console.warn(`Durevcode service notice: ${text.replace(/<[^>]+>/g, '')}`);
+        this.log.warn(`Durevcode service notice: ${text.replace(/<[^>]+>/g, '')}`);
         return true;
     }
 
@@ -14818,7 +14804,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (name === state.appliedTopicName) return;
         const tag = tagFromTopicName(name);
         if (tag !== null && tag !== sessionTagOf(state.session.id)) {
-            console.debug(
+            this.log.debug(
                 `Durevcode ignored a topic name that carries another session tag ` +
                     `(session=${state.session.id} thread=${state.threadId} tag=${tag}).`,
             );
@@ -14830,7 +14816,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             renamed = await opencode.renameSession(state.session.id, title);
         } catch (error) {
-            console.debug('Durevcode topic rename failed:', errorText(error));
+            this.log.debug('Durevcode topic rename failed:', errorText(error));
             this.savePersisted();
             return;
         }
@@ -14857,7 +14843,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
             state.appliedTopicName = name;
             this.savePersisted();
-            console.log(`Durevcode topic renamed (session=${state.session.id} thread=${state.threadId}): ${name.slice(0, 80)}`);
+            this.log.info(`Durevcode topic renamed (session=${state.session.id} thread=${state.threadId}): ${name.slice(0, 80)}`);
         } catch (error) {
             if (isTopicNotModifiedError(error)) {
                 state.appliedTopicName = name;
@@ -14868,7 +14854,7 @@ export class DurevcodeAgent extends BaseAgent {
                 this.absorbRateLimit('topic-rename', error, 'topic rename', state.session.id);
                 return;
             }
-            console.debug('Durevcode topic rename failed:', errorText(error));
+            this.log.debug('Durevcode topic rename failed:', errorText(error));
         }
     }
 
@@ -14915,7 +14901,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await call(false, iconName);
             }
             commit(iconName);
-            console.log(`Durevcode topic engine mark applied (session=${state.session.id} thread=${state.threadId} engine=${engine}).`);
+            this.log.info(`Durevcode topic engine mark applied (session=${state.session.id} thread=${state.threadId} engine=${engine}).`);
         } catch (error) {
             if (isTopicNotModifiedError(error)) {
                 commit(iconName);
@@ -14927,20 +14913,20 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (isThreadGoneError(error) || isThreadClosedError(error)) return;
             if (!iconAllowed) {
-                console.debug('Durevcode topic engine mark failed:', errorText(error));
+                this.log.debug('Durevcode topic engine mark failed:', errorText(error));
                 return;
             }
             this.rejectedTopicIcons.add(iconId);
             try {
                 await call(false, iconName);
                 commit(iconName);
-                console.warn(`Durevcode topic icon rejected, title kept plain (session=${state.session.id}, icon=${iconId}).`);
+                this.log.warn(`Durevcode topic icon rejected, title kept plain (session=${state.session.id}, icon=${iconId}).`);
             } catch (retry) {
                 if (isTopicNotModifiedError(retry)) {
                     commit(iconName);
                     return;
                 }
-                console.debug('Durevcode topic engine mark failed:', errorText(retry));
+                this.log.debug('Durevcode topic engine mark failed:', errorText(retry));
             }
         }
     }
@@ -14958,18 +14944,18 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             landed = await opencode.hasMessage(state.session.id, pending.messageId);
         } catch (error) {
-            console.debug('Durevcode prompt confirm failed:', errorText(error));
+            this.log.debug('Durevcode prompt confirm failed:', errorText(error));
             return;
         }
         if (landed) {
             state.confirming = null;
-            console.log(`Durevcode prompt landed (session=${state.session.id} message=${pending.messageId}).`);
+            this.log.info(`Durevcode prompt landed (session=${state.session.id} message=${pending.messageId}).`);
             return;
         }
         if (Date.now() - pending.since < CONFIRM_TIMEOUT_MS) return;
         state.confirming = null;
         if (state.stoppedByUser) {
-            console.debug(
+            this.log.debug(
                 `Durevcode dropped a stalled prompt cancelled while it was confirming ` +
                     `(session=${state.session.id} message=${pending.messageId}).`,
             );
@@ -14979,7 +14965,7 @@ export class DurevcodeAgent extends BaseAgent {
             try {
                 if (await this.startCliRun(telegram, opencode, state, pending.text, true, Math.round((Date.now() - pending.since) / 1000), pending.key ?? '')) return;
             } catch (error) {
-                console.debug('Durevcode CLI fallback failed:', errorText(error));
+                this.log.debug('Durevcode CLI fallback failed:', errorText(error));
             }
         }
         const lane = this.promptLane.get(state.session.id) ?? [];
@@ -14987,7 +14973,7 @@ export class DurevcodeAgent extends BaseAgent {
         this.promptLane.set(state.session.id, lane);
         this.unshiftPrompt(state, pending.text, pending.at ?? pending.since, pending.key ?? '');
         this.savePersisted();
-        console.error(
+        this.log.error(
             `Durevcode prompt stalled: server accepted but is not processing it ` +
                 `(session=${state.session.id} message=${pending.messageId}). ` +
                 `Check the opencode serve log for "Failed to drain Session".`,
@@ -15137,13 +15123,13 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             fresh = await opencode.getSession(state.session.id);
         } catch (error) {
-            console.debug('Durevcode session read failed:', errorText(error));
+            this.log.debug('Durevcode session read failed:', errorText(error));
             return;
         }
         if (!fresh) {
             state.missingReads += 1;
             if (state.missingReads >= 3) {
-                console.warn(
+                this.log.warn(
                     `Durevcode session ${state.session.id} is gone in opencode ` +
                         `(thread=${state.threadId}), skipping it after ${state.missingReads} empty reads.`,
                 );
@@ -15169,7 +15155,7 @@ export class DurevcodeAgent extends BaseAgent {
                 state.lastReconciliationAt = Date.now();
             } catch (error) {
                 this.pollErrorCount += 1;
-                console.debug('Durevcode parts read failed:', errorText(error));
+                this.log.debug('Durevcode parts read failed:', errorText(error));
                 return;
             }
         }
@@ -15216,7 +15202,7 @@ export class DurevcodeAgent extends BaseAgent {
                 state.pendingTodos = true;
             }
         } catch (error) {
-            console.debug('Durevcode todos read failed:', errorText(error));
+            this.log.debug('Durevcode todos read failed:', errorText(error));
         }
 
         await this.flushEvents(telegram, state);
@@ -15234,7 +15220,7 @@ export class DurevcodeAgent extends BaseAgent {
 
         if (process.env.DUREVCODE_WHIP_DEBUG === '1' && Date.now() - (this.whipDebugAt.get(state.session.id) ?? 0) > 5000) {
             this.whipDebugAt.set(state.session.id, Date.now());
-            console.log(
+            this.log.info(
                 `Durevcode whip debug (session=${state.session.id}): quiet=${Date.now() - Math.max(state.lastEventAt, state.lastNudgeAt)}ms hasWork=${hasWork} turnComplete=${state.turnComplete} finalized=${state.finalized} nudges=${state.autoNudges} armed=${Date.now() - state.whipArmedAt < WHIP_ARMED_TTL_MS} liveTool=${state.liveTool ? (state.liveTool.event.kind === 'tool' ? state.liveTool.event.tool : state.liveTool.event.kind) : 'null'} thinking=${state.thinkingActive} pending=${state.pending.length} todos=${state.pendingTodos} perms=${state.knownPerms.length} questions=${state.knownQuestions.length} stopping=${state.stopping} stoppedByUser=${state.stoppedByUser} stoppedAtAge=${Date.now() - state.stoppedAt} confirming=${state.confirming === null ? 'null' : state.confirming.text} cliRun=${state.cliRun === null ? 'null' : 'run'} queue=${state.promptQueue.length} rateLimit=${this.chatBackoffMs(this.chatIdOf(state)) > 0}`,
             );
         }
@@ -15297,7 +15283,7 @@ export class DurevcodeAgent extends BaseAgent {
                     this.absorbRateLimit('topic-send', error, 'topic probe', sessionId);
                     return;
                 }
-                console.debug(
+                this.log.debug(
                     `Durevcode topic probe failed (session=${sessionId}):`,
                     errorText(error),
                 );
@@ -15373,7 +15359,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.markTopicGoneSuspect(telegram, state);
                 return;
             }
-            console.debug('Durevcode typing failed:', errorText(error));
+            this.log.debug('Durevcode typing failed:', errorText(error));
         }
     }
 
@@ -15387,7 +15373,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.contextLimit = await opencode.getModelLimit(displayModel(state.session.model));
             state.limitChecked = true;
         } catch (error) {
-            console.debug('Durevcode context limit failed:', errorText(error));
+            this.log.debug('Durevcode context limit failed:', errorText(error));
             state.contextLimit = null;
             state.limitRetryAt = Date.now() + CONTEXT_LIMIT_RETRY_MS;
         }
@@ -15400,7 +15386,7 @@ export class DurevcodeAgent extends BaseAgent {
         try {
             state.snapshot = await opencode.readContextSnapshot(state.session.id);
         } catch (error) {
-            console.debug('Durevcode context snapshot failed:', errorText(error));
+            this.log.debug('Durevcode context snapshot failed:', errorText(error));
             state.snapshot = null;
         }
     }
@@ -15414,6 +15400,17 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.isForumLane(state) && state.threadId === null) return;
         if (this.isSideBotLane(state)) return;
         if (this.chatBackoffMs(this.chatIdOf(state)) > 0) return;
+        const budget = this.config.durevcode.dailyBudgetUsd;
+        if (budget && budget > 0) {
+            const day = new Date().toISOString().slice(0, 10);
+            if (this.budgetWarnedDay !== day) {
+                const total = [...this.watched.values()].reduce((sum, item) => sum + this.estimatedCostOf(item), 0);
+                if (total >= budget) {
+                    this.budgetWarnedDay = day;
+                    await this.safeReply(telegram, state, this.lp(this.stateScope(state)).usageBudgetWarning(total, budget));
+                }
+            }
+        }
         const text = this.renderContextText(state);
         const stamp = this.runtimeStampLine(this.stampForState(state));
         if (text === state.lastContextRendered && stamp === state.lastContextStamp) return;
@@ -15454,14 +15451,14 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (isUpstreamServerError(error)) {
                 state.lastContextEditAt = Date.now();
-                this.logger.debug(
+                this.log.debug(
                     `Durevcode context edit hit a transport error, keeping the pinned message ` +
                         `(session=${state.session.id}): ${errorText(error)}`,
                 );
                 return;
             }
             if (isMessageGoneError(error)) {
-                console.warn(
+                this.log.warn(
                     `Durevcode context message gone, starting fresh ` +
                         `(chat=${this.config.durevcode.chatId} thread=${state.threadId} ` +
                         `message=${state.contextMessageId} session=${state.session.id}).`,
@@ -15478,7 +15475,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
             state.consecutiveFailures += 1;
             if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                console.warn(
+                this.log.warn(
                     `Durevcode context message unreachable, starting fresh ` +
                         `(chat=${this.config.durevcode.chatId} thread=${state.threadId} ` +
                         `message=${state.contextMessageId} session=${state.session.id}). ` +
@@ -15488,7 +15485,7 @@ export class DurevcodeAgent extends BaseAgent {
                 state.consecutiveFailures = 0;
                 this.savePersisted();
             } else {
-                console.debug('Durevcode context update failed:', error);
+                this.log.debug('Durevcode context update failed:', error);
             }
         }
     }
@@ -15613,7 +15610,7 @@ export class DurevcodeAgent extends BaseAgent {
             }
         }
         this.requeueToolEvent(state, live.key, live.event);
-        console.debug(`Durevcode live tool abandoned, event requeued (session=${state.session.id}).`);
+        this.log.debug(`Durevcode live tool abandoned, event requeued (session=${state.session.id}).`);
     }
 
     private async finalizeLiveCard(telegram: TelegramBotPlugin, state: WatchedSession): Promise<void> {
@@ -15637,7 +15634,7 @@ export class DurevcodeAgent extends BaseAgent {
             });
         } catch (error) {
             if (!isMessageNotModifiedError(error) && !isMessageGoneError(error)) {
-                console.debug('Durevcode live card final edit failed:', errorText(error));
+                this.log.debug('Durevcode live card final edit failed:', errorText(error));
             }
         }
     }
@@ -15661,7 +15658,7 @@ export class DurevcodeAgent extends BaseAgent {
         const live = state.liveTool;
         if (!live) return;
         if (!live.done && Date.now() - live.startedAt > LIVE_TOOL_ABANDON_MS) {
-            console.warn(
+            this.log.warn(
                 `Durevcode live tool ${live.event.kind === 'tool' ? live.event.tool : live.event.kind} timed out ` +
                     `(session=${state.session.id}); releasing the card.`,
             );
@@ -15740,7 +15737,7 @@ export class DurevcodeAgent extends BaseAgent {
                 if (isBackoffGateSignal(error)) return;
                 live.lastEditAt = Date.now();
                 live.failCount += 1;
-                console.debug('Durevcode live tool post failed:', errorText(error));
+                this.log.debug('Durevcode live tool post failed:', errorText(error));
                 if (live.failCount >= MAX_LIVE_FAILURES) this.abandonLiveTool(state);
             }
             return;
@@ -15777,11 +15774,11 @@ export class DurevcodeAgent extends BaseAgent {
             if (isMessageGoneError(error)) {
                 live.messageId = null;
                 live.failCount = 0;
-                console.debug('Durevcode live tool message gone, will repost.');
+                this.log.debug('Durevcode live tool message gone, will repost.');
                 return;
             }
             live.failCount += 1;
-            console.debug('Durevcode live tool edit failed:', errorText(error));
+            this.log.debug('Durevcode live tool edit failed:', errorText(error));
             if (live.failCount >= MAX_LIVE_FAILURES) this.abandonLiveTool(state);
         }
     }
@@ -15821,7 +15818,7 @@ export class DurevcodeAgent extends BaseAgent {
             `${[...state.pendingKeys.keys()].sort().join(',')}|${text}${state.pendingTodos ? '|todos' : ''}`,
         );
         if (state.recentDelivered.some((entry) => entry.sig === batchSig)) {
-            console.warn(`Durevcode duplicate batch suppressed (session=${state.session.id}).`);
+            this.log.warn(`Durevcode duplicate batch suppressed (session=${state.session.id}).`);
             state.pending = [];
             state.pendingKeys.clear();
             state.pendingTodos = false;
@@ -15878,7 +15875,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.stopActiveTarget(telegram, opencode ?? {}, state);
             }
             this.rememberDeliveredKeys(state, flushedKeys);
-            console.log(
+            this.log.info(
                 `Durevcode events delivered (session=${state.session.id} count=${flushedCount} in ${Date.now() - flushMark}ms).`,
             );
             const flushedSet = new Set(flushed);
@@ -15906,7 +15903,7 @@ export class DurevcodeAgent extends BaseAgent {
         } catch (error) {
             if (isBackoffGateSignal(error)) return;
             if (isAmbiguousDeliveryError(error) && !isUpstreamServerError(error)) {
-                console.warn(
+                this.log.warn(
                     `Durevcode event delivery is uncertain and was not retried ` +
                         `(session=${state.session.id}): ${errorText(error)}`,
                 );
@@ -15915,12 +15912,12 @@ export class DurevcodeAgent extends BaseAgent {
             }
             if (isThreadClosedError(error)) {
                 state.pendingRetryAt = Date.now() + 60_000;
-                console.warn(`Durevcode topic closed, retrying delivery later (session=${state.session.id}).`);
+                this.log.warn(`Durevcode topic closed, retrying delivery later (session=${state.session.id}).`);
                 return;
             }
             if (error instanceof Error && error.message.includes('Durevcode topic missing')) {
                 state.pendingRetryAt = Date.now() + 60_000;
-                console.warn(`Durevcode topic missing, new topics are disabled; retrying later (session=${state.session.id}).`);
+                this.log.warn(`Durevcode topic missing, new topics are disabled; retrying later (session=${state.session.id}).`);
                 return;
             }
             if (isRateLimitError(error)) {
@@ -15930,12 +15927,12 @@ export class DurevcodeAgent extends BaseAgent {
                     this.upstreamFailures += 1;
                     const backoffMs = Math.min(UPSTREAM_BACKOFF_MAX_MS, 1000 * 2 ** Math.min(this.upstreamFailures, 6));
                     this.upstreamBackoffUntil = Math.max(this.upstreamBackoffUntil, Date.now() + backoffMs);
-                    console.warn(
+                    this.log.warn(
                         `Durevcode telegram upstream failed (${this.upstreamFailures} in a row), backing off ${backoffMs}ms (session=${state.session.id}): ${errorText(error)}`,
                     );
                     return;
                 }
-                console.debug('Durevcode events send failed:', errorText(error));
+                this.log.debug('Durevcode events send failed:', errorText(error));
             }
         }
     }
@@ -15986,7 +15983,7 @@ export class DurevcodeAgent extends BaseAgent {
             state.turnMention = '';
             this.enqueuePrompt(state, en.AUTO_CONTINUE_TEXT);
         }
-        this.logger.info(
+        this.log.info(
             `Durevcode auto-continue #${state.autoNudges} after quiet stretch (session=${state.session.id} thread=${state.threadId}).`,
         );
         await this.pumpPrompts(telegram, opencode, state);
@@ -16029,7 +16026,7 @@ export class DurevcodeAgent extends BaseAgent {
                 await this.markTopicGoneSuspect(telegram, state);
                 return;
             }
-            console.debug('Durevcode whip sticker failed:', errorText(error));
+            this.log.debug('Durevcode whip sticker failed:', errorText(error));
         }
     }
 
@@ -16058,7 +16055,7 @@ export class DurevcodeAgent extends BaseAgent {
         const block = (reason: string): false => {
             if (state.turnComplete && state.lastAutoFinishBlock !== reason) {
                 state.lastAutoFinishBlock = reason;
-                this.logger.debug(`Durevcode auto-finish waiting (session=${state.session.id} reason=${reason}).`);
+                this.log.debug(`Durevcode auto-finish waiting (session=${state.session.id} reason=${reason}).`);
             }
             return false;
         };
@@ -16081,7 +16078,7 @@ export class DurevcodeAgent extends BaseAgent {
         if (this.stopQuiet(state)) return block('stop-quiet');
         if (this.chatBackoffMs(this.chatIdOf(state)) > 0) return block('chat-backoff');
         state.lastAutoFinishBlock = '';
-        this.logger.info(`Durevcode finished a turn on its own (session=${state.session.id} thread=${state.threadId}).`);
+        this.log.info(`Durevcode finished a turn on its own (session=${state.session.id} thread=${state.threadId}).`);
         await this.finalizeSession(telegram, state);
         await this.finishNotice(telegram, state);
         return true;
@@ -16095,12 +16092,12 @@ export class DurevcodeAgent extends BaseAgent {
         state.finalizedAt = Date.now();
         state.turnPending = false;
         void this.finalizeLiveCard(telegram, state)
-            .catch((error) => console.debug('Durevcode live card finalize failed:', errorText(error)));
+            .catch((error) => this.log.debug('Durevcode live card finalize failed:', errorText(error)));
         state.liveTool = null;
         state.liveCandidates.clear();
         this.endFanoutGroup(state);
         this.resetPromptLane(state);
-        console.log(`Durevcode finalized session ${state.session.id}`);
+        this.log.info(`Durevcode finalized session ${state.session.id}`);
         await this.clearThinkingMessage(telegram, state);
         await this.boundaryGap(400, 500);
         await this.refreshContext(telegram, state);

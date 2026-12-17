@@ -1021,6 +1021,38 @@ describe('engine switch session carry-over and pick floor', () => {
         expect(agent.persisted.ses_bound02.threadId).toBe(701);
     });
 
+    test('a session predating the engine switch is logged once across sync passes', async () => {
+        const agent = makeAgent() as any;
+        const { telegram } = stubTelegram();
+        agent.activeEngine = 'opencode';
+        agent.activeProvider = 'modelsdev';
+        agent.config.durevcode.maxSessions = 5;
+        agent.enginePickFloorAt = Date.now();
+        const stray = { ...SESSION, id: 'ses_stray_log', time_created: 900_000, time_updated: 940_000 };
+        agent.persisted = {};
+        agent.watched = new Map();
+        agent.tombstonedSessions = new Map();
+        const opencode = {
+            listSessions: jest.fn(async () => [stray]),
+            getSession: jest.fn(async () => stray),
+        };
+        agent.getPlugin = jest.fn((name: string) => {
+            if (name === PLUGIN_NAMES.TELEGRAM) return telegram;
+            if (name === PLUGIN_NAMES.OPENCODE) return opencode;
+            return null;
+        });
+        const debug = jest.spyOn(console, 'debug').mockImplementation(() => undefined);
+        const skippedLogs = () => debug.mock.calls.filter((call) =>
+            String(call[0]).includes('predates the engine switch'),
+        );
+
+        await agent.syncSessions();
+        await agent.syncSessions();
+
+        expect(skippedLogs()).toHaveLength(1);
+        expect(agent.watched.has('ses_stray_log')).toBe(false);
+    });
+
     test('a fresh OpenCode session created after the switch still attaches', async () => {
         const agent = makeAgent() as any;
         const { telegram, creates } = stubTelegram();

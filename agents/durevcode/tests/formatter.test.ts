@@ -224,6 +224,8 @@ describe('formatter', () => {
         assert.equal(topicIconCustomEmojiId('opencode'), '5309832892262654231');
         assert.equal(topicIconCustomEmojiId('durevengine'), '5309958691854754293');
         assert.equal(topicIconCustomEmojiId('dseek'), topicIconCustomEmojiId('opencode'));
+        assert.equal(topicIconCustomEmojiId('codex'), '5309744892677727325');
+        assert.equal(formatTopicName('Codex task', 'ses_abc123', 'codex'), 'Codex task · abc123');
         assert.equal(formatTopicName('Harness task', 'ses_abc123', 'dseek'), 'Harness task · abc123');
         assert.equal(formatTopicName('Engine task', 'ses_abc123', 'durevengine'), 'Engine task · abc123');
         assert.equal(markTopicName('💎 Old task · abc123', 'claudecode'), 'Old task · abc123');

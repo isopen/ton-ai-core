@@ -1,6 +1,14 @@
 import type { SessionPermissionRule } from '@ton-ai/opencode';
+import {
+    engineSecurityCapabilities,
+    type DurevengineKind,
+    type EngineSecurityCapabilities,
+} from './engine-registry';
 
-export type SecurityEngineKind = 'durevengine' | 'opencode' | 'claudecode' | 'dseek';
+export { engineSecurityCapabilities };
+export type { EngineSecurityCapabilities };
+
+export type SecurityEngineKind = DurevengineKind;
 
 export const GATED_PERMISSION_RULES: ReadonlyArray<SessionPermissionRule> = [
     { permission: 'edit', pattern: '*', action: 'ask' },
@@ -23,56 +31,6 @@ export const OPENCODE_SECRET_GUARD_RULES: ReadonlyArray<SessionPermissionRule> =
     { permission: 'edit', pattern: '*.env.*', action: 'deny' },
     { permission: 'edit', pattern: '*.env.example', action: 'allow' },
 ];
-
-export interface EngineSecurityCapabilities {
-    nativeSecretGuard: boolean;
-    shellControl: boolean;
-    trustedRoots: boolean;
-    sessionPermissionRules: boolean;
-    cliPermissionMode: boolean;
-    toolAllowDeny: boolean;
-}
-
-export function engineSecurityCapabilities(kind: SecurityEngineKind): EngineSecurityCapabilities {
-    if (kind === 'durevengine') {
-        return {
-            nativeSecretGuard: true,
-            shellControl: true,
-            trustedRoots: true,
-            sessionPermissionRules: false,
-            cliPermissionMode: false,
-            toolAllowDeny: false,
-        };
-    }
-    if (kind === 'claudecode') {
-        return {
-            nativeSecretGuard: false,
-            shellControl: false,
-            trustedRoots: false,
-            sessionPermissionRules: false,
-            cliPermissionMode: true,
-            toolAllowDeny: true,
-        };
-    }
-    if (kind === 'dseek') {
-        return {
-            nativeSecretGuard: false,
-            shellControl: false,
-            trustedRoots: false,
-            sessionPermissionRules: false,
-            cliPermissionMode: true,
-            toolAllowDeny: false,
-        };
-    }
-    return {
-        nativeSecretGuard: true,
-        shellControl: false,
-        trustedRoots: false,
-        sessionPermissionRules: true,
-        cliPermissionMode: false,
-        toolAllowDeny: false,
-    };
-}
 
 export function gatedPermissionRules(kind: SecurityEngineKind): SessionPermissionRule[] {
     if (!engineSecurityCapabilities(kind).sessionPermissionRules) return [];

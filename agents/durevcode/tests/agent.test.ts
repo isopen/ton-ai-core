@@ -1,6 +1,6 @@
 import { strict as assert } from 'assert';
 import * as http from 'node:http';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Message, CallbackQuery } from '@ton-ai/telegram-bot-api';
@@ -7941,6 +7941,30 @@ describe('durevcode poll fanout', () => {
         await (agent as unknown as { settleBackgroundTasks: () => Promise<void> }).settleBackgroundTasks();
     });
 
+    test('a slow session tick is warned once per notice window', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram } = stubTelegram();
+        const state = await agent.attachSession(telegram, SESSION);
+        const engine = fanoutOpencode({});
+        const slowTickMs = 4000;
+        const noticeMs = 10 * 60 * 1000;
+        agent.updateLiveSession = async () => {
+            now += slowTickMs;
+        };
+        const slowWarnings = () => warn.mock.calls.filter((call) =>
+            String(call[0]).includes('slow session tick'),
+        );
+
+        await agent.runSessionTick(telegram, engine, state, { skipEventRead: true });
+        await agent.runSessionTick(telegram, engine, state, { skipEventRead: true });
+        assert.equal(slowWarnings().length, 1);
+
+        now += noticeMs;
+        await agent.runSessionTick(telegram, engine, state, { skipEventRead: true });
+        assert.equal(slowWarnings().length, 2);
+    });
+
     test('a stuck session does not block the next poll of another session', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
             getPlugin: (name: string) => unknown;
@@ -8734,6 +8758,90 @@ describe('durevcode prompt confirm', () => {
         assert.equal(calls.filter((c) => c.op === 'send').length, 1);
     });
 
+    test('persisted confirming is ignored on restart and never runs a CLI fallback', async () => {
+        const path = `/tmp/opencode/durevcode-confirming-restart-${process.pid}.json`;
+        writeFileSync(path, JSON.stringify({
+            version: 1,
+            sessions: {
+                ses_test01: {
+                    threadId: 8,
+                    contextMessageId: 42,
+                    pinnedThreadId: 8,
+                    lastSeen: now,
+                    engineKey: 'opencode:modelsdev',
+                    confirming: {
+                        messageId: 'msg_old01',
+                        text: 'ghost task',
+                        since: now - 600_000,
+                        notified: false,
+                    },
+                },
+            },
+        }));
+        try {
+            const agent = makeAgentWithState(path) as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+                getPlugin: (name: string) => unknown;
+            };
+            agent.loadPersisted();
+            const { telegram, calls } = stubTelegram();
+            const state = (await agent.attachSession(telegram, SESSION)) as unknown as {
+                confirming: unknown;
+                cliRun: unknown;
+            };
+            assert.equal(state.confirming, null, 'a persisted confirming watch must not survive a restart');
+            let spawned = 0;
+            const live = {
+                getSession: async () => SESSION,
+                readEvents: async () => [],
+                readTodos: async () => [],
+                getModelLimit: async () => null,
+                readContextSnapshot: async () => null,
+                hasMessage: async () => false,
+                spawnRun: () => {
+                    spawned += 1;
+                    throw new Error('unexpected CLI fallback');
+                },
+            };
+            agent.getPlugin = () => live;
+            await agent.updateSession(telegram, state);
+            assert.equal(spawned, 0);
+            assert.equal(state.cliRun, null);
+            assert.ok(!calls.some((c) => String((c.params as Record<string, unknown>).text ?? '').includes('CLI fallback')));
+        } finally {
+            rmSync(path, { force: true });
+        }
+    });
+
+    test('stopping persists a clean state without confirming or pending prompts', async () => {
+        const path = `/tmp/opencode/durevcode-stop-clean-${process.pid}.json`;
+        writeFileSync(path, JSON.stringify({ version: 1, sessions: {} }));
+        try {
+            const agent = makeAgentWithState(path) as unknown as Record<string, (...args: never[]) => Promise<never>>;
+            agent.loadPersisted();
+            const { telegram } = stubTelegram();
+            const state = (await agent.attachSession(telegram, SESSION)) as unknown as {
+                confirming: unknown;
+                pending: Array<{ kind: string; text: string; time: number }>;
+                pendingKeys: Map<string, number>;
+                promptQueue: string[];
+            };
+            state.confirming = { messageId: 'msg_new01', text: 'stalled', since: now, notified: false };
+            state.pending = [{ kind: 'text', text: 'undelivered', time: now }];
+            state.pendingKeys.set('k1', 0);
+            state.promptQueue = ['queued'];
+            await agent.stopSession(telegram, {}, state);
+            const saved = JSON.parse(readFileSync(path, 'utf8')) as {
+                sessions: Record<string, Record<string, unknown>>;
+            };
+            const entry = saved.sessions.ses_test01;
+            assert.equal(entry.confirming, undefined);
+            assert.equal(entry.pending, undefined);
+            assert.equal(entry.promptQueue, undefined);
+        } finally {
+            rmSync(path, { force: true });
+        }
+    });
+
     test('stalled prompt is requeued with a single notice', async () => {
         const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
         const { telegram, calls } = stubTelegram();
@@ -8947,6 +9055,97 @@ describe('durevcode startup baseline', () => {
         const fresh = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('new arrival'));
         assert.equal(stale.length, 0);
         assert.equal(fresh.length, 1);
+    });
+
+    test('side bot lane state restores its cursor and stays silent after a restart', async () => {
+        const path = `/tmp/opencode/durevcode-side-lane-${process.pid}.json`;
+        const idleAt = now - 100000;
+        const row = { ...SESSION, id: 'ses_lane01', time_created: idleAt - 1000, time_updated: idleAt - 56 };
+        writeFileSync(path, JSON.stringify({
+            version: 1,
+            engine: 'opencode',
+            engineProvider: 'modelsdev',
+            plainLanes: { '7': row.id },
+            sessions: {
+                [row.id]: {
+                    threadId: null,
+                    contextMessageId: null,
+                    pinnedThreadId: null,
+                    lastSeen: now,
+                    engineKey: 'opencode:modelsdev',
+                    knownParts: { 'nmsg:msg_idle:idle': idleAt },
+                },
+            },
+        }));
+        try {
+            const agent = makeAgent({ botChatId: 7, statePath: path }) as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+                getPlugin: (name: string) => unknown;
+                persisted: Record<string, { knownParts?: Record<string, number> }>;
+            };
+            agent.loadPersisted();
+            assert.equal(
+                agent.persisted[row.id]?.knownParts?.['nmsg:msg_idle:idle'],
+                idleAt,
+                'plain-lane state without topic or pin ids must load',
+            );
+            const { telegram, calls } = stubTelegram();
+            const live = {
+                getSession: async () => row,
+                readEvents: async () => [{ key: 'nmsg:msg_idle:idle', event: { kind: 'step', tokens: 0, cost: 0, finish: 'stop', time: idleAt } }],
+                readTodos: async () => [],
+                getModelLimit: async () => null,
+                readContextSnapshot: async () => null,
+                hasMessage: async () => true,
+            };
+            agent.getPlugin = (name: string) => (name === PLUGIN_NAMES.TELEGRAM ? telegram : live);
+            const state = (await agent.attachSession(telegram, row, undefined, undefined, 7)) as unknown as {
+                knownParts: Map<string, number>;
+                turnComplete: boolean;
+                lastEventAt: number;
+                stopMessageId: number | null;
+            };
+            (agent as unknown as { watched: Map<string, unknown> }).watched.set(row.id, state);
+            assert.equal(state.knownParts.get('nmsg:msg_idle:idle'), idleAt, 'the persisted cursor survives attach');
+            await agent.updateSession(telegram, state);
+            assert.equal(state.turnComplete, false, 'an old idle step must not mark the turn complete');
+            assert.equal(state.lastEventAt, 0, 'an old event must not refresh activity');
+            assert.equal(state.stopMessageId, null, 'no stop control card may be posted');
+            assert.equal(calls.filter((c) => c.op === 'send').length, 0, 'a dormant plain lane stays silent');
+        } finally {
+            rmSync(path, { force: true });
+        }
+    });
+
+    test('baseline covers the latest stored message write beyond the session row timestamp', async () => {
+        const idleAt = now - 100000;
+        const row = { ...SESSION, id: 'ses_idle01', time_created: idleAt - 1000, time_updated: idleAt - 56 };
+        const agent = makeAgent({ botChatId: 7 }) as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            getPlugin: (name: string) => unknown;
+        };
+        const { telegram, calls } = stubTelegram();
+        const live = {
+            getSession: async () => row,
+            readEvents: async () => [{ key: 'nmsg:msg_idle:idle', event: { kind: 'step', tokens: 0, cost: 0, finish: 'stop', time: idleAt } }],
+            readTodos: async () => [],
+            getModelLimit: async () => null,
+            readContextSnapshot: async () => null,
+            hasMessage: async () => true,
+            lastActivityAt: (sessionId: string) => (sessionId === row.id ? idleAt : null),
+        };
+        agent.getPlugin = (name: string) => (name === PLUGIN_NAMES.TELEGRAM ? telegram : live);
+        const state = (await agent.attachSession(telegram, row, undefined, undefined, 7)) as unknown as {
+            baselineAt: number;
+            turnComplete: boolean;
+            lastEventAt: number;
+            stopMessageId: number | null;
+        };
+        (agent as unknown as { watched: Map<string, unknown> }).watched.set(row.id, state);
+        assert.equal(state.baselineAt, idleAt, 'the baseline follows the latest stored message write');
+        await agent.updateSession(telegram, state);
+        assert.equal(state.turnComplete, false, 'a stale idle step newer than the session row is not live work');
+        assert.equal(state.lastEventAt, 0, 'a stale step must not refresh activity');
+        assert.equal(state.stopMessageId, null, 'no stop control card may be posted');
+        assert.equal(calls.filter((c) => c.op === 'send').length, 0, 'nothing is posted for stale history');
     });
 });
 
@@ -10611,6 +10810,34 @@ const MODE_AGENTS = [
         assert.ok(!labels.some((label) => label.includes('Personal Paid')));
     });
 
+    test('the engine picker marks every engine with its topic icon', () => {
+        const agent = makeAgent();
+        const internals = agent as unknown as {
+            activeEngine: string;
+            engineMarkup: (pack: unknown, state?: unknown) => { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+            engineMenuRows: (pack: unknown, kind: string) => Array<Array<{ text: string; callback_data: string }>>;
+        };
+        internals.activeEngine = 'codex';
+        const state = { modelProviderFilter: 'personal', session: { model: '' } };
+        const cardRows = internals.engineMarkup(enPack, state).inline_keyboard;
+        assert.deepEqual(cardRows.slice(0, 5).map((row) => row[0].text), [
+            '💎 DurevEngine',
+            '🤖 OpenCode',
+            '⭐️ ClaudeCode',
+            '🤯 DeepSeek Harness',
+            `${EMOJI.check} 🎃 Codex`,
+        ]);
+        const menuRows = internals.engineMenuRows(enPack, 'opencode');
+        assert.deepEqual(menuRows.slice(0, 5).map((row) => row[0].text), [
+            '💎 DurevEngine',
+            `${EMOJI.check} 🤖 OpenCode`,
+            '⭐️ ClaudeCode',
+            '🤯 DeepSeek Harness',
+            '🎃 Codex',
+        ]);
+        assert.equal(menuRows[4][0].callback_data, 'eng:codex');
+    });
+
     test('the engine card offers OpenCode access categories', () => {
         const agent = makeAgent();
         const internals = agent as unknown as {
@@ -10627,8 +10854,10 @@ const MODE_AGENTS = [
         assert.deepEqual(rows[1][0].callback_data, 'engine:opencode');
         assert.deepEqual(rows[2][0].callback_data, 'engine:claudecode');
         assert.deepEqual(rows[3][0].callback_data, 'engine:dseek');
-        assert.deepEqual(rows[4].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
-        assert.equal(rows[4][2].text, '✅ API');
+        assert.deepEqual(rows[4][0].callback_data, 'engine:codex');
+        assert.equal(rows[4][0].text, '🎃 Codex');
+        assert.deepEqual(rows[5].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.equal(rows[5][2].text, '✅ API');
     });
 
     test('the engine card offers ClaudeCode access categories', () => {
@@ -10649,8 +10878,9 @@ const MODE_AGENTS = [
         const rows = internals.engineMarkup(enPack, state).inline_keyboard;
         assert.deepEqual(rows[2][0].callback_data, 'engine:claudecode');
         assert.deepEqual(rows[3][0].callback_data, 'engine:dseek');
-        assert.deepEqual(rows[4].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
-        assert.equal(rows[4][1].text, '✅ API');
+        assert.deepEqual(rows[4][0].callback_data, 'engine:codex');
+        assert.deepEqual(rows[5].map((button) => button.callback_data), ['ocp:go', 'ocp:personal']);
+        assert.equal(rows[5][1].text, '✅ API');
     });
 
     test('the engine card offers DeepSeek Harness access categories', () => {
@@ -10669,10 +10899,11 @@ const MODE_AGENTS = [
         assert.match(card, /DeepSeek Harness \(Free\)/);
         assert.match(card, /deepseek-v4\.1-flash-free/);
         const rows = internals.engineMarkup(enPack, state).inline_keyboard;
-        assert.match(rows[3][0].text, /✅ DeepSeek Harness/);
+        assert.match(rows[3][0].text, /✅ 🤯 DeepSeek Harness/);
         assert.equal(rows[3][0].callback_data, 'engine:dseek');
-        assert.deepEqual(rows[4].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
-        assert.equal(rows[4][1].text, '✅ Free');
+        assert.deepEqual(rows[4][0].callback_data, 'engine:codex');
+        assert.deepEqual(rows[5].map((button) => button.callback_data), ['ocp:go', 'ocp:free', 'ocp:personal']);
+        assert.equal(rows[5][1].text, '✅ Free');
     });
 
     test('DurevEngine model card selects the first model when the inherited model is unavailable', async () => {
@@ -15492,6 +15723,7 @@ describe('durevcode per-topic engines', () => {
             { id: 'deepseek-v4.1-flash', providerID: 'opencode', name: 'DeepSeek Free Path', cost: [{ input: 0, output: 0 }], variants: [{ id: 'max' }] },
             { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', cost: [{ input: 1, output: 2 }], variants: [{ id: 'low' }, { id: 'max' }] },
             { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku 5.5', cost: [{ input: 1, output: 2 }], variants: [{ id: 'low' }, { id: 'high' }] },
+            { id: 'gpt-6-luna', providerID: 'opencode-go', name: 'GPT-6 Luna', cost: [{ input: 1, output: 2 }], variants: [{ id: 'low' }, { id: 'high' }] },
         ];
         assert.deepEqual(
             internals.engineDefaultModel('durevengine', 'modelsdev', models),
@@ -15514,6 +15746,18 @@ describe('durevcode per-topic engines', () => {
             'DeepSeek Harness picks the Go DeepSeek model at MAX effort',
         );
         assert.deepEqual(
+            internals.engineDefaultModel('codex', 'modelsdev', models),
+            { id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'low' },
+            'Codex picks the Go GPT-6 Luna model at LOW effort',
+        );
+        assert.deepEqual(
+            internals.engineDefaultModel('codex', 'modelsdev', [
+                { id: 'gpt-6.1-sol', providerID: 'opencode-go', name: 'GPT-6.1 Sol', variants: [{ id: 'low' }, { id: 'high' }] },
+            ]),
+            { id: 'gpt-6.1-sol', providerID: 'opencode-go', variant: 'low' },
+            'Codex falls back to another GPT model when Luna is not in the catalog',
+        );
+        assert.deepEqual(
             internals.engineDefaultModel('claudecode', 'modelsdev', [
                 { id: 'claude-haiku-5-5-20251001', providerID: 'opencode-go', name: 'Claude Haiku 5.5', variants: [{ id: 'low' }] },
             ]),
@@ -15527,6 +15771,74 @@ describe('durevcode per-topic engines', () => {
             ]),
             { id: 'deepseek-v4.1-flash-1017', providerID: 'opencode-go', variant: 'max' },
             'the 1017 DeepSeek revision is preferred when both are present',
+        );
+    });
+
+    test('Codex honors configured model and effort with catalog fallback', () => {
+        const models = [
+            { id: 'gpt-6-luna', providerID: 'opencode-go', name: 'GPT-6 Luna', variants: [{ id: 'low' }, { id: 'high' }] },
+            { id: 'gpt-6.1-sol', providerID: 'opencode-go', name: 'GPT-6.1 Sol', variants: [{ id: 'low' }, { id: 'high' }] },
+        ];
+        const configured = makeAgent({}, {
+            codex: {
+                binPath: 'codex',
+                model: 'opencode-go/gpt-6.1-sol',
+                effort: 'high',
+                permissionMode: 'workspace-write',
+                timeoutMs: 300000,
+                statePath: '/tmp/opencode/codex-test-state.json',
+                eventDir: '/tmp/opencode/codex-test-events',
+            },
+        }) as unknown as {
+            engineDefaultModel: (
+                kind: string,
+                provider: string,
+                models: Array<{
+                    id: string;
+                    providerID: string;
+                    name?: string;
+                    cost?: unknown;
+                    variants?: Array<{ id: string }>;
+                }>,
+                category?: string,
+            ) => { id: string; providerID: string; variant?: string } | null;
+        };
+        assert.deepEqual(
+            configured.engineDefaultModel('codex', 'modelsdev', models),
+            { id: 'gpt-6.1-sol', providerID: 'opencode-go', variant: 'high' },
+            'the configured Codex model and effort are used when present in the catalog',
+        );
+        const routeVariant = makeAgent({}, {
+            codex: {
+                binPath: 'codex',
+                model: 'opencode-go/gpt-6.1-sol#high',
+                effort: 'low',
+                permissionMode: 'workspace-write',
+                timeoutMs: 300000,
+                statePath: '/tmp/opencode/codex-test-state.json',
+                eventDir: '/tmp/opencode/codex-test-events',
+            },
+        }) as unknown as typeof configured;
+        assert.deepEqual(
+            routeVariant.engineDefaultModel('codex', 'modelsdev', models),
+            { id: 'gpt-6.1-sol', providerID: 'opencode-go', variant: 'high' },
+            'an effort suffix in the configured model route wins over the default effort',
+        );
+        const missing = makeAgent({}, {
+            codex: {
+                binPath: 'codex',
+                model: 'opencode-go/missing-codex-model',
+                effort: 'low',
+                permissionMode: 'workspace-write',
+                timeoutMs: 300000,
+                statePath: '/tmp/opencode/codex-test-state.json',
+                eventDir: '/tmp/opencode/codex-test-events',
+            },
+        }) as unknown as typeof configured;
+        assert.deepEqual(
+            missing.engineDefaultModel('codex', 'modelsdev', models),
+            { id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'low' },
+            'a configured model missing from the catalog falls back to GPT-6 Luna at LOW effort',
         );
     });
 
@@ -15776,6 +16088,71 @@ describe('durevcode per-topic engines', () => {
         assert.ok(maxEffort?.text.startsWith(EMOJI.check), 'the model card marks MAX effort');
     });
 
+    test('switching to Codex selects and stamps GPT-6 Luna at LOW effort', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram, calls } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const codex = stubEngineRows('codex');
+        codex.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'max' }] },
+            { id: 'gpt-6.1-sol', providerID: 'opencode-go', name: 'GPT-6.1 Sol', variants: [{ id: 'low' }, { id: 'high' }] },
+            { id: 'gpt-6-luna', providerID: 'opencode-go', name: 'GPT-6 Luna', variants: [{ id: 'low' }, { id: 'high' }] },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        codex.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            gateCallback: (...args: unknown[]) => Promise<boolean>;
+            isForumAdmin: (...args: unknown[]) => Promise<boolean>;
+            ackCallback: (...args: unknown[]) => Promise<void>;
+            handleCallback: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { session: { id: string; model: string }; engine: string; threadId: number | null }>;
+            messageStamps: Map<string, { engine: string; provider: string; model: string }>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.OPENCODE ? opencode : name === PLUGIN_NAMES.CODEX ? codex : null;
+        internals.gateCallback = async () => true;
+        internals.isForumAdmin = async () => true;
+        internals.ackCallback = async () => undefined;
+        const state = await attachWatched(agent, telegram, { ...SESSION });
+        const threadId = state.threadId;
+        assert.ok(threadId !== null);
+        calls.length = 0;
+        await internals.handleCallback(telegram, opencode, {
+            id: 'cb-engine-codex-default',
+            from: { id: 1 },
+            chat_instance: 'test',
+            data: 'engine:codex',
+            message: { message_id: 501, message_thread_id: threadId, chat: { id: 1 } },
+        });
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'low' },
+        ], 'the new Codex session receives the Go GPT-6 Luna default at LOW effort');
+        const next = [...internals.watched.values()].find((entry) => entry.threadId === threadId);
+        assert.equal(next?.engine, 'codex');
+        assert.equal(next?.session.model, JSON.stringify({ id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'low' }));
+        const stamp = internals.messageStamps.get('1:501');
+        assert.equal(stamp?.engine, enPack.ENGINE_CODEX_LABEL);
+        assert.match(stamp?.provider ?? '', /OpenCode Go/);
+        assert.equal(stamp?.model, 'gpt-6-luna');
+        await (agent as unknown as {
+            sendModelCard: (t: unknown, o: unknown, s: unknown, page: number | null, messageId: number | null) => Promise<void>;
+        }).sendModelCard(telegram, codex, next as unknown as never, null, null);
+        const modelCard = [...calls].reverse().find((call) =>
+            call.op === 'send' && JSON.stringify((call.params as Record<string, unknown>).reply_markup ?? '').includes('modelp:'));
+        const rows = (modelCard?.params as {
+            reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data: string }>> };
+        } | undefined)?.reply_markup?.inline_keyboard ?? [];
+        const checked = rows.flat().find((button) =>
+            button.callback_data === `modelp:${modelCallbackKey('opencode-go', 'gpt-6-luna')}`);
+        assert.ok(checked?.text.startsWith(EMOJI.check), 'the model card marks the Go GPT-6 Luna default');
+        const lowEffort = rows.flat().find((button) => button.callback_data === 'modelvariant:low');
+        assert.ok(lowEffort?.text.startsWith(EMOJI.check), 'the model card marks LOW effort');
+    });
+
     test('switching to ClaudeCode selects and stamps the Go Haiku default', async () => {
         const agent = makeAgent({ perTopicEngine: true });
         const { telegram, calls } = stubTelegram();
@@ -15928,6 +16305,8 @@ describe('durevcode per-topic engines', () => {
         assert.ok(keys.includes('eng:opencode'));
         assert.ok(keys.includes('eng:claudecode'));
         assert.ok(keys.includes('eng:dseek'));
+        assert.ok(keys.includes('eng:codex'));
+        assert.equal(buttons.find((button) => button.callback_data === 'eng:codex')?.text, '🎃 Codex');
         assert.ok(keys.includes('engp:a:go'));
         assert.ok(keys.includes('engp:a:free'));
         assert.ok(keys.includes(`engm:${modelCallbackKey('opencode-go', 'deepseek-v4.1-flash')}`));
@@ -16465,8 +16844,8 @@ describe('durevcode per-topic engines', () => {
         const card = internals.engineCardText(enPack, state);
         assert.match(card, /ClaudeCode \(API\)/);
         const rows = internals.engineMarkup(enPack, state).inline_keyboard;
-        assert.match(rows[2][0].text, /✅ ClaudeCode/);
-        assert.equal(rows[4][1].callback_data, 'ocp:personal');
+        assert.match(rows[2][0].text, /✅ ⭐️ ClaudeCode/);
+        assert.equal(rows[5][1].callback_data, 'ocp:personal');
     });
 
     test('creates a fresh topic directly on the engine named by its first message', async () => {
@@ -16505,6 +16884,56 @@ describe('durevcode per-topic engines', () => {
         assert.equal(internals.watched.get(sessionId)?.engine, 'claudecode');
     });
 
+    test('creates a fresh Codex topic with GPT-6 Luna at LOW effort', async () => {
+        const agent = makeAgent({ perTopicEngine: true });
+        const { telegram } = stubTelegram();
+        const opencode = stubEngineRows('opencode');
+        const codex = stubEngineRows('codex');
+        codex.listModels = async () => [
+            { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek V4.1 Flash 1017', variants: [{ id: 'max' }] },
+            { id: 'gpt-6-luna', providerID: 'opencode-go', name: 'GPT-6 Luna', variants: [{ id: 'low' }, { id: 'high' }] },
+        ];
+        const switched: Array<{ id: string; model: unknown }> = [];
+        codex.setModel = async (id: string, model: unknown) => {
+            switched.push({ id, model });
+            return true;
+        };
+        const internals = agent as unknown as {
+            getPlugin: (name: string) => unknown;
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            watched: Map<string, { engine: string; session: { id: string; model: string } }>;
+            handleUnknownThread: (...args: unknown[]) => Promise<void>;
+        };
+        internals.getPlugin = (name: string) =>
+            name === PLUGIN_NAMES.TELEGRAM
+                ? telegram
+                : name === PLUGIN_NAMES.OPENCODE
+                    ? opencode
+                    : name === PLUGIN_NAMES.CODEX
+                        ? codex
+                        : null;
+        internals.adminCardGate = async () => true;
+        internals.safePriorityReply = async () => undefined;
+
+        await internals.handleUnknownThread(
+            telegram,
+            opencode,
+            { message_id: 881, chat: { id: 1, type: 'supergroup' }, message_thread_id: 881, text: '/engine codex', from: { id: 1, is_bot: false }, date: 0 },
+            881,
+        );
+
+        assert.equal(codex.created.length, 1, 'the first message creates the session on Codex');
+        assert.equal(opencode.created.length, 0, 'no throwaway OpenCode session is created');
+        assert.deepEqual(switched.map((entry) => entry.model), [
+            { id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'low' },
+        ], 'the fresh Codex session receives GPT-6 Luna at LOW effort');
+        const sessionId = (codex.created[0] as { id: string }).id;
+        const next = internals.watched.get(sessionId);
+        assert.equal(next?.engine, 'codex');
+        assert.equal(next?.session.model, JSON.stringify({ id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'low' }));
+    });
+
     test('parses /engine targets for explicit topic creation', () => {
         const agent = makeAgent({ perTopicEngine: true });
         const internals = agent as unknown as {
@@ -16516,6 +16945,8 @@ describe('durevcode per-topic engines', () => {
         assert.equal(internals.requestedEngineFromText('/engine dseek'), 'dseek');
         assert.equal(internals.requestedEngineFromText('/engine dsh'), 'dseek');
         assert.equal(internals.requestedEngineFromText('/engine deepseek-harness'), 'dseek');
+        assert.equal(internals.requestedEngineFromText('/engine codex'), 'codex');
+        assert.equal(internals.requestedEngineFromText('/engine codex-cli'), 'codex');
         assert.equal(internals.requestedEngineFromText('/engine'), null);
         assert.equal(internals.requestedEngineFromText('hello'), null);
     });
@@ -16731,22 +17162,34 @@ describe('durevcode engine handoff', () => {
         assert.ok(prompts[0].includes('User: old task'));
     });
 
-    test('doctor checks cover storage, binaries, event streams and environment', () => {
+    test('doctor checks cover engine rows, shared storage and environment', () => {
         const agent = makeAgent() as unknown as {
-            doctorChecks: () => Array<{ id: string; status: string; detail: string }>;
+            doctorChecks: () => Array<{ id: string; status: string; detail: string; group?: string; active?: boolean }>;
             reportStartupDoctor: () => void;
         };
         const checks = agent.doctorChecks();
         const ids = checks.map((check) => check.id);
-        for (const id of ['locks', 'state', 'engineStorage', 'permissions', 'bridge', 'binaries', 'eventServer', 'eventStream', 'watcher', 'health', 'queues', 'env']) {
+        const engineIds = ['durevengine', 'opencode', 'claudecode', 'dseek', 'codex'];
+        assert.deepEqual(checks.filter((check) => check.group === 'engines').map((check) => check.id), engineIds);
+        assert.equal(checks.filter((check) => check.active).length, 1);
+        assert.ok(checks.find((check) => check.active)?.group === 'engines');
+        for (const id of ['locks', 'state', 'engineStorage', 'permissions', 'bridge', 'queues', 'env']) {
             assert.ok(ids.includes(id), `missing doctor check ${id}`);
         }
         assert.ok(checks.every((check) => check.detail.length > 0));
+        const durevengine = checks.find((check) => check.id === 'durevengine');
+        assert.ok(durevengine?.detail.includes('sse='));
+        const opencode = checks.find((check) => check.id === 'opencode');
+        assert.ok(opencode?.detail.includes('bin='));
         agent.reportStartupDoctor();
         for (const pack of [enPack, ruPack, zhPack, hiPack]) {
             const text = pack.doctorReportText({ now: Date.now(), checks, warningCount: 1, failCount: 0 });
             assert.ok(text.includes('Doctor'));
+            assert.ok(text.includes(pack.ENGINE_OPENCODE_LABEL));
+            assert.ok(text.includes(pack.ENGINE_CODEX_LABEL));
             assert.ok(text.includes(checks[0].detail.slice(0, 10)));
+            const firstSystem = checks.find((check) => check.group === 'system');
+            assert.ok(firstSystem && text.indexOf(checks[0].detail.slice(0, 10)) < text.indexOf(firstSystem.detail.slice(0, 10)));
             const handoff = pack.handoffShowText({
                 enabled: true,
                 pendingFrom: 'opencode',
@@ -16756,6 +17199,122 @@ describe('durevcode engine handoff', () => {
             });
             assert.ok(handoff.includes('42'));
             assert.ok(handoff.includes('17'));
+        }
+    });
+
+    test('doctor ignores optional missing binaries and open forum access', () => {
+        const agent = makeAgent({ chatId: -1001234567890, allowedUsers: [] }) as unknown as {
+            activeEngine: string;
+            doctorBinaryPresent: (value: string) => boolean;
+            doctorChecks: () => Array<{ id: string; status: string; detail: string }>;
+        };
+        agent.activeEngine = 'opencode';
+        agent.doctorBinaryPresent = (value) => value === 'opencode-test-bin';
+        const optional = agent.doctorChecks().find((check) => check.id === 'codex');
+        assert.equal(optional?.status, 'ok');
+        assert.ok(optional?.detail.includes('bin=missing'));
+        const opencode = agent.doctorChecks().find((check) => check.id === 'opencode');
+        assert.ok(opencode?.detail.includes('bin=ok (opencode-test-bin)'));
+
+        agent.activeEngine = 'codex';
+        const missingActive = agent.doctorChecks().find((check) => check.id === 'codex');
+        assert.equal(missingActive?.status, 'fail');
+
+        const saved = {
+            token: process.env.TELEGRAM_BOT_API_TOKEN,
+            chat: process.env.DUREVCODE_CHAT_ID,
+            fanout: process.env.DUREVCODE_POLL_FANOUT,
+            plain: process.env.DUREVCODE_PLAIN_MODE,
+        };
+        const restore = (name: string, value: string | undefined): void => {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        };
+        process.env.TELEGRAM_BOT_API_TOKEN = 'token';
+        process.env.DUREVCODE_CHAT_ID = '-1001234567890';
+        delete process.env.DUREVCODE_POLL_FANOUT;
+        delete process.env.DUREVCODE_PLAIN_MODE;
+        try {
+            const env = agent.doctorChecks().find((check) => check.id === 'env');
+            assert.equal(env?.status, 'ok');
+            assert.ok(env?.detail.includes('DUREVCODE_ALLOWED_USERS=empty'));
+        } finally {
+            restore('TELEGRAM_BOT_API_TOKEN', saved.token);
+            restore('DUREVCODE_CHAT_ID', saved.chat);
+            restore('DUREVCODE_POLL_FANOUT', saved.fanout);
+            restore('DUREVCODE_PLAIN_MODE', saved.plain);
+        }
+    });
+
+    test('doctor monitors Codex runtime, state, event log and stream', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'durevcode-codex-doctor-'));
+        try {
+            const codexHome = join(dir, 'codex-home');
+            const statePath = join(dir, 'codex.json');
+            const eventDir = join(dir, 'events');
+            mkdirSync(codexHome, { recursive: true });
+            writeFileSync(join(codexHome, 'config.toml'), 'model = "opencode-go/gpt-6-luna"\n');
+            writeFileSync(statePath, JSON.stringify({ sessions: { s1: { model: 'opencode-go/gpt-6-luna' } } }));
+            mkdirSync(eventDir, { recursive: true });
+            writeFileSync(join(eventDir, 's1.jsonl'), '');
+            const agent = makeAgent() as unknown as {
+                activeEngine: string;
+                engineOrNull: (opts?: { engine?: string }) => unknown;
+                doctorBinaryPresent: (value: string) => boolean;
+                doctorChecks: () => Array<{ id: string; status: string; detail: string }>;
+            };
+            agent.activeEngine = 'opencode';
+            agent.doctorBinaryPresent = () => true;
+            let runtime: Record<string, any> = {
+                ready: true,
+                binaryOk: true,
+                resolvedBin: '/usr/local/bin/codex',
+                codexHome,
+                statePath,
+                eventDir,
+                sessions: 1,
+                activeRuns: 2,
+                lastActivity: 1000,
+                lastError: null,
+                stateError: null,
+                eventStream: {
+                    transport: 'push',
+                    state: 'connected',
+                    reconnects: 0,
+                    lastEventAt: 2000,
+                    lastEventType: 'message.part.updated',
+                    lastError: null,
+                },
+            };
+            agent.engineOrNull = (opts?: { engine?: string }) => opts?.engine === 'codex'
+                ? { runtimeStatus: () => runtime }
+                : null;
+            const ok = agent.doctorChecks().find((check) => check.id === 'codex');
+            assert.equal(ok?.status, 'ok');
+            assert.ok(ok?.detail.includes('sessions=1'));
+            assert.ok(ok?.detail.includes('runs=2'));
+            assert.ok(ok?.detail.includes('state=ok'));
+            assert.ok(ok?.detail.includes('events=1 files'));
+            assert.ok(ok?.detail.includes('config=ok'));
+            assert.ok(ok?.detail.includes('stream=push/connected'));
+
+            runtime = { ...runtime, lastError: 'quota exceeded' };
+            const warned = agent.doctorChecks().find((check) => check.id === 'codex');
+            assert.equal(warned?.status, 'warn');
+            assert.ok(warned?.detail.includes('lastError=quota exceeded'));
+
+            runtime = { ...runtime, lastError: null, stateError: 'Unexpected end of JSON input' };
+            const failed = agent.doctorChecks().find((check) => check.id === 'codex');
+            assert.equal(failed?.status, 'fail');
+            assert.ok(failed?.detail.includes('state=error='));
+
+            runtime = { ...runtime, stateError: null, eventStream: { ...runtime.eventStream, state: 'stopped' } };
+            agent.activeEngine = 'codex';
+            const stopped = agent.doctorChecks().find((check) => check.id === 'codex');
+            assert.equal(stopped?.status, 'warn');
+            assert.ok(stopped?.detail.includes('stream=push/stopped'));
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
         }
     });
 
@@ -16812,6 +17371,62 @@ describe('durevcode engine handoff', () => {
         assert.equal(run.finished, true);
         const sentTexts = calls.filter((call) => call.op === 'send').map((call) => String((call.params as Record<string, unknown>).text ?? ''));
         assert.ok(sentTexts.some((text) => text.includes('Subagent output') && text.includes('#subagent')));
+    });
+
+    test('native DeepSeek Harness subagent events stream through a subagent lane', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>> & {
+            activeEngine: string;
+            engineKindOf: () => string;
+            engineOrNull: () => unknown;
+            contendedRuns: Array<{ sessionId: string; engine?: string; nativeTranscript?: boolean; finished: boolean }>;
+        };
+        const { telegram, calls } = stubTelegram();
+        const state = (await attachWatched(agent, telegram)) as unknown as {
+            laneChatId: number | null;
+            threadId: number | null;
+        };
+        state.threadId = 9;
+        agent.activeEngine = 'dseek';
+        agent.engineKindOf = () => 'dseek';
+        const childId = 'session-child-lane';
+        const fakePlugin = {
+            getSession: async (id: string) => id === childId ? {
+                id: childId,
+                title: 'Subagent session',
+                directory: '/repo',
+                agent: 'subagent',
+                model: 'opencode-go/deepseek-v4.1-flash',
+                parent_id: SESSION.id,
+                time_created: 1,
+                time_updated: 2,
+                cost: 0,
+                tokens_input: 0,
+                tokens_output: 0,
+                tokens_reasoning: 0,
+            } : null,
+            readEvents: async () => [
+                { key: 'dseek:1:text:0', event: { kind: 'text', text: 'DSH child output', time: 10 } },
+                { key: 'dseek:child-end:11', event: { kind: 'step', tokens: 2, tokensIn: 1, tokensOut: 1, cost: 0, finish: 'stop', time: 11 } },
+            ],
+        };
+        agent.engineOrNull = () => fakePlugin;
+        const handled = await (agent as unknown as {
+            handleNativeTranscriptEvent: (
+                t: unknown,
+                childId: string,
+                key: string,
+                event: unknown,
+                kind?: string,
+            ) => Promise<boolean>;
+        }).handleNativeTranscriptEvent(telegram, childId, 'dseek:1:text:0', { kind: 'text', text: 'DSH child output', time: 10 }, 'dseek');
+        assert.equal(handled, true);
+        const run = agent.contendedRuns.find((entry) => entry.sessionId === childId);
+        assert.ok(run);
+        assert.equal(run.engine, 'dseek');
+        assert.equal(run.nativeTranscript, true);
+        assert.equal(run.finished, true);
+        const sentTexts = calls.filter((call) => call.op === 'send').map((call) => String((call.params as Record<string, unknown>).text ?? ''));
+        assert.ok(sentTexts.some((text) => text.includes('DSH child output') && text.includes('#subagent')));
     });
 
     test('adaptive reconciliation treats connected push streams as healthy for every engine', () => {
@@ -16899,4 +17514,147 @@ describe('durevcode author binding and deferred callback lane', () => {
         assert.ok(edit);
         assert.equal((edit!.params as Record<string, unknown>).chat_id, 111);
     });
+});
+
+describe('durevcode usage and model search', () => {
+    let now = 3000000;
+
+    beforeEach(() => {
+        now = 3000000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
+
+    test('/models filters models by the text query', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'gpt-6-luna', providerID: 'opencode-go', name: 'GPT-6 Luna' },
+                { id: 'claude-haiku-5-5', providerID: 'opencode-go', name: 'Claude Haiku' },
+                { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', name: 'DeepSeek Flash' },
+            ],
+        };
+        await attachWatched(agent, telegram);
+        await agent.handleInbound(telegram, fake, inboundMsg({ message_id: 701, text: '/models luna' }, now));
+        const cards = calls.filter((c) => c.op === 'send' && String((c.params as Record<string, unknown>).text).includes('Model:'));
+        assert.equal(cards.length, 1);
+        const markup = (cards[0].params as Record<string, unknown>).reply_markup as {
+            inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        };
+        const labels = markup.inline_keyboard.flat().map((button) => button.text).join('\n');
+        assert.ok(labels.includes('GPT-6 Luna'));
+        assert.ok(!labels.includes('Claude Haiku'));
+        assert.ok(!labels.includes('DeepSeek Flash'));
+    });
+
+    test('/usage aggregates tokens and estimated cost for watched sessions', async () => {
+        const agent = makeAgent() as unknown as Record<string, (...args: never[]) => Promise<never>>;
+        const { telegram, calls } = stubTelegram();
+        const fake = {
+            listModels: async () => [
+                { id: 'gpt-6-luna', providerID: 'opencode-go', name: 'GPT-6 Luna', cost: [{ input: 2, output: 4 }] },
+            ],
+        };
+        const state = await attachWatched(agent, telegram);
+        state.session.model = '{"id":"gpt-6-luna","providerID":"opencode-go"}';
+        state.snapshot = { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
+        await agent.sendModelCard(telegram, fake, state);
+        await (agent as unknown as { sendUsageCard: (t: unknown, s: unknown) => Promise<void> }).sendUsageCard(telegram, state);
+        const card = calls.filter((c) => c.op === 'send').at(-1);
+        assert.ok(card);
+        const text = String((card.params as Record<string, unknown>).text);
+        assert.ok(text.includes('Usage'));
+        assert.ok(text.includes('$2.0000'), text);
+        assert.ok(text.includes('Demo'), text);
+        assert.ok(text.includes('OpenCode'), text);
+    });
+
+    test('/compact starts a fresh session with the handoff summary', async () => {
+        const agent = makeAgent();
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        state.session = { ...SESSION, model: JSON.stringify({ id: 'gpt-6-luna', providerID: 'opencode-go' }) };
+        const fresh = { ...SESSION, id: 'ses_compact01', title: 'Compact' };
+        const replies: string[] = [];
+        const opencode = {
+            createSession: jest.fn(async () => fresh),
+            renameSession: jest.fn(async () => true),
+            interruptSession: jest.fn(async () => true),
+            deleteSession: jest.fn(async () => true),
+            setModel: jest.fn(async () => true),
+            setAgent: jest.fn(async () => true),
+            readEvents: jest.fn(async () => [
+                { key: 'u1', event: { kind: 'user', text: 'old task', time: 1 } },
+                { key: 'a1', event: { kind: 'text', text: 'old answer', time: 2 } },
+            ]),
+        };
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            attachSession: (...args: unknown[]) => Promise<Record<string, unknown>>;
+            watched: Map<string, Record<string, unknown>>;
+            persisted: Record<string, { handoff?: string }>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        internals.safePriorityReply = async (_telegram, _state, text) => { replies.push(String(text)); };
+        internals.attachSession = async (_telegram, _session, threadId) => ({
+            ...state,
+            session: fresh,
+            threadId: threadId as number,
+            contextMessageId: null,
+            contextLimit: null,
+            sessionAgent: '',
+            buildMode: false,
+            promptQueue: [],
+            pending: [],
+            pendingKeys: new Map(),
+            finalized: false,
+            engineHandoff: null,
+            engineHandoffFrom: null,
+        });
+        assert.equal(await internals.dispatchInboxCommand(telegram, opencode, state, '/compact', undefined), true);
+        assert.ok(internals.watched.has('ses_compact01'));
+        const next = internals.watched.get('ses_compact01');
+        assert.ok(String(next?.engineHandoff).includes('User: old task'));
+        assert.ok(String(next?.engineHandoff).includes('Assistant: old answer'));
+        assert.ok(replies.some((text) => text.includes('Context compacted')));
+        assert.ok(internals.persisted.ses_compact01?.handoff?.includes('old task'));
+    });
+
+    test('/preset saves and reapplies model and mode per topic', async () => {
+        const agent = makeAgent();
+        const { telegram } = stubTelegram();
+        const state = await attachWatched(agent, telegram);
+        const replies: string[] = [];
+        const savedModel = JSON.stringify({ id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'high' });
+        state.session = { ...SESSION, model: savedModel };
+        state.buildMode = false;
+        const setModel = jest.fn(async () => true);
+        const setAgent = jest.fn(async () => true);
+        const opencode = { setModel, setAgent };
+        const internals = agent as unknown as {
+            adminCardGate: (...args: unknown[]) => Promise<boolean>;
+            safePriorityReply: (...args: unknown[]) => Promise<void>;
+            dispatchInboxCommand: (...args: unknown[]) => Promise<boolean>;
+        };
+        internals.adminCardGate = async () => true;
+        internals.safePriorityReply = async (_telegram, _state, text) => { replies.push(String(text)); };
+        assert.equal(await internals.dispatchInboxCommand(telegram, opencode, state, '/preset save work', undefined), true);
+        assert.ok(replies.some((text) => text.includes('Preset saved')));
+        state.session = { ...SESSION, model: JSON.stringify({ id: 'x', providerID: 'p' }) };
+        state.buildMode = true;
+        setModel.mockClear();
+        assert.equal(await internals.dispatchInboxCommand(telegram, opencode, state, '/preset work', undefined), true);
+        assert.equal(setModel.mock.calls.length, 1);
+        assert.deepEqual(setModel.mock.calls[0][1], { id: 'gpt-6-luna', providerID: 'opencode-go', variant: 'high' });
+        assert.equal(state.session.model, savedModel);
+        assert.equal(state.buildMode, false);
+        assert.ok(replies.some((text) => text.includes('Preset applied')));
+    });
+
 });

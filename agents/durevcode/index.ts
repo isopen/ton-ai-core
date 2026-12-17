@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { DurevcodeAgent, DurevcodeConfig, WHIP_EMOJI_DEFAULT } from './agent';
-import type { DurevengineKind } from './agent';
+import type { DurevengineKind } from './engine-registry';
+import { normalizeEngineKind } from './engine-registry';
 import { CHAT_PACER_DEFAULTS } from './governor';
 import { CLOUDRU_DEFAULT_MODEL } from '@ton-ai/cloudru';
 import { GIGACHAT_DEFAULT_MODEL } from '@ton-ai/gigachat';
@@ -74,13 +75,7 @@ function optionalFlag(name: string, fallback: boolean): boolean {
 }
 
 function engineKind(): DurevengineKind | undefined {
-    const raw = (process.env.DUREVCODE_ENGINE || '').trim().toLowerCase();
-    if (!raw) return undefined;
-    if (raw === 'opencode') return 'opencode';
-    if (raw === 'claudecode' || raw === 'claude' || raw === 'claude-code') return 'claudecode';
-    if (raw === 'dseek' || raw === 'dsh' || raw === 'deepseek' || raw === 'deepseek-harness' || raw === 'deepseekharness') return 'dseek';
-    if (raw === 'durevengine' || raw === 'durevcode') return 'durevengine';
-    return undefined;
+    return normalizeEngineKind(process.env.DUREVCODE_ENGINE);
 }
 
 function claudePermissionMode(): 'acceptEdits' | 'auto' | 'bypassPermissions' | 'manual' | 'dontAsk' | 'plan' {
@@ -91,6 +86,13 @@ function claudePermissionMode(): 'acceptEdits' | 'auto' | 'bypassPermissions' | 
 
 function dseekPermissionMode(): 'read-only' | 'workspace-write' | 'danger-full-access' {
     const raw = (process.env.DUREVCODE_DSEEK_PERMISSION_MODE || '').trim().toLowerCase();
+    if (raw === 'read-only' || raw === 'readonly' || raw === 'plan') return 'read-only';
+    if (raw === 'danger-full-access' || raw === 'full-access' || raw === 'full' || raw === 'bypasspermissions') return 'danger-full-access';
+    return 'workspace-write';
+}
+
+function codexPermissionMode(): 'read-only' | 'workspace-write' | 'danger-full-access' {
+    const raw = (process.env.DUREVCODE_CODEX_PERMISSION_MODE || '').trim().toLowerCase();
     if (raw === 'read-only' || raw === 'readonly' || raw === 'plan') return 'read-only';
     if (raw === 'danger-full-access' || raw === 'full-access' || raw === 'full' || raw === 'bypasspermissions') return 'danger-full-access';
     return 'workspace-write';
@@ -211,6 +213,36 @@ const config: DurevcodeConfig = {
         ...(process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME
             ? { dshHome: process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME }
             : {}),
+        secretGuard: optionalFlag('DUREVCODE_DSEEK_SECRET_GUARD', true),
+        watchExternal: optionalFlag('DUREVCODE_DSEEK_WATCH', true),
+        watchRoot: process.env.DUREVCODE_DIR || process.cwd(),
+        ...(process.env.DUREVCODE_DSEEK_SESSIONS_DIR
+            ? { sessionsDir: process.env.DUREVCODE_DSEEK_SESSIONS_DIR }
+            : {}),
+        watchPollMs: optionalInt('DUREVCODE_DSEEK_WATCH_POLL_MS', 1000, 250, 60000),
+        watchAll: optionalFlag('DUREVCODE_DSEEK_WATCH_ALL', false),
+        watchBackfillMinutes: optionalInt('DUREVCODE_DSEEK_WATCH_BACKFILL_MIN', 0, 0, 43200),
+    },
+    codex: {
+        binPath: process.env.DUREVCODE_CODEX_BIN || 'codex',
+        model: process.env.DUREVCODE_CODEX_MODEL || 'opencode-go/gpt-6-luna',
+        effort: process.env.DUREVCODE_CODEX_EFFORT || 'low',
+        permissionMode: codexPermissionMode(),
+        timeoutMs: optionalInt('DUREVCODE_CODEX_TIMEOUT_MS', 300000, 100, 1800000),
+        secretGuard: optionalFlag('DUREVCODE_CODEX_SECRET_GUARD', true),
+        statePath: process.env.DUREVCODE_CODEX_STATE_PATH || join(homedir(), '.local', 'share', 'durevcode', 'codex.json'),
+        eventDir: process.env.DUREVCODE_CODEX_EVENT_DIR || join(homedir(), '.local', 'share', 'durevcode', 'codex-events'),
+        ...(process.env.DUREVCODE_CODEX_HOME || process.env.CODEX_HOME
+            ? { codexHome: process.env.DUREVCODE_CODEX_HOME || process.env.CODEX_HOME }
+            : {}),
+        watchExternal: optionalFlag('DUREVCODE_CODEX_WATCH', true),
+        watchRoot: process.env.DUREVCODE_DIR || process.cwd(),
+        ...(process.env.DUREVCODE_CODEX_SESSIONS_DIR?.trim()
+            ? { sessionsDir: process.env.DUREVCODE_CODEX_SESSIONS_DIR.trim() }
+            : {}),
+        watchPollMs: optionalInt('DUREVCODE_CODEX_WATCH_POLL_MS', 1000, 250, 60000),
+        watchAll: optionalFlag('DUREVCODE_CODEX_WATCH_ALL', false),
+        watchBackfillMinutes: optionalInt('DUREVCODE_CODEX_WATCH_BACKFILL_MIN', 0, 0, 43200),
     },
     durevcode: {
         chatId: Number.parseInt(process.env.DUREVCODE_CHAT_ID || '', 10),
@@ -267,6 +299,7 @@ const config: DurevcodeConfig = {
         engineHandoff: optionalFlag('DUREVCODE_ENGINE_HANDOFF', true),
         twoColumns: optionalFlag('DUREVCODE_TWO_COLUMNS', false),
         textCommands: optionalFlag('DUREVCODE_TEXT_COMMANDS', true),
+        dailyBudgetUsd: optionalFloat('DUREVCODE_DAILY_BUDGET_USD', 0, 0, 1e9) || undefined,
     },
     engine: engineKind(),
     engineProvider: engineProviderKind(),
@@ -350,12 +383,6 @@ async function main(): Promise<void> {
     if (!/^-?\d+$/.test(chatIdRaw.trim()) || !Number.isSafeInteger(Number.parseInt(chatIdRaw, 10))) {
         console.error('Error: DUREVCODE_CHAT_ID must be an integer chat id');
         process.exit(1);
-    }
-    if (config.durevcode.chatId < 0 && config.durevcode.allowedUsers.length === 0) {
-        console.warn(
-            'DUREVCODE_ALLOWED_USERS is empty: every member of the forum can drive the agent. ' +
-                'Set DUREVCODE_ALLOWED_USERS to restrict access to a fixed list.',
-        );
     }
 
     const agent = new DurevcodeAgent(config);
