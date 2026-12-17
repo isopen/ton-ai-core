@@ -64,7 +64,10 @@ describe('photo wallpaper apply', () => {
     await new Promise((r) => setTimeout(r, 50));
     const body = container.querySelector('.tgui-chat-body') as HTMLElement;
     assert.ok(body, 'chat body rendered');
-    assert.ok((body.getAttribute('style') || '').includes('blob:full'), 'photo url in body style: ' + body.getAttribute('style'));
+    const fullLayer = container.querySelector('.tgui-chat-wallfull') as HTMLElement;
+    assert.ok(fullLayer, 'photo full layer rendered');
+    assert.ok((fullLayer.getAttribute('style') || '').includes('blob:full'), 'photo url in full layer style: ' + fullLayer.getAttribute('style'));
+    assert.ok(fullLayer.classList.contains('tgui-chat-wallfull_loaded'));
     assert.equal(body.classList.contains('tgui-chat-body_flow'), false);
     document.body.removeChild(container);
   });

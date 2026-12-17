@@ -1,4 +1,4 @@
-import { h } from '@ton-ai/atom/jsx-runtime';
+import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useState, useEffect, useRef, useCallback, useDomEvent } from '@ton-ai/atom/hooks';
 import { buildDocumentThumb, animationsOff } from '../utils.js';
 import { MediaCaption } from './media-caption.js';
@@ -8,8 +8,10 @@ import { UNKNOWN_SOURCE, isStreamMediaUrl, mediaFormatFromDocument, resolveMedia
 import { requestDocument, requestDocumentThumb } from './media-source.js';
 import { VideoPlayer } from './video-player.js';
 import { VideoPreview } from './video-preview.js';
+import { MessageViews } from './message-shell.js';
 import { Spinner } from '../primitives/spinner.js';
 import { useDocProgress, useDocSource, useDocSourcesMap } from '../doc-state.js';
+import { MessageBubbleSurface } from './message-shell.js';
 import type { MediaViewerItem } from './media-viewer.js';
 
 const RING_CIRC = 2 * Math.PI * 28;
@@ -71,10 +73,21 @@ interface VideoMessageProps {
   onOpenViewer?: (item: MediaViewerItem) => void;
   maxWidth?: number;
   fluid?: boolean;
+  views?: number;
 }
 
-export function VideoMessage(props: VideoMessageProps) {
-  const { m, timeStr, out, status, documentUrls, documentProgress, documentSources, sameSenderPrev, sameSenderNext, onOpenViewer, maxWidth = 480, fluid = false } = props;
+export function videoMessageBubbleStyle(m: any, maxWidth = 480, fluid = false): string | undefined {
+  if (fluid) return undefined;
+  const doc = m.media?.document;
+  const attrs: any[] = doc?.attributes || [];
+  const videoAttr = attrs.find((a: any) => a._ === 'documentAttributeVideo');
+  const videoW = videoAttr?.w || doc?.w || 0;
+  const displayW = videoW ? Math.min(videoW, maxWidth) : 0;
+  return displayW ? `width:${displayW}px` : undefined;
+}
+
+export function VideoMessageBody(props: VideoMessageProps) {
+  const { m, timeStr, out, status, documentUrls, documentProgress, documentSources, onOpenViewer, maxWidth = 480, fluid = false, views } = props;
 
   const frameRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -389,17 +402,11 @@ export function VideoMessage(props: VideoMessageProps) {
     }
   }, [toggle]);
 
-  let bubbleCls = 'MessageBubble MessageBubble_media';
-  bubbleCls += out ? ' MessageBubble_out' : ' MessageBubble_in';
-  if (sameSenderPrev) bubbleCls += ' MessageBubble_group_prev';
-  if (sameSenderNext) bubbleCls += ' MessageBubble_group_next';
-
-  const bubbleStyle = fluid ? '' : (displayW ? `width:${displayW}px` : '');
   const containerStyle = fluid ? '' : (displayW && displayH ? `width:${displayW}px;height:${displayH}px` : displayW ? `width:${displayW}px` : '');
   const fluidFrameStyle = videoW && videoH ? `aspect-ratio:${videoW} / ${videoH}` : 'aspect-ratio:16/9';
 
   return (
-    <div class={bubbleCls} style={bubbleStyle}>
+    <Fragment>
       <div class="tgui-media-container" style={containerStyle}>
         <div
           ref={frameRef}
@@ -490,6 +497,7 @@ export function VideoMessage(props: VideoMessageProps) {
 
           {}
           {!m.message ? <div class="video-message__meta-overlay">
+            <MessageViews views={views} />
             <span>{timeStr}</span>
             {out ? <IconCheckDouble /> : null}
           </div> : null}
@@ -497,7 +505,21 @@ export function VideoMessage(props: VideoMessageProps) {
         </div>
 
       </div>
-      <MediaCaption text={m.message} entities={m.entities} documentUrls={documentUrls} documentSources={documentSources ?? storeSources} timeStr={timeStr} out={out} status={status} />
-    </div>
+      <MediaCaption text={m.message} entities={m.entities} documentUrls={documentUrls} documentSources={documentSources ?? storeSources} timeStr={timeStr} out={out} status={status} views={views} />
+    </Fragment>
+  );
+}
+
+export function VideoMessage(props: VideoMessageProps) {
+  const { m, out, sameSenderPrev, sameSenderNext, maxWidth = 480, fluid = false } = props;
+  return (
+    <MessageBubbleSurface
+      out={out}
+      sameSenderPrev={sameSenderPrev}
+      sameSenderNext={sameSenderNext}
+      bubble={{ base: 'MessageBubble MessageBubble_media', style: videoMessageBubbleStyle(m, maxWidth, fluid) }}
+    >
+      <VideoMessageBody {...props} />
+    </MessageBubbleSurface>
   );
 }

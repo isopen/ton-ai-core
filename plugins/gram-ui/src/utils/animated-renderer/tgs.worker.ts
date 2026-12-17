@@ -49,7 +49,12 @@ const frameStats = new WeakMap<ParsedAnimation, { checked: number; differing: nu
 const rawJsonByAnim = new WeakMap<ParsedAnimation, string>();
 const DIFF_CHECK_MAX = 4;
 
+function debugFrameLogging(): boolean {
+  return isEnabled('gram-ui:tgs', 'debug');
+}
+
 function logFrameDiff(anim: ParsedAnimation, frameIndex: number, framesCount: number, imageData: ImageData) {
+  if (!debugFrameLogging()) return;
   if (frameIndex === 0) frameStats.set(anim, { checked: 0, differing: 0, maxDiff: 0, firstDiffIdx: -1 });
   const prev = prevFrameData.get(anim);
   prevFrameData.set(anim, imageData.data.slice());
@@ -72,14 +77,14 @@ function logFrameDiff(anim: ParsedAnimation, frameIndex: number, framesCount: nu
     if (diff > st.maxDiff) st.maxDiff = diff;
   }
   if (frameIndex <= DIFF_CHECK_MAX) {
-    log.info('[tgs-worker] diff', 'idx=' + frameIndex, 'rgbPx=' + diff, 'alphaPx=' + diffAlpha, 'of=' + (a.length / 4));
+    log.debug('[tgs-worker] diff', 'idx=' + frameIndex, 'rgbPx=' + diff, 'alphaPx=' + diffAlpha, 'of=' + (a.length / 4));
   }
   if (st && frameIndex === framesCount - 1) {
-    log.info('[tgs-worker] diff summary', 'of=' + framesCount, 'checked=' + st.checked, 'differing=' + st.differing, 'max=' + st.maxDiff, 'firstDiff=' + st.firstDiffIdx);
+    log.debug('[tgs-worker] diff summary', 'of=' + framesCount, 'checked=' + st.checked, 'differing=' + st.differing, 'max=' + st.maxDiff, 'firstDiff=' + st.firstDiffIdx);
     if (framesCount > 1 && (st.differing === 0 || st.differing < st.checked * 0.25)) {
       const raw = rawJsonByAnim.get(anim);
       if (raw) {
-        log.info('[tgs-worker] STATIC-JSON ' + raw);
+        log.debug('[tgs-worker] STATIC-JSON ' + raw);
       }
     }
   }
@@ -179,13 +184,13 @@ async function load(renderId: string, tgsUrl: string, tgsJson: string | Uint8Arr
     } catch (err: any) {
       throw new Error('parse-fail ' + tgsUrl + ' body=' + JSON.stringify(json.slice(0, 80)) + ': ' + String(err?.message || err));
     }
-    if (isEnabled('gram-ui', 'info')) {
+    if (debugFrameLogging()) {
       try {
         const feats = analyzeTgsFeatures(JSON.parse(json));
-        log.info('[tgs-features]', renderId, tgsUrl.slice(0, 60), JSON.stringify(feats));
+        log.debug('[tgs-features]', renderId, tgsUrl.slice(0, 60), JSON.stringify(feats));
       } catch { }
+      rawJsonByAnim.set(anim, json);
     }
-    rawJsonByAnim.set(anim, json);
     const maxFps = isLowPriority ? 30 : 60;
     const reduceFactor = anim.fps % maxFps === 0 ? anim.fps / maxFps : 1;
     const isStatic = !hasAnimatedProperties(anim);
@@ -260,12 +265,12 @@ async function renderFrames(renderId: string, frameIndex: number): Promise<{ fra
   if (!entry) throw new Error('TGS anim not found: ' + renderId);
   const t0 = Date.now();
   const srcFrame = entry.baseFrame + frameIndex * entry.reduceFactor;
-  log.info('[tgs-worker] render start', renderId, 'idx=' + frameIndex, 'srcFr=' + srcFrame, 'of=' + (entry.framesCount || 0));
+  if (debugFrameLogging()) log.debug('[tgs-worker] render start', renderId, 'idx=' + frameIndex, 'srcFr=' + srcFrame, 'of=' + (entry.framesCount || 0));
   if (entry.wasm) {
     try {
       const res = await renderWasmFrame(entry, frameIndex, srcFrame);
       if (res) {
-        log.info('[tgs-worker] render done', renderId, 'idx=' + frameIndex, (Date.now() - t0) + 'ms');
+        if (debugFrameLogging()) log.debug('[tgs-worker] render done', renderId, 'idx=' + frameIndex, (Date.now() - t0) + 'ms');
         return { frameIndex, imageBitmap: res.imageBitmap, empty: res.empty };
       }
       log.info('[tgs-worker] wasm render returned null, canvas fallback', renderId, 'idx=' + frameIndex);
@@ -287,7 +292,7 @@ async function renderFrames(renderId: string, frameIndex: number): Promise<{ fra
       if (d[i] !== 0) { empty = false; break; }
     }
     const bitmap = await createImageBitmap(imageData);
-    log.info('[tgs-worker] render done', renderId, 'idx=' + frameIndex, ms + 'ms');
+    if (debugFrameLogging()) log.debug('[tgs-worker] render done', renderId, 'idx=' + frameIndex, ms + 'ms');
     return { frameIndex, imageBitmap: bitmap, empty };
   } catch (err) {
     log.error('[tgs-worker] render FAILED', renderId, 'idx=' + frameIndex, 'srcFr=' + srcFrame, (err as Error)?.message || err);

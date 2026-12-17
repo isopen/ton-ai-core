@@ -1,6 +1,6 @@
 import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { EmojiText } from './emoji-text.js';
-import { Checkmark } from './checkmark.js';
+import { MessageMeta } from './message-shell.js';
 
 export interface MediaCaptionProps {
   text?: string;
@@ -11,17 +11,15 @@ export interface MediaCaptionProps {
   timeStr: string;
   out: boolean;
   status: 'pending' | 'sent' | 'delivered' | 'read';
+  views?: number;
 }
 
-export function MediaCaption({ text, entities, documentUrls, documentSources, timeStr, out, status }: MediaCaptionProps) {
+export function MediaCaption({ text, entities, documentUrls, documentSources, timeStr, out, status, views }: MediaCaptionProps) {
   if (!text) return null;
   return (
     <>
       <div class="MessageBubble__text"><EmojiText text={text} entities={entities} documentUrls={documentUrls || {}} documentSources={documentSources} /></div>
-      <div class="MessageBubble__meta">
-        <span class="MessageBubble__time">{timeStr}</span>
-        {out ? <Checkmark status={status} className="MessageBubble__status" /> : null}
-      </div>
+      <MessageMeta time={timeStr} out={out} status={status} views={views} />
     </>
   );
 }

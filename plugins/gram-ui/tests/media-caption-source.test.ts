@@ -84,7 +84,7 @@ describe('no text surface may silently drop the sources', () => {
   }
 
   test('every caption consumer forwards documentSources', () => {
-    for (const file of ['components/chat-area.js', 'components/media-player.js', 'components/video-message.js', 'components/geo-bubble.js', 'components/media-collage.js']) {
+    for (const file of ['components/photo-bubble.js', 'components/media-player.js', 'components/video-message.js', 'components/geo-bubble.js', 'components/media-collage.js']) {
       const sites = callSites(built(file), 'MediaCaption');
       expect(sites.length).toBeGreaterThan(0);
       for (const site of sites) {

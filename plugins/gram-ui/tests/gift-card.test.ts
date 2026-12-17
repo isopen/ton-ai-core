@@ -1505,38 +1505,30 @@ describe('the viewport hook is shared, not re-written per component', () => {
 });
 
 describe('a gift message inherits everything a text message has', () => {
-  const src = require('node:fs').readFileSync(
-    require.resolve('../src/components/chat-area.tsx'), 'utf8');
+  afterEach(() => { document.body.innerHTML = ''; });
 
-  test('both gift branches pass the props the plain text bubble does', () => {
-    const propsAfter = (needle: string): string[] => {
-      const at = src.indexOf(needle);
-      expect(at).toBeGreaterThan(-1);
-      const body = src.slice(at, src.indexOf('media={<GiftCard', at));
-      return Array.from(body.matchAll(/(\w+)=\{/g)).map((m) => m[1]);
-    };
-
-    const actionBranch = propsAfter('<MessageBubble\n            className="MessageBubble_gift"');
-    const pageBranch = propsAfter('<MessageBubble\n                className="MessageBubble_gift"');
-
-    for (const prop of [
-      'inactiveButtons', 'buttonNotice', 'reactions', 'reactionUrls', 'replyMarkup',
-      'richMessage', 'richDocumentUrls', 'onOpenPhoto', 'onKbButton', 'onRichButton',
-    ]) {
-      expect(actionBranch).toContain(prop);
-      expect(pageBranch).toContain(prop);
+  test('both gift shapes use the shared bubble slots', async () => {
+    const cases = [
+      giftMsg({ _: 'messageActionStarGift', gift: starGift() }, { id: 91 }),
+      giftWebPageMsg(starGift(), { id: 92 }),
+    ];
+    for (const baseMsg of cases) {
+      const msg = {
+        ...baseMsg,
+        replyMarkup: { rows: [{ buttons: [{ _: 'keyboardInlineButton', text: 'Open', type: { _: 'inlineButtonTypeCallback', data: 'b3Blbg==' } }] }] },
+      };
+      const root = await mount(msg, {
+        reactions: [{ emoji: '👍', count: 2, chosen: false }],
+        onReact: () => { },
+        inactiveButtons: {},
+      });
+      const bubble = root.querySelector('.MessageBubble_gift') as HTMLElement | null;
+      expect(bubble).not.toBeNull();
+      expect(bubble!.querySelector('.MessageBubble__text')).not.toBeNull();
+      expect(bubble!.querySelector('.MessageBubble__media .tgui-gift-card')).not.toBeNull();
+      expect(bubble!.querySelector('.MessageBubble__kb')).not.toBeNull();
+      expect(bubble!.querySelector('.tgui-reactions')).not.toBeNull();
     }
-  });
-
-  test('the two gift branches stay in step with each other', () => {
-    const propsAfter = (needle: string): string[] => {
-      const at = src.indexOf(needle);
-      const body = src.slice(at, src.indexOf('media={<GiftCard', at));
-      return Array.from(body.matchAll(/(\w+)=\{/g)).map((m) => m[1]).sort();
-    };
-
-    expect(propsAfter('<MessageBubble\n            className="MessageBubble_gift"'))
-      .toEqual(propsAfter('<MessageBubble\n                className="MessageBubble_gift"'));
   });
 });
 

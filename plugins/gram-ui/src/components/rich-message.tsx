@@ -1,11 +1,10 @@
 import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { t, S } from '@ton-ai/gram-lang';
 import { useEffect, useState } from '@ton-ai/atom/hooks';
-import { AnimatedEmoji, EmojiAutoplayContext } from './emoji-text.js';
-import { GlyphEmoji } from './emoji-canvas.js';
+import { EmojiAutoplayContext } from './emoji-text.js';
 import { resolveEmojiSource } from './emoji-source.js';
+import { InlineTextAst, InlineCustomEmoji, type AstRenderContext } from './text-pipeline.js';
 import { getLogger } from '@ton-ai/gram-debug';
-import { matchEmojiRuns, getEmojiDocId, normalizeEmoji } from './emoji-store.js';
 import { hexToDataUrl, strippedToDataUrl, buttonStyleClass, isInactiveButtonData, isButtonInactive, isDisabledButtonType, decodeButtonAction } from '../utils.js';
 import { Image } from '../primitives/image.js';
 import { requestPhoto } from './media-source.js';
@@ -13,6 +12,7 @@ import { sizeDim } from './photo-spec.js';
 import { Slideshow } from './slideshow.js';
 import { VideoMessage } from './video-message.js';
 import type { ImageSpec } from '../types.js';
+import { safeHref } from '@ton-ai/tmd';
 
 const log = getLogger('gram-ui:tmd');
 
@@ -112,7 +112,7 @@ function RichPhoto({ photo, caption, spoiler, messageId, maxWidth = 480, fluid =
   );
 }
 
-interface RichCtx { messageId?: number | string; onButton?: (data: string, e?: any) => void; documentUrls?: Record<number | string, string>; inactiveButtons?: Record<string, true> }
+interface RichCtx { messageId?: number | string; onButton?: (data: string, e?: any) => void; documentUrls?: Record<number | string, string>; inactiveButtons?: Record<string, true>; inLink?: boolean }
 
 function toBase64(data: any): string {
   if (data == null) return '';
@@ -144,8 +144,8 @@ function toB64Utf8(raw: string): string {
 function RichTextChildren(node: any, ctx?: RichCtx): any {
   const t = node?.text;
   if (t == null) return null;
-  if (Array.isArray(t)) return <>{t.map((n: any, i: number) => <RichTextNode key={i} node={n} messageId={ctx?.messageId} onButton={ctx?.onButton} documentUrls={ctx?.documentUrls} inactiveButtons={ctx?.inactiveButtons} />)}</>;
-  if (typeof t === 'object') return <RichTextNode node={t} messageId={ctx?.messageId} onButton={ctx?.onButton} documentUrls={ctx?.documentUrls} inactiveButtons={ctx?.inactiveButtons} />;
+  if (Array.isArray(t)) return <>{t.map((n: any, i: number) => <RichTextNode key={i} node={n} messageId={ctx?.messageId} onButton={ctx?.onButton} documentUrls={ctx?.documentUrls} inactiveButtons={ctx?.inactiveButtons} inLink={ctx?.inLink} />)}</>;
+  if (typeof t === 'object') return <RichTextNode node={t} messageId={ctx?.messageId} onButton={ctx?.onButton} documentUrls={ctx?.documentUrls} inactiveButtons={ctx?.inactiveButtons} inLink={ctx?.inLink} />;
   return <>{t}</>;
 }
 
@@ -194,39 +194,6 @@ export function collectCustomIds(node: any, out: Set<string>, seen = new WeakSet
   if (node._ === 'textCustomEmoji' && node.document_id != null) { out.add(String(node.document_id)); return; }
   for (const v of Object.values(node)) if (v && typeof v === 'object') collectCustomIds(v, out, seen);
 }
-function isHiddenEmojiAlt(alt: string): boolean {
-  const n = normalizeEmoji(alt || '');
-  return n === '🙂' || n === '🫣' || n === '⬛' || n === '';
-}
-function renderPlainWithEmojis(text: string, documentUrls?: Record<string, string>, messageId?: number | string): any {
-  if (isHiddenEmojiAlt(text.trim())) return null;
-  const runs = matchEmojiRuns(text);
-  if (runs.length === 0) return <>{text}</>;
-  if (runs.length === 1 && runs[0].start === 0 && runs[0].end === text.length && isHiddenEmojiAlt(runs[0].emoji)) return null;
-  const parts: any[] = [];
-  let pos = 0;
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i];
-    if (isHiddenEmojiAlt(r.emoji)) { pos = r.end; continue; }
-    if (r.start > pos) parts.push(text.slice(pos, r.start));
-    const emoji = r.emoji;
-    const docId = getEmojiDocId(emoji);
-    const url = docId ? ((documentUrls as any)?.['emojipack-' + docId] || (documentUrls as any)?.[docId] || '') : '';
-    if (!docId) {
-      parts.push(<GlyphEmoji key={'g' + i} value={emoji} size={16} fontScaled={true} />);
-    } else {
-      parts.push(<span key={'e' + i} data-doc={docId} style="display:contents"><AnimatedEmoji docId={docId} alt={emoji} url={url} size={16} fontScaled={true} source={richSourceFor(messageId, docId)} /></span>);
-    }
-    pos = r.end;
-  }
-  if (pos < text.length) {
-    const tail = text.slice(pos);
-    if (!isHiddenEmojiAlt(tail.trim())) parts.push(tail);
-  }
-  if (parts.length === 0) return null;
-  return <>{parts}</>;
-}
-
 export const richSourcesByMessage = new Map<number | string, Record<number | string, string>>();
 const RICH_SOURCES_MAX = 200;
 
@@ -247,44 +214,78 @@ function richSourceFor(messageId: number | string | undefined, docId: string): s
   return resolveEmojiSource(docId, richSourcesByMessage.get(messageId));
 }
 
-export function CustomEmojiNode({ documentId, alt, documentUrls, messageId }: { documentId: string; alt: string; documentUrls?: Record<number | string, string>; messageId?: number | string }): any {
-  const url = (documentUrls || {})['emojipack-' + documentId] || (documentUrls || {})['emoji-' + documentId] || (documentUrls || {})[documentId];
-  const source = richSourceFor(messageId, documentId);
-  useEffect(() => {
-    if (!url && documentId) {
-      const fire = () => {
-        try {
-          window.dispatchEvent(new CustomEvent('tg-fetch-custom-emoji', { detail: { ids: [String(documentId)] } }));
-        } catch {}
-      };
-      fire();
-      const t = window.setInterval(fire, 2500);
-      return () => window.clearInterval(t);
-    }
-  }, [documentId, url]);
-  if (normalizeEmoji(alt || '').startsWith('⬛')) return <span class="rich-ce-dot" data-doc-id={documentId} />;
-  if (isHiddenEmojiAlt(alt)) return null;
-  if (!url) {
-    log.debug('[rich-ce-miss]', documentId, alt, Object.keys(documentUrls || {}).slice(0,5));
-  }
-  if (String(url).startsWith('blob:ce')) return <img class="rich-ce-img" src={url} alt={alt} draggable={false} />;
-  return <span data-doc={documentId} style="display:contents"><AnimatedEmoji docId={documentId} url={url || ''} alt={alt} size={20} fontScaled={true} source={source} /></span>;
+function richAstCtx(documentUrls: Record<number | string, string> | undefined, messageId: number | string | undefined, emojiSize = 16, linkify = true): AstRenderContext {
+  return {
+    documentUrls: documentUrls || {},
+    emojiSize,
+    fontScaled: true,
+    emojiVariant: 'rich',
+    hiddenAlt: true,
+    paths: false,
+    linkify,
+    sourceForDocId: (docId: string) => richSourceFor(messageId, docId),
+  };
 }
 
-function RichTextNode({ node, messageId, onButton, documentUrls, inactiveButtons }: { node: any; messageId?: number | string; onButton?: (data: string, e?: any) => void; documentUrls?: Record<number | string, string>; inactiveButtons?: Record<string, true> }): any {
+export function CustomEmojiNode({ documentId, alt, documentUrls, messageId }: { documentId: string; alt: string; documentUrls?: Record<number | string, string>; messageId?: number | string }): any {
+  const ctx = richAstCtx(documentUrls, messageId, 20);
+  return h(InlineCustomEmoji as any, { docId: String(documentId), alt, ctx });
+}
+
+function RichTextNode({ node, messageId, onButton, documentUrls, inactiveButtons, inLink }: { node: any; messageId?: number | string; onButton?: (data: string, e?: any) => void; documentUrls?: Record<number | string, string>; inactiveButtons?: Record<string, true>; inLink?: boolean }): any {
   if (!node || node._ === 'textEmpty') return null;
-  const ctx = { messageId, onButton, documentUrls };
+  const ctx = { messageId, onButton, documentUrls, inLink };
   switch (node._) {
     case 'textBold': return <strong>{RichTextChildren(node, ctx)}</strong>;
     case 'textItalic': return <em>{RichTextChildren(node, ctx)}</em>;
     case 'textUnderline': return <u>{RichTextChildren(node, ctx)}</u>;
     case 'textStrike': return <s>{RichTextChildren(node, ctx)}</s>;
     case 'textCode': case 'textFixed': return <code class="md-code">{RichTextChildren(node, ctx)}</code>;
-    case 'textUrl': case 'textEmail': return <a class="md-link" href={node.url || '#'} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, ctx)}</a>;
-    case 'textMentionName': return <strong>{RichTextChildren(node, ctx)}</strong>;
+    case 'textUrl': return <a class="md-link" href={safeHref(String(node.url || '#'))} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, { ...ctx, inLink: true })}</a>;
+    case 'textAutoUrl': {
+      const raw = deepRichText(node).trim();
+      const href = raw ? safeHref(raw) : '#';
+      if (href === '#') return <>{RichTextChildren(node, { ...ctx, inLink: true })}</>;
+      return <a class="md-link" href={href} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, { ...ctx, inLink: true })}</a>;
+    }
+    case 'textEmail': {
+      const email = String(node.email || deepRichText(node) || node.url || '').trim();
+      const href = email ? (email.toLowerCase().startsWith('mailto:') ? email : 'mailto:' + email) : '#';
+      if (href === '#') return <>{RichTextChildren(node, { ...ctx, inLink: true })}</>;
+      return <a class="md-link" href={safeHref(href)} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, { ...ctx, inLink: true })}</a>;
+    }
+    case 'textAutoEmail': {
+      const email = deepRichText(node).trim();
+      if (!email) return <>{RichTextChildren(node, { ...ctx, inLink: true })}</>;
+      return <a class="md-link" href={safeHref('mailto:' + email)} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, { ...ctx, inLink: true })}</a>;
+    }
+    case 'textPhone':
+    case 'textAutoPhone': {
+      const raw = String(node.phone || deepRichText(node) || '').trim();
+      if (!raw) return <>{RichTextChildren(node, { ...ctx, inLink: true })}</>;
+      const tel = raw.replace(/[^0-9+]/g, '');
+      return <a class="md-link" href={safeHref('tel:' + tel)} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, { ...ctx, inLink: true })}</a>;
+    }
+    case 'textMention': {
+      const raw = deepRichText(node).trim();
+      const href = raw ? safeHref('https://t.me/' + raw.replace(/^@/, '')) : '#';
+      if (href === '#') return <>{RichTextChildren(node, { ...ctx, inLink: true })}</>;
+      return <a class="md-link" href={href} target="_blank" rel="noopener noreferrer">{RichTextChildren(node, { ...ctx, inLink: true })}</a>;
+    }
+    case 'textMentionName': {
+      const href = node.user_id != null ? safeHref('tg://user?id=' + String(node.user_id)) : '';
+      if (!href || href === '#') return <strong>{RichTextChildren(node, { ...ctx, inLink: true })}</strong>;
+      return <a class="md-link" href={href} target="_blank" rel="noopener noreferrer"><strong>{RichTextChildren(node, { ...ctx, inLink: true })}</strong></a>;
+    }
+    case 'textSpoiler': return <span class="md-spoiler">{RichTextChildren(node, ctx)}</span>;
+    case 'textSubscript': return <sub>{RichTextChildren(node, ctx)}</sub>;
+    case 'textSuperscript': return <sup>{RichTextChildren(node, ctx)}</sup>;
+    case 'textMarked': return <mark class="rich-mark">{RichTextChildren(node, ctx)}</mark>;
+    case 'textMath': return <code class="md-code">{String(node.source || '')}</code>;
+    case 'textTonAddress': return <code class="md-code rich-mono">{RichTextChildren(node, ctx)}</code>;
     case 'textConcat': {
       const parts = Array.isArray(node.texts) ? node.texts : [];
-      return <>{parts.map((n: any, i: number) => <RichTextNode key={'tc' + i} node={n} messageId={messageId} onButton={onButton} documentUrls={documentUrls} inactiveButtons={inactiveButtons} />)}</>;
+      return <>{parts.map((n: any, i: number) => <RichTextNode key={'tc' + i} node={n} messageId={messageId} onButton={onButton} documentUrls={documentUrls} inactiveButtons={inactiveButtons} inLink={inLink} />)}</>;
     }
     case 'textCustomEmoji': {
       if (node.document_id == null) {
@@ -312,10 +313,10 @@ function RichTextNode({ node, messageId, onButton, documentUrls, inactiveButtons
     }
     default: {
       if (node._ === 'textPlain' && typeof node.text === 'string') {
-        return renderPlainWithEmojis(node.text, documentUrls, messageId);
+        return h(InlineTextAst as any, { text: node.text, ctx: richAstCtx(documentUrls, messageId, 16, !inLink) });
       }
       const plain = deepRichText(node);
-      if (plain) return renderPlainWithEmojis(plain, documentUrls, messageId);
+      if (plain) return h(InlineTextAst as any, { text: plain, ctx: richAstCtx(documentUrls, messageId, 16, !inLink) });
       if (node.text !== undefined) return <>{RichTextChildren(node, ctx)}</>;
       return <span class="rich-unknown">[{node._}]</span>;
     }

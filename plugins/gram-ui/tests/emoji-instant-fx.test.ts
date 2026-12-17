@@ -70,4 +70,13 @@ describe('emoji tap FX source', () => {
     window.dispatchEvent(new CustomEvent('tg-interaction-local', { detail: { messageId: '7', x: 10, y: 10 } }));
     assert.equal(getBurstStats().spawns, 1);
   });
+
+  test('reaction fallback event spawns an emoji burst at the reaction point', () => {
+    attachEmojiBurst();
+    attachEmojiInteractions();
+    mountEmojiBubble();
+    getBurstStats();
+    window.dispatchEvent(new CustomEvent('tg-reaction-fallback', { detail: { messageId: '7', emoji: '🔥', x: 120, y: 90 } }));
+    assert.equal(getBurstStats().spawns, 1);
+  });
 });

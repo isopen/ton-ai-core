@@ -74,6 +74,27 @@ describe('PreviewStrip', () => {
     container.remove();
   });
 
+  test('vertical strip scrolls with wheel and pointer drag', async () => {
+    const { container } = mountStrip({ orientation: 'vertical' });
+    await tick();
+    const strip = container.querySelector('.test-strip') as HTMLElement;
+    Object.defineProperty(strip, 'scrollHeight', { value: 500, configurable: true });
+    Object.defineProperty(strip, 'clientHeight', { value: 200, configurable: true });
+    Object.defineProperty(strip, 'scrollTop', { value: 0, writable: true, configurable: true });
+    const wheel = new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true });
+    strip.dispatchEvent(wheel);
+    expect(strip.scrollTop).toBe(120);
+    expect(wheel.defaultPrevented).toBe(true);
+    strip.scrollTop = 10;
+    strip.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientY: 200, button: 0 } as any));
+    expect(strip.classList.contains('dragging')).toBe(true);
+    window.dispatchEvent(new MouseEvent('pointermove', { clientY: 150 } as any));
+    expect(strip.scrollTop).toBe(60);
+    window.dispatchEvent(new MouseEvent('pointerup', {} as any));
+    expect(strip.classList.contains('dragging')).toBe(false);
+    container.remove();
+  });
+
   test('wheel and drag can be disabled per instance', async () => {
     const { container } = mountStrip({ wheel: false, drag: false });
     await tick();

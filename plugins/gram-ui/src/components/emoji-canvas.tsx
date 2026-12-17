@@ -5,6 +5,7 @@ import { MediaSourceBadge } from './media-source-badge.js';
 import { GLYPH_SOURCE, lookupDocumentSource, resolveEmojiFormat, resolveEmojiSource, resolveMediaSource } from './emoji-source.js';
 import { matchEmojiRuns, requestEmojiDownload } from './emoji-store.js';
 import { messageFontPx, readMessageFontSize, MESSAGE_FONT_DEFAULT } from '../utils.js';
+import { useEmojiMode } from '../content-config.js';
 import { inflateTgs } from '@ton-ai/tgs';
 import { getLogger, isEnabled } from '@ton-ai/gram-debug';
 
@@ -332,6 +333,10 @@ export function useEmojiUrl(docId?: string): string {
 }
 
 export function GlyphEmoji({ value, size, fontScaled = false, className = '' }: { value: string; size: number; fontScaled?: boolean; className?: string }) {
+  const emojiMode = useEmojiMode();
+  if (!emojiMode.enabled || !emojiMode.standard) {
+    return className ? <span class={className}>{value}</span> : <>{value}</>;
+  }
   const box = fontScaled ? messageFontPx(size) : size + 'px';
   return (
     <span class={'tgui-emoji-static-wrap' + (className ? ' ' + className : '')} style={`position:relative;display:inline-block;width:${box};height:${box};vertical-align:-0.06em`}>
@@ -342,6 +347,8 @@ export function GlyphEmoji({ value, size, fontScaled = false, className = '' }: 
 }
 
 export function StaticEmojiText({ value, size, fontScaled = false }: { value: string; size: number; fontScaled?: boolean }) {
+  const emojiMode = useEmojiMode();
+  if (!emojiMode.enabled || !emojiMode.standard) return <>{value}</>;
   const runs = matchEmojiRuns(value);
   if (runs.length === 0) return <>{value}</>;
   const parts: any[] = [];

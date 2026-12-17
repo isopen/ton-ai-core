@@ -1095,3 +1095,89 @@ describe('protocol disabled buttons (inlineButtonTypeDisabled)', () => {
         expect(seen).toEqual(['ZmxpcA==']);
     });
 });
+
+describe('RichMessage links and layout', () => {
+    test('rich body links are styled and reactions sit inside the card above meta', () => {
+        const css = require('node:fs').readFileSync(require.resolve('../dist/styles.css'), 'utf8');
+        expect(css).toContain('.rich-body .md-link');
+        const footerRule = /\.MessageBubble_rich:has\(> \.tgui-message-footer\) > \.tgui-message-footer:not\(\.tgui-message-footer_addOnly\)\s*\{[^}]*order:\s*2[^}]*background:\s*var\(--rich-bg\)/;
+        const metaRule = /\.MessageBubble_rich:has\(> \.tgui-message-footer\) > \.MessageBubble__meta:not\(\.MessageBubble__meta_overlay\)\s*\{[^}]*order:\s*3[^}]*background:\s*var\(--rich-bg\)/;
+        expect(css).toMatch(footerRule);
+        expect(css).toMatch(metaRule);
+    });
+
+    test('textUrl uses url and textEmail uses email, including nested rich text', () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const rich = {
+            _: 'richMessage',
+            blocks: [{
+                _: 'pageBlockParagraph',
+                text: { _: 'textConcat', texts: [
+                    { _: 'textUrl', text: { _: 'textPlain', text: 'Guide' }, url: 'https://example.org/guide' },
+                    { _: 'textPlain', text: ' · ' },
+                    { _: 'textEmail', text: { _: 'textPlain', text: 'hi@example.org' }, email: 'hi@example.org' },
+                ] },
+            }],
+        };
+        const Comp: any = () => h(RichMessageView, {
+            richMessage: rich,
+            messageId: 6601,
+            documentUrls: {},
+        });
+        render(Comp, container);
+        const links = Array.from(container.querySelectorAll('a.md-link')) as HTMLAnchorElement[];
+        expect(links.map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+            ['Guide', 'https://example.org/guide'],
+            ['hi@example.org', 'mailto:hi@example.org'],
+        ]);
+    });
+
+    test('auto-detected rich links, emails, phones and mentions become anchors', () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const rich = {
+            _: 'richMessage',
+            blocks: [{
+                _: 'pageBlockParagraph',
+                text: { _: 'textConcat', texts: [
+                    { _: 'textAutoUrl', text: { _: 'textPlain', text: 'https://example.org/a' } },
+                    { _: 'textPlain', text: ' ' },
+                    { _: 'textAutoEmail', text: { _: 'textPlain', text: 'me@example.org' } },
+                    { _: 'textPlain', text: ' ' },
+                    { _: 'textAutoPhone', text: { _: 'textPlain', text: '+1 555 0100' } },
+                    { _: 'textPlain', text: ' ' },
+                    { _: 'textMention', text: { _: 'textPlain', text: '@durov' } },
+                ] },
+            }],
+        };
+        const Comp: any = () => h(RichMessageView, {
+            richMessage: rich,
+            messageId: 6602,
+            documentUrls: {},
+        });
+        render(Comp, container);
+        const links = Array.from(container.querySelectorAll('a.md-link')) as HTMLAnchorElement[];
+        expect(links.map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+            ['https://example.org/a', 'https://example.org/a'],
+            ['me@example.org', 'mailto:me@example.org'],
+            ['+1 555 0100', 'tel:+15550100'],
+            ['@durov', 'https://t.me/durov'],
+        ]);
+    });
+
+    test('plain text URLs inside rich paragraphs become links', () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const rich = {
+            _: 'richMessage',
+            blocks: [{ _: 'pageBlockParagraph', text: { _: 'textPlain', text: 'Open https://example.org/x now.' } }],
+        };
+        const Comp: any = () => h(RichMessageView, { richMessage: rich, messageId: 6603, documentUrls: {} });
+        render(Comp, container);
+        const link = container.querySelector('a.md-link') as HTMLAnchorElement;
+        expect(link).not.toBeNull();
+        expect(link.textContent).toBe('https://example.org/x');
+        expect(link.getAttribute('href')).toBe('https://example.org/x');
+    });
+});

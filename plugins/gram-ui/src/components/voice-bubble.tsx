@@ -1,13 +1,14 @@
-import { h } from '@ton-ai/atom/jsx-runtime';
+import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { t, S } from '@ton-ai/gram-lang';
-import { Checkmark } from './checkmark.js';
+import { MessageMeta, MessageBubbleSurface } from './message-shell.js';
 import { Spinner } from '../primitives/spinner.js';
 import { requestDocument } from './media-source.js';
 import { buildWaveformBars } from './voice-format.js';
 import type { LocalMediaItem } from '../types.js';
 
 export interface VoiceBubbleProps {
+  views?: number;
   m: any;
   timeStr: string;
   out: boolean;
@@ -33,14 +34,13 @@ function IconPause() {
   return <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>;
 }
 
-export function VoiceBubble(props: VoiceBubbleProps) {
-  const { m, timeStr, out, status, documentUrl = '', sameSenderPrev = false, sameSenderNext = false, localItem } = props;
+export function VoiceBubbleBody(props: VoiceBubbleProps) {
+  const { m, timeStr, out, status, documentUrl = '', localItem, views } = props;
   const local = !!localItem;
   const doc = localItem ? null : m?.media?.document;
   const attrs: any[] = Array.isArray(doc?.attributes) ? doc.attributes : [];
   const audioAttr = attrs.find((a: any) => a?._ === 'documentAttributeAudio') || {};
   const duration = Math.max(1, Number(localItem ? localItem.duration : audioAttr.duration) || 1);
-  const id = localItem ? localItem.id : m?.id;
   const url = localItem ? localItem.url : documentUrl;
   const bars = buildWaveformBars(duration, localItem ? `local-${m?.id ?? ''}-${localItem.id}` : String(m?.id ?? duration), localItem ? null : audioAttr.waveform);
 
@@ -191,13 +191,8 @@ export function VoiceBubble(props: VoiceBubbleProps) {
   const stateName = loading ? 'loading' : error ? 'error' : playing ? 'playing' : 'idle';
   const label = loading ? t(S.VOICE_LOADING) : error ? t(S.VOICE_RETRY) : playing ? t(S.VOICE_PAUSE) : t(S.VOICE_PLAY);
 
-  let cls = 'MessageBubble MessageBubble_voice';
-  cls += out ? ' MessageBubble_out' : ' MessageBubble_in';
-  if (sameSenderPrev) cls += ' MessageBubble_group_prev';
-  if (sameSenderNext) cls += ' MessageBubble_group_next';
-
   return (
-    <div class={cls} data-message-id={id}>
+    <Fragment>
       <div class="VoiceBubble">
         <button type="button" class="VoiceBubble__player" data-state={stateName} aria-label={label} onClick={toggle}>
           <span class="VoiceBubble__play" aria-hidden="true">
@@ -212,10 +207,7 @@ export function VoiceBubble(props: VoiceBubbleProps) {
         </button>
         {localAction}
       </div>
-      <div class="MessageBubble__meta">
-        <span class="MessageBubble__time">{timeStr}</span>
-        {out && status ? <Checkmark status={status} className="MessageBubble__status" /> : null}
-      </div>
+      <MessageMeta time={timeStr} out={out && !!status} status={status || 'sent'} views={views} />
       <audio
         ref={(el: HTMLAudioElement | null) => { audioRef.current = el; }}
         class="VoiceBubble__audio"
@@ -236,6 +228,21 @@ export function VoiceBubble(props: VoiceBubbleProps) {
           setError(true);
         }}
       />
-    </div>
+    </Fragment>
+  );
+}
+
+export function VoiceBubble(props: VoiceBubbleProps) {
+  const { m, localItem, out, sameSenderPrev, sameSenderNext } = props;
+  const id = localItem ? localItem.id : m?.id;
+  return (
+    <MessageBubbleSurface
+      out={out}
+      sameSenderPrev={sameSenderPrev}
+      sameSenderNext={sameSenderNext}
+      bubble={{ base: 'MessageBubble MessageBubble_voice', attrs: { 'data-message-id': id } }}
+    >
+      <VoiceBubbleBody {...props} />
+    </MessageBubbleSurface>
   );
 }

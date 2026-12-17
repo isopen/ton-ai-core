@@ -21,6 +21,8 @@ const log = getLogger('gram-ui');
 import { render, setUseRafBatching } from '@ton-ai/atom/render';
 import { useState, useEffect, useRef, useCallback, useMemo } from '@ton-ai/atom/hooks';
 import { AppContext } from './app-context.js';
+import { ContentFeaturesProvider, normalizeContentFeatures, type ContentFeatures } from './content-config.js';
+import { normalizeReactionHoverEffect } from './reaction-effects.js';
 import { Header } from './components/header.js';
 import { AuthScreen } from './components/auth-screen.js';
 import { Sidebar } from './components/sidebar.js';
@@ -98,9 +100,12 @@ export class TelegramUI {
     setStrings(getBuiltinStrings('en') || {});
     injectStyles();
 
+    const base = defaultState();
     const merged = {
-      ...defaultState(),
+      ...base,
       ...initialState,
+      contentFeatures: normalizeContentFeatures(initialState?.contentFeatures ?? base.contentFeatures),
+      reactionHoverEffect: normalizeReactionHoverEffect(initialState?.reactionHoverEffect ?? base.reactionHoverEffect),
     };
     setPhotoQuality(merged.imageQuality);
     document.documentElement.setAttribute('data-theme', merged.theme);
@@ -121,12 +126,14 @@ export class TelegramUI {
       syncDocState(state);
 
       useEffect(() => {
+        const features = normalizeContentFeatures(state.contentFeatures);
+        if (!features.emoji || !features.standardEmoji || !features.animatedEmoji || state.animationsEnabled === false) return;
         const t = setTimeout(() => {
           try { window.dispatchEvent(new CustomEvent('tg-fetch-emoji-stickers')); } catch {}
           try { window.dispatchEvent(new CustomEvent('tg-request-dice-set', { detail: { emoticon: '🎲' } })); } catch {}
         }, 800);
         return () => clearTimeout(t);
-      }, []);
+      }, [state.contentFeatures?.emoji, state.contentFeatures?.standardEmoji, state.contentFeatures?.animatedEmoji, state.animationsEnabled]);
 
       useEffect(() => {
         const root = document.documentElement;
@@ -259,6 +266,16 @@ export class TelegramUI {
       }, [state.animationsEnabled]);
 
       useEffect(() => {
+        try { window.dispatchEvent(new CustomEvent('tg-content-features-changed', { detail: { features: normalizeContentFeatures(state.contentFeatures) } })); } catch {}
+      }, [state.contentFeatures]);
+
+      useEffect(() => {
+        try {
+          window.dispatchEvent(new CustomEvent('tg-reaction-hover-effect-changed', { detail: { effect: normalizeReactionHoverEffect(state.reactionHoverEffect) } }));
+        } catch {}
+      }, [state.reactionHoverEffect]);
+
+      useEffect(() => {
         const provider = normalizeMapProvider(state.mapProvider);
         try { (document.documentElement as any).dataset.mapProvider = provider; } catch {}
         try { window.dispatchEvent(new CustomEvent('tg-map-provider-changed', { detail: { provider } })); } catch {}
@@ -300,17 +317,21 @@ export class TelegramUI {
         theme: state.theme,
         imageQuality: state.imageQuality,
         animationsEnabled: state.animationsEnabled,
+        reactionHoverEffect: normalizeReactionHoverEffect(state.reactionHoverEffect),
         selfUserId: state.selfUserId,
         selectedPeer: state.selectedPeer,
         activeSkill: state.activeSkill,
         pluginSkills: state.pluginSkills,
         langCode: state.langCode,
         dispatch,
-      }), [state.theme, state.imageQuality, state.animationsEnabled, state.selfUserId, state.selectedPeer, state.activeSkill, state.pluginSkills, state.langCode, dispatch]);
+      }), [state.theme, state.imageQuality, state.animationsEnabled, state.reactionHoverEffect, state.selfUserId, state.selectedPeer, state.activeSkill, state.pluginSkills, state.langCode, dispatch]);
+
+      const contentFeatures = useMemo(() => normalizeContentFeatures(state.contentFeatures), [state.contentFeatures]);
 
       return (
         <Panel>
           <AppContext.Provider value={appCtx}>
+          <ContentFeaturesProvider value={contentFeatures}>
           {state.page !== 'auth' ? (
             <div class="tgui-header-wrapper">
               <Header state={state} dispatch={self._dispatch} />
@@ -341,6 +362,7 @@ export class TelegramUI {
           {state.page !== 'auth' ? <StoryViewer state={state} dispatch={self._dispatch} callbacks={self.callbacks} /> : null}
           {state.page !== 'auth' ? <Toast text={state.error} version={state.errorVersion} /> : null}
           <FpsMeter />
+          </ContentFeaturesProvider>
           </AppContext.Provider>
         </Panel>
       );
@@ -441,6 +463,8 @@ export class TelegramUI {
     setPhotoQuality(q);
     this.dispatch({ type: 'SET_IMAGE_QUALITY', quality: q });
   }
+  setContentFeatures(features: Partial<ContentFeatures>) { this.dispatch({ type: 'SET_CONTENT_FEATURES', features }); }
+  setReactionHoverEffect(effect: AppState['reactionHoverEffect']) { this.dispatch({ type: 'SET_REACTION_HOVER_EFFECT', effect }); }
   setLangOptions(options: LangOption[]) { this.dispatch({ type: 'SET_LANG_OPTIONS', options }); }
 
   private registerBuiltinSkills() {

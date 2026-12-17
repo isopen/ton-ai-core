@@ -1,6 +1,7 @@
-import { h } from '@ton-ai/atom/jsx-runtime';
+import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { t, S } from '@ton-ai/gram-lang';
 import { VoiceBubble } from './voice-bubble.js';
+import { MessageMeta, MessageBubbleSurface } from './message-shell.js';
 import type { Message, LocalMediaItem } from '../types.js';
 
 function ItemPreview({ item }: { item: LocalMediaItem }) {
@@ -26,6 +27,22 @@ function ItemCell({ m, item, compact }: { m: Message; item: LocalMediaItem; comp
   );
 }
 
+export function LocalMediaContent({ m, timeStr }: { m: Message; timeStr: string }) {
+  const local = m.localMedia;
+  if (!local || !local.items.length) return null;
+  const count = local.items.length;
+  const single = count === 1;
+  const grid = 'local-media local-media_grid local-media_grid_' + Math.min(4, count);
+  return (
+    <Fragment>
+      <div class={single ? 'local-media' : grid}>
+        {local.items.map((item) => <ItemCell key={item.id} m={m} item={item} compact={!single} />)}
+      </div>
+      <MessageMeta overlay time={timeStr} out={false} status="sent" />
+    </Fragment>
+  );
+}
+
 export function LocalMediaBubble({ m, timeStr, out, sameSenderPrev, sameSenderNext }: { m: Message; timeStr: string; out: boolean; sameSenderPrev?: boolean; sameSenderNext?: boolean }) {
   const local = m.localMedia;
   if (!local || !local.items.length) return null;
@@ -43,19 +60,14 @@ export function LocalMediaBubble({ m, timeStr, out, sameSenderPrev, sameSenderNe
       />
     );
   }
-  let cls = 'MessageBubble MessageBubble_media MessageBubble_local';
-  cls += out ? ' MessageBubble_out' : ' MessageBubble_in';
-  if (sameSenderPrev) cls += ' MessageBubble_group_prev';
-  if (sameSenderNext) cls += ' MessageBubble_group_next';
-  const grid = 'local-media local-media_grid local-media_grid_' + Math.min(4, count);
   return (
-    <div class={cls}>
-      <div class={single ? 'local-media' : grid}>
-        {local.items.map((item) => <ItemCell key={item.id} m={m} item={item} compact={!single} />)}
-      </div>
-      <div class="MessageBubble__meta MessageBubble__meta_overlay">
-        <span class="MessageBubble__time">{timeStr}</span>
-      </div>
-    </div>
+    <MessageBubbleSurface
+      out={out}
+      sameSenderPrev={sameSenderPrev}
+      sameSenderNext={sameSenderNext}
+      bubble={{ base: 'MessageBubble MessageBubble_media MessageBubble_local' }}
+    >
+      <LocalMediaContent m={m} timeStr={timeStr} />
+    </MessageBubbleSurface>
   );
 }

@@ -263,7 +263,7 @@ export function isClickFxDisabled(): boolean {
     return clickFxDisabled();
 }
 
-export function spawnEmojiBurst(x: number, y: number, source: BurstSource, key: object, staticFrame?: string, big = false): void {
+export function spawnEmojiBurst(x: number, y: number, source: BurstSource, key: object, staticFrame?: string, big = false, sizeOverride?: number): void {
     if (document.hidden || clickFxDisabled()) return;
     const layerNode = ensureLayer();
 
@@ -276,7 +276,9 @@ export function spawnEmojiBurst(x: number, y: number, source: BurstSource, key: 
 
     const layers = session.count;
     const perLayer = PARTICLES_PER_LAYER_BASE + layers * 2;
-    const size = burstParticleSize(big);
+    const size = typeof sizeOverride === 'number' && Number.isFinite(sizeOverride) && sizeOverride > 0
+        ? Math.round(sizeOverride)
+        : burstParticleSize(big);
     const spread = (big ? 1.35 : 1) * readMessageFontSize() / MESSAGE_FONT_DEFAULT;
     log.info('[emoji-burst] spawn layers=' + layers + ' perLayer=' + perLayer + ' size=' + size + ' live=' + liveParticles);
     burstSpawnsWindow++;
@@ -473,6 +475,77 @@ export function pickInteractionAnchor(bubble: Element, x?: number, y?: number): 
     return candidates[candidates.length - 1];
 }
 
+function findReactionAnchor(messageId: string, reactionKey: string): HTMLElement | null {
+    const bubble = document.getElementById('msg-' + messageId);
+    if (!bubble) return null;
+    const list = Array.from(bubble.querySelectorAll<HTMLElement>('.tgui-reactions .tgui-reaction[data-reaction-key]'));
+    for (const el of list) {
+        if (el.getAttribute('data-reaction-key') !== reactionKey) continue;
+        if (!el.classList.contains('tgui-reaction_chosen')) continue;
+        return el;
+    }
+    return null;
+}
+
+function resolveReactionAnchor(messageId: string, reactionKey: string, timeoutMs = 1000): Promise<HTMLElement | null> {
+    if (typeof document === 'undefined' || !messageId || !reactionKey) return Promise.resolve(null);
+    const immediate = findReactionAnchor(messageId, reactionKey);
+    if (immediate) return Promise.resolve(immediate);
+    return new Promise((resolve) => {
+        let done = false;
+        let raf = 0;
+        let tickTimer: ReturnType<typeof setTimeout> | null = null;
+        let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+        let observer: MutationObserver | null = null;
+        const finish = (el: HTMLElement | null): void => {
+            if (done) return;
+            done = true;
+            if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+            if (tickTimer !== null) clearTimeout(tickTimer);
+            if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+            observer?.disconnect();
+            resolve(el);
+        };
+        const check = (): void => {
+            if (done) return;
+            if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+            raf = 0;
+            if (tickTimer !== null) {
+                clearTimeout(tickTimer);
+                tickTimer = null;
+            }
+            const el = findReactionAnchor(messageId, reactionKey);
+            if (el) {
+                finish(el);
+                return;
+            }
+            if (typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(check);
+            else tickTimer = setTimeout(check, 16);
+        };
+        if (typeof MutationObserver !== 'undefined') {
+            observer = new MutationObserver(check);
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['class', 'data-reaction-key'],
+            });
+        }
+        timeoutTimer = setTimeout(() => finish(null), timeoutMs);
+        if (typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(check);
+        else tickTimer = setTimeout(check, 16);
+    });
+}
+
+function reactionFxSize(el: Element): number {
+    try {
+        const r = el.getBoundingClientRect();
+        const side = Math.max(r.width || 0, r.height || 0);
+        if (side > 0) return Math.max(44, Math.round(side * 2));
+    } catch {}
+    return 88;
+}
+
 export function runLocalInteractionFx(messageId: string, x?: number, y?: number): void {
     const bubble = document.getElementById('msg-' + messageId);
     if (!bubble) return;
@@ -494,20 +567,27 @@ export function attachEmojiInteractions(): void {
 
     const onServerFx = (e: Event) => {
         if (document.hidden) return;
-        const detail = ((e as CustomEvent).detail || {}) as { messageId?: string; url?: string; key?: string; x?: number; y?: number; exact?: boolean };
+        const detail = ((e as CustomEvent).detail || {}) as { messageId?: string; url?: string; key?: string; reactionKey?: string; x?: number; y?: number; exact?: boolean };
         if (!detail.url || detail.messageId == null) return;
         if (clickFxDisabled()) return;
-        const bubble = document.getElementById('msg-' + detail.messageId);
-        if (!bubble) return;
-
-        if (detail.exact === true && Number.isFinite(detail.x) && Number.isFinite(detail.y)) {
-            const point = { left: detail.x as number, top: detail.y as number, width: 0, height: 0 } as DOMRect;
-            playStickerFxOverlay('emoji-fx-' + (detail.key || String(detail.messageId)), detail.url, null, point);
+        const overlayKey = 'emoji-fx-' + (detail.key || String(detail.messageId));
+        if (detail.reactionKey) {
+            void resolveReactionAnchor(String(detail.messageId), detail.reactionKey).then((el) => {
+                if (!el || !el.isConnected || document.hidden || clickFxDisabled()) return;
+                playStickerFxOverlay(overlayKey, detail.url!, el, null, { size: reactionFxSize(el) });
+            });
             return;
         }
+        if (detail.exact === true && Number.isFinite(detail.x) && Number.isFinite(detail.y)) {
+            const point = { left: detail.x as number, top: detail.y as number, width: 0, height: 0 } as DOMRect;
+            playStickerFxOverlay(overlayKey, detail.url, null, point);
+            return;
+        }
+        const bubble = document.getElementById('msg-' + detail.messageId);
+        if (!bubble) return;
         const anchorEl = pickInteractionAnchor(bubble, detail.x, detail.y);
         const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : bubble.getBoundingClientRect();
-        playStickerFxOverlay('emoji-fx-' + (detail.key || String(detail.messageId)), detail.url, anchorEl ?? bubble, anchorRect);
+        playStickerFxOverlay(overlayKey, detail.url, anchorEl ?? bubble, anchorRect);
     };
 
     const onLocal = (e: Event) => {
@@ -517,9 +597,40 @@ export function attachEmojiInteractions(): void {
         runLocalInteractionFx(detail.messageId, detail.x, detail.y);
     };
 
+    const onReactionFallback = (e: Event) => {
+        if (document.hidden || clickFxDisabled()) return;
+        const detail = ((e as CustomEvent).detail || {}) as { messageId?: string | number; key?: string; emoji?: string; documentId?: string; url?: string; x?: number; y?: number };
+        const source: BurstSource | null = detail.emoji
+            ? { kind: 'text', value: detail.emoji }
+            : (detail.url ? { kind: 'image', value: detail.url } : null);
+        if (!source) return;
+        const burstKey = { reaction: String(detail.messageId || '') + ':' + String(detail.key || detail.emoji || detail.documentId || '') };
+        if (detail.key && detail.messageId != null) {
+            void resolveReactionAnchor(String(detail.messageId), detail.key).then((el) => {
+                if (!el || !el.isConnected || document.hidden || clickFxDisabled()) return;
+                const r = el.getBoundingClientRect();
+                spawnEmojiBurst(
+                    r.left + r.width / 2,
+                    r.top + r.height / 2,
+                    source,
+                    burstKey,
+                    undefined,
+                    false,
+                    reactionFxSize(el),
+                );
+            });
+            return;
+        }
+        const x = Number(detail.x);
+        const y = Number(detail.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        spawnEmojiBurst(x, y, source, burstKey, undefined, false);
+    };
+
     bindLifetimeListeners(window, {
         'tg-interaction-server-fx': onServerFx,
         'tg-interaction-local': onLocal,
+        'tg-reaction-fallback': onReactionFallback,
     });
 }
 

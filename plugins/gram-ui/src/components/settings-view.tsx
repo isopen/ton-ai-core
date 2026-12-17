@@ -12,9 +12,21 @@ import { WallpaperGallery } from './wallpaper-picker.js';
 import { FontSizeControl } from './message-text-size.js';
 import { BubbleCornersControl } from './message-bubble-corners.js';
 import { AvatarCornersControl } from './avatar-corners.js';
+import { REACTION_HOVER_EFFECTS, normalizeReactionHoverEffect, type ReactionHoverEffect } from '../reaction-effects.js';
+
+const REACTION_EFFECT_LABEL_KEYS: Record<ReactionHoverEffect, string> = {
+  spring: S.REACTION_EFFECT_SPRING,
+  bubble: S.REACTION_EFFECT_BUBBLE,
+  morph: S.REACTION_EFFECT_MORPH,
+  popcorn: S.REACTION_EFFECT_POPCORN,
+  wave: S.REACTION_EFFECT_WAVE,
+  gooey: S.REACTION_EFFECT_GOOEY,
+  molecules: S.REACTION_EFFECT_MOLECULES,
+};
 
 export function SettingsView({ state, dispatch }: { state: AppState; dispatch: Dispatch }) {
   const [page, setPage] = useState<'main' | 'chat' | 'devices'>('main');
+  const currentReactionEffect = normalizeReactionHoverEffect(state.reactionHoverEffect);
   if (page === 'chat') {
     return (
       <Scrollable className="tgui-settings">
@@ -129,6 +141,53 @@ export function SettingsView({ state, dispatch }: { state: AppState; dispatch: D
               checked={state.animationsEnabled !== false}
               onChange={(v) => dispatch({ type: 'SET_ANIMATIONS_ENABLED', v })}
             />
+          </div>
+        </div>
+      </div>
+      <div class="tgui-settings-section">
+        <div class="tgui-settings-section-label">{t(S.SETTINGS_EMOJI)}</div>
+        <div class="tgui-settings-card tgui-settings-card_narrow">
+          <div class="tgui-settings-row" style="align-items:center">
+            <Tumbler
+              size="medium"
+              name="content-emoji"
+              checked={state.contentFeatures?.emoji !== false}
+              onChange={(v) => dispatch({ type: 'SET_CONTENT_FEATURES', features: { emoji: v } })}
+            />
+          </div>
+        </div>
+      </div>
+      <div class="tgui-settings-section">
+        <div class="tgui-settings-section-label">{t(S.SETTINGS_REACTION_EFFECT)}</div>
+        <div class="tgui-settings-card tgui-settings-card_narrow">
+          <div class="tgui-settings-row" style="align-items:center">
+            <Tumbler
+              size="medium"
+              name="reaction-effect-random"
+              label={t(S.REACTION_EFFECT_RANDOM)}
+              checked={currentReactionEffect === 'random'}
+              onChange={(v) => {
+                if (v) dispatch({ type: 'SET_REACTION_HOVER_EFFECT', effect: 'random' });
+                else if (currentReactionEffect === 'random') dispatch({ type: 'SET_REACTION_HOVER_EFFECT', effect: 'spring' });
+              }}
+            />
+          </div>
+          <div class="tgui-settings-row" style="flex-direction:column;align-items:stretch;gap:6px">
+            <div class="tgui-settings-radio-list">
+              {REACTION_HOVER_EFFECTS.map((effect) => (
+                <Radio
+                  key={effect}
+                  size="large"
+                  name="reaction-effect"
+                  value={effect}
+                  label={t(REACTION_EFFECT_LABEL_KEYS[effect])}
+                  checked={currentReactionEffect === effect}
+                  onChange={(checked) => {
+                    if (checked) dispatch({ type: 'SET_REACTION_HOVER_EFFECT', effect });
+                  }}
+                />
+              ))}
+            </div>
           </div>
         </div>
       </div>

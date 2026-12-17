@@ -3,8 +3,6 @@
  */
 
 
-import * as fs from 'fs';
-import * as path from 'path';
 import { TextDecoder, TextEncoder } from 'node:util';
 import { render } from '@ton-ai/atom';
 import { useEffect, useState } from '@ton-ai/atom/hooks';
@@ -26,10 +24,6 @@ function h(type: any, props: Record<string, any> = {}, ...children: any[]): any 
 const peer = { type: 'user', id: 7, accessHash: '22' };
 const DOC = '777';
 const KEY = 'emojipack-' + DOC;
-
-function builtFile(rel: string): string {
-  return fs.readFileSync(path.join(process.cwd(), 'plugins/gram-ui/dist', rel), 'utf8');
-}
 
 function serverTransport(): any {
   return {
@@ -113,10 +107,37 @@ describe('indicator reaches every chat render path after a server download', () 
     expect(span.querySelector('.tgui-media-source-badge--srv')).not.toBeNull();
   });
 
-  test('TmdView queries the class the renderer actually emits', () => {
-    const src = builtFile('components/tmd-view.js');
-    expect(src).toContain('md-emoji-custom[data-doc-id]');
-    expect(src).toContain('tmd-emoji-custom[data-doc-id]');
+  test('TmdView updates the source dot when documentSources changes', async () => {
+    window.dispatchEvent(new CustomEvent('tg-emoji-url', {
+      detail: { docId: '778', url: 'blob:emoji778', kind: 'img', mime: 'image/webp' },
+    }));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let setSources: (value: Record<string, string>) => void = () => { };
+    const Host: any = () => {
+      const [sources, set] = useState<Record<string, string>>({ 'emojipack-778': 'memory' });
+      setSources = set;
+      return h(ChatArea as any, { state: {
+        selectedPeer: peer,
+        selectedTopic: null,
+        activeSkill: null,
+        messages: [{ id: 8, fromId: null, sender: 'u', date: 1700000000, out: false, peerId: null, message: 'hi ❤ **x**', entities: [{ _: 'messageEntityCustomEmoji', document_id: 778, offset: 3, length: 1 }] }],
+        dialogs: [{ peer, unreadCount: 0, readInboxMaxId: 0 }],
+        documentUrls: { 'emojipack-778': 'blob:emoji778' },
+        documentSources: sources,
+        peerWallpapers: {},
+        defaultWallpaper: null,
+        loadingMessages: false,
+        scrollRestoreKey: null,
+        reactions: {},
+      }, dispatch: () => { }, skills: [] });
+    };
+    render(Host, container);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.md-emoji-custom .tgui-media-source-badge--db')).not.toBeNull();
+    setSources({ 'emojipack-778': 'cdn-server' });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(container.querySelector('.md-emoji-custom .tgui-media-source-badge--srv')).not.toBeNull();
   });
 
   test('plain text message gets its dot', async () => {
@@ -127,11 +148,4 @@ describe('indicator reaches every chat render path after a server download', () 
     expect(container.querySelector('.tgui-emoji-slot .tgui-media-source-badge--srv')).not.toBeNull();
   });
 
-  test('remount keys and effect deps account for the source', () => {
-    expect((builtFile('components/tmd-view.js').match(/\|' \+ src/g) || []).length).toBeGreaterThanOrEqual(3);
-    expect(builtFile('components/inline-keyboard.js')).toContain("'|' + src");
-    for (const f of ['components/tmd-view.js', 'components/inline-keyboard.js']) {
-      expect(builtFile(f)).toMatch(/\[(html, )?documentUrls, documentSources/);
-    }
-  });
 });

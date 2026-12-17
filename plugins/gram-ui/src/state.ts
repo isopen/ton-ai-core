@@ -1,6 +1,9 @@
 import type { AppState, UIAction, DialogFilterInfo } from './types.js';
 import { normalizeLangCode } from '@ton-ai/gram-lang';
 import { clampMessageFontSize, MESSAGE_FONT_DEFAULT, clampMessageBubbleRadius, MESSAGE_BUBBLE_RADIUS_DEFAULT, clampAvatarRadius, AVATAR_RADIUS_DEFAULT } from './utils.js';
+import { DEFAULT_CONTENT_FEATURES, normalizeContentFeatures } from './content-config.js';
+import { reactionListsEqual, toggleReactionList } from './reaction-utils.js';
+import { DEFAULT_REACTION_HOVER_EFFECT, normalizeReactionHoverEffect } from './reaction-effects.js';
 
 export type Dispatch = (action: UIAction) => void;
 
@@ -52,6 +55,8 @@ export function defaultState(): AppState {
     renderTick: 0,
     imageQuality: 'max',
     animationsEnabled: true,
+    contentFeatures: { ...DEFAULT_CONTENT_FEATURES },
+    reactionHoverEffect: DEFAULT_REACTION_HOVER_EFFECT,
     mapProvider: 'google',
     messageFontSize: MESSAGE_FONT_DEFAULT,
     messageFontFractional: false,
@@ -78,6 +83,7 @@ export function defaultState(): AppState {
     inactiveButtons: {},
     buttonNotice: null,
     reactions: {},
+    peerReactionConfigs: {},
     peerWallpapers: {},
     accountWallpapers: null,
     defaultWallpaper: null,
@@ -250,6 +256,14 @@ export function reducer(state: AppState, action: UIAction): AppState {
     case 'SET_PLUGIN_SKILLS': return { ...state, pluginSkills: action.skills };
     case 'SET_IMAGE_QUALITY': return { ...state, imageQuality: action.quality };
     case 'SET_ANIMATIONS_ENABLED': return { ...state, animationsEnabled: action.v };
+    case 'SET_CONTENT_FEATURES': return {
+      ...state,
+      contentFeatures: normalizeContentFeatures({ ...normalizeContentFeatures(state.contentFeatures), ...action.features }),
+    };
+    case 'SET_REACTION_HOVER_EFFECT': {
+      const effect = normalizeReactionHoverEffect(action.effect);
+      return effect === state.reactionHoverEffect ? state : { ...state, reactionHoverEffect: effect };
+    }
     case 'SET_MAP_PROVIDER': return { ...state, mapProvider: action.provider };
     case 'SET_MESSAGE_FONT_SIZE': return { ...state, messageFontSize: clampMessageFontSize(action.size, state.messageFontSize) };
     case 'SET_MESSAGE_BUBBLE_RADIUS': return { ...state, messageBubbleRadius: clampMessageBubbleRadius(action.radius, state.messageBubbleRadius) };
@@ -639,8 +653,37 @@ export function reducer(state: AppState, action: UIAction): AppState {
       return { ...state, documentUrls, documentSources };
     }
     case 'SET_MESSAGE_REACTIONS': {
-      if (JSON.stringify(state.reactions[action.messageId]) === JSON.stringify(action.reactions)) return state;
-      return { ...state, reactions: { ...state.reactions, [action.messageId]: action.reactions } };
+      const selKey = state.selectedPeer ? `${state.selectedPeer.type}_${state.selectedPeer.id}` : '';
+      const active = !action.peerKey || action.peerKey === selKey;
+      if (!active) return state;
+      let messages = state.messages;
+      let changed = false;
+      const nextMessages = (state.messages || []).map((m) => {
+        if (Number(m.id) !== Number(action.messageId)) return m;
+        if (reactionListsEqual(m.reactions, action.reactions)) return m;
+        changed = true;
+        return { ...m, reactions: action.reactions };
+      });
+      if (changed) messages = nextMessages;
+      const prevReactions = state.reactions[action.messageId];
+      const reactionsEqual = reactionListsEqual(prevReactions, action.reactions);
+      if (!changed && reactionsEqual) return state;
+      return {
+        ...state,
+        messages,
+        reactions: reactionsEqual ? state.reactions : { ...state.reactions, [action.messageId]: action.reactions },
+      };
+    }
+    case 'SET_PEER_REACTION_CONFIG': {
+      const prev = (state.peerReactionConfigs || {})[action.peerKey];
+      if (JSON.stringify(prev || null) === JSON.stringify(action.config || null)) return state;
+      return { ...state, peerReactionConfigs: { ...(state.peerReactionConfigs || {}), [action.peerKey]: action.config } };
+    }
+    case 'SET_PEER_REACTION_CONFIGS': {
+      const next = action.configs || {};
+      const prev = state.peerReactionConfigs || {};
+      if (JSON.stringify(prev) === JSON.stringify(next)) return state;
+      return { ...state, peerReactionConfigs: next };
     }
     case 'SET_PEER_WALLPAPER': {
       if (!action.peerKey) return state;
@@ -664,25 +707,24 @@ export function reducer(state: AppState, action: UIAction): AppState {
       return { ...state, defaultWallpaper: action.wallpaper ?? null };
     }
     case 'TOGGLE_REACTION': {
-      const prev = state.reactions[action.messageId] || [];
-      let found = false;
-      let countDelta = 0;
-      const reactions = prev.map((r) => {
-        if (r.emoji !== action.emoji) return r;
-        found = true;
-        if (r.chosen) {
-          countDelta = -1;
-          return { ...r, chosen: false, count: r.count - 1 };
-        }
-        countDelta = 1;
-        return { ...r, chosen: true, count: r.count + 1 };
-      }).filter((r) => r.count > 0);
-      if (!found) {
-        reactions.push({ emoji: action.emoji, count: 1, chosen: true });
-        countDelta = 1;
+      let messageChanged = false;
+      const nextMessages = (state.messages || []).map((m) => {
+        if (Number(m.id) !== Number(action.messageId)) return m;
+        const next = toggleReactionList(m.reactions, action.emoji);
+        if (reactionListsEqual(m.reactions, next)) return m;
+        messageChanged = true;
+        return { ...m, reactions: next };
+      });
+      if (messageChanged) {
+        const target = nextMessages.find((m) => Number(m.id) === Number(action.messageId));
+        const reactionsMap = target?.reactions
+          ? { ...state.reactions, [action.messageId]: target.reactions }
+          : state.reactions;
+        return { ...state, messages: nextMessages, reactions: reactionsMap };
       }
-      if (countDelta === 0 && !found) return state;
-      if (JSON.stringify(reactions) === JSON.stringify(prev)) return state;
+      const prev = state.reactions[action.messageId] || [];
+      const reactions = toggleReactionList(prev, action.emoji);
+      if (reactionListsEqual(prev, reactions)) return state;
       return { ...state, reactions: { ...state.reactions, [action.messageId]: reactions } };
     }
     case 'MARK_BUTTON_INACTIVE': {
@@ -725,7 +767,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
 
     documentProgress: {},
 
-    documentSources: {}, photoSources: {}, avatarSources: {}, inactiveButtons: {}, buttonNotice: null, reactions: {}, peerWallpapers: {}, accountWallpapers: null, defaultWallpaper: null };
+    documentSources: {}, photoSources: {}, avatarSources: {}, inactiveButtons: {}, buttonNotice: null, reactions: {}, peerReactionConfigs: {}, peerWallpapers: {}, accountWallpapers: null, defaultWallpaper: null };
     case 'TICK': return { ...state, renderTick: state.renderTick + 1 };
     default: return state;
   }

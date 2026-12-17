@@ -32,6 +32,20 @@ describe('server fx overlay anchor', () => {
     document.body.innerHTML = '';
   });
 
+  test('exact point tap without a message bubble still centers overlay', async () => {
+    attachEmojiInteractions();
+    document.body.innerHTML = '';
+    window.dispatchEvent(new CustomEvent('tg-interaction-server-fx', {
+      detail: { messageId: 'reaction-99', url: 'blob:http://localhost/reaction', key: 'reaction-k', x: 200, y: 100, exact: true },
+    }));
+    await tick();
+    const host = document.body.querySelector('.tgui-sticker-fx-overlay') as HTMLElement | null;
+    assert.ok(host, 'overlay host mounted for reaction without bubble');
+    assert.equal(host.style.left, '50px');
+    assert.equal(host.style.top, '-50px');
+    document.body.innerHTML = '';
+  });
+
   test('non-exact tap still anchors to nearest emoji slot', async () => {
     attachEmojiInteractions();
     document.body.innerHTML = '';

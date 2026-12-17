@@ -26,7 +26,7 @@ const FX_OVERLAY_SIZE = 300;
 const FX_OVERLAY_TTL_MS = 3400;
 const MAX_ACTIVE_FX_OVERLAYS = 3;
 
-const activeFxOverlays = new Map<string, { host: HTMLDivElement; renderer: IAnimatedRenderer; timer: number; anchorEl: Element | null; url: string; detach: (() => void) | null }>();
+const activeFxOverlays = new Map<string, { host: HTMLDivElement; renderer: IAnimatedRenderer; timer: number; anchorEl: Element | null; url: string; size: number; detach: (() => void) | null }>();
 
 let fxTrackRaf = 0;
 
@@ -48,7 +48,7 @@ function fxSyncEntry(key: string): void {
     disposeStickerFxOverlay(key);
     return;
   }
-  placeFxHost(entry.host, { left: c.x - FX_OVERLAY_SIZE / 2, top: c.y - FX_OVERLAY_SIZE / 2 });
+  placeFxHost(entry.host, { left: c.x - entry.size / 2, top: c.y - entry.size / 2 });
 }
 
 function fxTrackTick(): void {
@@ -106,14 +106,24 @@ function fxInitialCenter(anchorEl: Element | null, fallbackRect?: DOMRect | null
   return { x: vw / 2, y: vh / 2 };
 }
 
-export function playStickerFxOverlay(key: string, tgsUrl: string, anchorEl: Element | null, fallbackRect?: DOMRect | null): void {
+export function playStickerFxOverlay(
+    key: string,
+    tgsUrl: string,
+    anchorEl: Element | null,
+    fallbackRect?: DOMRect | null,
+    opts?: { size?: number },
+): void {
     aniLog.info('[gram-app] playStickerFxOverlay key=' + key + ' url=' + String(tgsUrl).slice(0, 70));
     try { window.dispatchEvent(new CustomEvent('tg-sticker-fx-overlay-started', { detail: { key } })); } catch {}
+    const requested = opts?.size;
+    const size = typeof requested === 'number' && Number.isFinite(requested) && requested > 0
+        ? Math.round(Math.max(24, Math.min(480, requested)))
+        : FX_OVERLAY_SIZE;
     const c0 = fxInitialCenter(anchorEl, fallbackRect ?? null);
-    const geo = { left: c0.x - FX_OVERLAY_SIZE / 2, top: c0.y - FX_OVERLAY_SIZE / 2 };
+    const geo = { left: c0.x - size / 2, top: c0.y - size / 2 };
     const existing = activeFxOverlays.get(key);
     if (!existing && activeFxOverlays.size >= MAX_ACTIVE_FX_OVERLAYS) return;
-    if (existing && existing.url === tgsUrl && existing.host.isConnected) {
+    if (existing && existing.url === tgsUrl && existing.size === size && existing.host.isConnected) {
     existing.renderer.restart?.();
     existing.anchorEl = anchorEl;
     if (existing.host.parentNode !== document.body) document.body.appendChild(existing.host);
@@ -129,20 +139,20 @@ export function playStickerFxOverlay(key: string, tgsUrl: string, anchorEl: Elem
   host.className = 'tgui-sticker-fx-overlay';
   host.dataset.fxUrl = tgsUrl;
   host.style.cssText = 'position:fixed;z-index:1150;pointer-events:none;'
-    + 'width:' + FX_OVERLAY_SIZE + 'px;height:' + FX_OVERLAY_SIZE + 'px;';
+    + 'width:' + size + 'px;height:' + size + 'px;';
   placeFxHost(host, geo);
   document.body.appendChild(host);
   const renderer = initAnimatedRenderer(
     tgsUrl,
     host,
     'sticker-fx-' + key,
-    { size: FX_OVERLAY_SIZE, noLoop: true },
+    { size, noLoop: true },
     'fx-' + key,
     undefined,
     undefined,
   );
   const timer = window.setTimeout(() => disposeStickerFxOverlay(key), FX_OVERLAY_TTL_MS);
-  activeFxOverlays.set(key, { host, renderer, timer, anchorEl, url: tgsUrl, detach: fxWatchEntry(key) });
+  activeFxOverlays.set(key, { host, renderer, timer, anchorEl, url: tgsUrl, size, detach: fxWatchEntry(key) });
   fxTrackEnsure();
 }
 

@@ -1,6 +1,10 @@
 export { TelegramUI } from './telegram-ui.js';
 export type { TelegramUICallbacks, CustomEmojiEntity } from './telegram-ui.js';
-export type { PeerInfo, Dialog, DialogFilterInfo, ArchiveFolder, Message, AppState, ImageSpec, ImageSource, ImageProps, ForumTopic, SelectedTopic, LocalMediaItem, LocalMediaState } from './types.js';
+export type { PeerInfo, Dialog, DialogFilterInfo, ArchiveFolder, Message, AppState, ImageSpec, ImageSource, ImageProps, ForumTopic, SelectedTopic, LocalMediaItem, LocalMediaState, MessageReaction, PeerReactionConfig } from './types.js';
+export type { ContentFeatures, EmojiMode } from './content-config.js';
+export { DEFAULT_CONTENT_FEATURES, normalizeContentFeatures, resolveEmojiMode, ContentFeaturesContext, ContentFeaturesProvider, useContentFeatures, useEmojiMode } from './content-config.js';
+export type { ReactionHoverEffect, ReactionHoverEffectSetting } from './reaction-effects.js';
+export { REACTION_HOVER_EFFECTS, DEFAULT_REACTION_HOVER_EFFECT, normalizeReactionHoverEffect, resolveReactionHoverEffect } from './reaction-effects.js';
 export type { TguiImageProps } from './types.js';
 export { Image } from './primitives/image.js';
 export { CodeBlock, codeBlockLangClass } from './primitives/code-block.js';
@@ -24,7 +28,7 @@ export { EmojiMoodStrip, useEmojiMoodEntries, buildEmojiMoodEntries, FALLBACK_EM
 export type { EmojiMoodEntry, EmojiMoodStripHandle, EmojiMoodStripProps } from './components/emoji-mood-strip.js';
 export { PreviewStrip } from './primitives/preview-strip.js';
 export type { PreviewStripHandle, PreviewStripProps } from './primitives/preview-strip.js';
-export { peerKeyOf, findChatWallpaper, wallpaperIdentity, wallpaperUrlKey, isPatternWallpaper, wallpaperPhotoDoc, wallpaperThumbType, wallColorToCss, wallpaperSettingsColors, wallpaperGradient, wallpaperRotation, wallpaperFlowValue, wallpaperFlowProps, wallpaperPatternOpacity, wallpaperIntensityOf, wallpaperRender, wallpaperDownloadPlan } from './utils.js';
+export { peerKeyOf, findChatWallpaper, wallpaperIdentity, wallpaperUrlKey, isPatternWallpaper, wallpaperPhotoDoc, wallpaperThumbType, wallpaperInlineThumb, wallpaperThumbUrlKey, wallColorToCss, wallpaperSettingsColors, wallpaperGradient, wallpaperRotation, wallpaperFlowValue, wallpaperFlowProps, wallpaperPatternOpacity, wallpaperIntensityOf, wallpaperRender, wallpaperDownloadPlan } from './utils.js';
 export { storiesFromAllStories, storyItemFromRaw, isEntryUnseen, firstUnseenIndex, entryByKey, dialogStoryInfo, resolveNext, resolvePrev, clampStoryViewer, storyMediaKind, storyPhotoUrl, storyLargePhotoUrl, storyThumbPhotoUrl, storyThumbSizeType, storyVideoDuration, storyKey, storyVideoDocuments, guessVideoCodec, orderStoryVideoDocuments } from './components/stories-utils.js';
 export { sniffMp4VideoCodec } from './components/video-codec.js';
 export { VideoPlayer } from './components/video-player.js';
@@ -61,3 +65,17 @@ export {
   getCurrentTheme,
 } from './utils/qr.js';
 export type { QrOptions, QrValidatedOptions, QrErrorCorrectionLevel } from './utils/qr.js';
+
+export { MessageShell, MessageMeta, MessageBubbleSurface, messageBubbleClass } from './components/message-shell.js';
+export type { MessageShellProps, MessageShellLayout, MessageShellBubbleOptions, MessageReactionConfig, MessageCommentsConfig, MessageInteractions } from './components/message-shell.js';
+export { MessageView, registerMessageContentRenderer, resolveMessageContentRenderer } from './components/message-view.js';
+export type { MessageViewProps, MessageContentRenderer, MessageContentRendererProps, MessageRenderContext } from './components/message-view.js';
+export { resolveMessageContent } from './components/message-model.js';
+export type { MessageContentDescriptor, MessageContentKind } from './components/message-model.js';
+export { MessageFooter } from './components/message-footer.js';
+export { hasFormattingEntities } from './components/tmd-view.js';
+export { reactionKey, parseReactionKey, toggleReactionList, chosenReactionKeys, reactionListsEqual, customReactionDocIds, PAID_REACTION_KEY } from './reaction-utils.js';
+export type { ParsedReactionKey } from './reaction-utils.js';
+export { notifyReactionFx } from './reaction-fx.js';
+export type { ReactionFxDetail } from './reaction-fx.js';
+export { QUICK_REACTION_EMOJIS, POPULAR_REACTION_EMOJIS } from './reaction-constants.js';

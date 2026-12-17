@@ -1,8 +1,8 @@
-import { h } from '@ton-ai/atom/jsx-runtime';
+import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { getLogger } from '@ton-ai/gram-debug';
 import { t, tpl, S } from '@ton-ai/gram-lang';
-import { Checkmark } from './checkmark.js';
+import { MessageMeta, MessageBubbleSurface, type MessageDeliveryStatus } from './message-shell.js';
 import { MediaCaption } from './media-caption.js';
 import { observeVisibility } from './emoji-canvas.js';
 import { geoCoords, geoEmbedUrl, geoExternalUrl, currentMapProvider, isMapEmbeddable } from '../utils.js';
@@ -16,18 +16,15 @@ function fmtCountdown(totalSeconds: number): string {
   return mm + ':' + (ss < 10 ? '0' : '') + ss;
 }
 
-export function GeoBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, entities, documentUrls, documentSources, header }: {
+export function GeoContent({ m, timeStr, out, status, entities, documentUrls, documentSources, views }: {
   m: any;
   timeStr: string;
   out: boolean;
-  status: 'pending' | 'sent' | 'delivered' | 'read';
-  sameSenderPrev?: boolean;
-  sameSenderNext?: boolean;
+  status: MessageDeliveryStatus;
   entities?: any[];
   documentUrls?: Record<number | string, string>;
-
   documentSources?: Record<number | string, string>;
-  header?: any;
+  views?: number;
 }) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(false);
@@ -82,14 +79,8 @@ export function GeoBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderN
     }
   };
 
-  let cls = 'MessageBubble MessageBubble_geo';
-  cls += out ? ' MessageBubble_out' : ' MessageBubble_in';
-  if (sameSenderPrev) cls += ' MessageBubble_group_prev';
-  if (sameSenderNext) cls += ' MessageBubble_group_next';
-
   return (
-    <div class={cls}>
-      {header}
+    <Fragment>
       <div class={'tgui-geo' + (single ? ' tgui-geo_single' : '')}>
         {title ? <div class="tgui-geo-title">{title}</div> : null}
         {address ? <div class="tgui-geo-address">{address}</div> : null}
@@ -124,14 +115,36 @@ export function GeoBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderN
             </svg>
           </button>
           {!m.message ? (
-            <div class="MessageBubble__meta MessageBubble__meta_overlay">
-              <span class="MessageBubble__time">{timeStr}</span>
-              {out ? <Checkmark status={status} className="MessageBubble__status" /> : null}
-            </div>
+            <MessageMeta overlay time={timeStr} out={out} status={status} views={views} />
           ) : null}
         </div>
       </div>
-      <MediaCaption text={m.message} entities={entities || m.entities} documentUrls={documentUrls || {}} documentSources={documentSources} timeStr={timeStr} out={out} status={status} />
-    </div>
+      <MediaCaption text={m.message} entities={entities || m.entities} documentUrls={documentUrls || {}} documentSources={documentSources} timeStr={timeStr} out={out} status={status} views={views} />
+    </Fragment>
+  );
+}
+
+export function GeoBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, entities, documentUrls, documentSources, header }: {
+  m: any;
+  timeStr: string;
+  out: boolean;
+  status: MessageDeliveryStatus;
+  sameSenderPrev?: boolean;
+  sameSenderNext?: boolean;
+  entities?: any[];
+  documentUrls?: Record<number | string, string>;
+  documentSources?: Record<number | string, string>;
+  header?: any;
+}) {
+  return (
+    <MessageBubbleSurface
+      out={out}
+      sameSenderPrev={sameSenderPrev}
+      sameSenderNext={sameSenderNext}
+      bubble={{ base: 'MessageBubble MessageBubble_geo' }}
+    >
+      {header}
+      <GeoContent m={m} timeStr={timeStr} out={out} status={status} entities={entities} documentUrls={documentUrls} documentSources={documentSources} />
+    </MessageBubbleSurface>
   );
 }

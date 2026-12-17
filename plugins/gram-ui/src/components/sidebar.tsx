@@ -16,7 +16,7 @@ import { dialogStoryInfo } from './stories-utils.js';
 import { ConnectionIndicator } from './connection-indicator.js';
 import { ActionMenu } from './action-menu.js';
 import { ensureEmojiStickers } from './emoji-store.js';
-import { dialogFilterLabel, filterDialogsForFolder } from '../utils.js';
+import { dialogFilterLabel, filterDialogsForFolder, getPeerName } from '../utils.js';
 import type { AppState, Dialog, DialogFilterInfo, PeerInfo } from '../types.js';
 import type { Dispatch } from '../state.js';
 
@@ -29,7 +29,15 @@ function ArchiveIcon() {
   );
 }
 
-function ArchiveRow({ collapsed, unread, title, onClick }: { collapsed: boolean; unread: number; title: string; onClick: () => void }) {
+function ArchivePullArrowIcon() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <path d="M6 2.4v4.4M3.5 5.2L6 7.7l2.5-2.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+function ArchiveRow({ collapsed, unread, title, subtitle, onClick }: { collapsed: boolean; unread: number; title: string; subtitle: string; onClick: () => void }) {
   return (
     <ListItem
       className="ArchiveItem"
@@ -44,6 +52,7 @@ function ArchiveRow({ collapsed, unread, title, onClick }: { collapsed: boolean;
       after={!collapsed && unread > 0 ? <div class="ArchiveItem__after"><Badge key={unread} count={unread} variant="pill" /></div> : null}
     >
       <span class="Text Text_variant_label"><span class="ArchiveItem__title">{title}</span></span>
+      {subtitle ? <span class="Text Text_variant_desc ArchiveItem__subtitle">{subtitle}</span> : null}
     </ListItem>
   );
 }
@@ -95,9 +104,10 @@ interface ArchivePullState {
   pull: number;
 }
 
-const ARCHIVE_PULL_HEIGHT = 60;
-const ARCHIVE_PULL_THRESHOLD = 60;
-const ARCHIVE_PULL_MAX = 84;
+const ARCHIVE_PULL_ARM = 56;
+const ARCHIVE_PULL_MAX = 76;
+const ARCHIVE_PULL_ROW = 72;
+const ARCHIVE_MORPH_MS = 170;
 
 function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { state: AppState; dispatch: Dispatch; storyVideoStreamUrl?: (media: any, key: string, candidateIndex?: number) => string | null; sendStory?: (file: File) => Promise<void> }) {
   const collapsed = state.sidebarCollapsed;
@@ -119,6 +129,8 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
   const pullSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pullSuppressedRef = useRef(false);
   const pullContextRef = useRef<{ enabled: boolean; dispatch: Dispatch }>({ enabled: false, dispatch });
+  const archiveRevealedRef = useRef(false);
+  const archiveMorphTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelLongPress = useCallback(() => {
     if (longPressTimerRef.current) {
@@ -150,6 +162,13 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
     }
   };
 
+  const clearArchiveMorphTimer = () => {
+    if (archiveMorphTimerRef.current) {
+      clearTimeout(archiveMorphTimerRef.current);
+      archiveMorphTimerRef.current = null;
+    }
+  };
+
   const setArchiveRevealVisible = (visible: boolean) => {
     const reveal = archiveRevealRef.current;
     if (!reveal) return;
@@ -158,8 +177,15 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
   };
 
   const resetArchiveReveal = () => {
+    clearArchiveMorphTimer();
+    archiveRevealedRef.current = false;
     const reveal = archiveRevealRef.current;
     if (!reveal) return;
+    reveal.classList.remove(
+      'tgui-dialog-list-reveal_armed',
+      'tgui-dialog-list-reveal_morph',
+      'tgui-dialog-list-reveal_row',
+    );
     reveal.style.transition = 'none';
     reveal.style.height = '0px';
     setArchiveRevealVisible(false);
@@ -181,10 +207,35 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
     resetArchiveReveal();
   };
 
+  const collapseArchiveRow = () => {
+    if (!archiveRevealedRef.current) return;
+    archiveRevealedRef.current = false;
+    clearArchiveMorphTimer();
+    const reveal = archiveRevealRef.current;
+    if (!reveal) return;
+    clearPullResetTimer();
+    reveal.classList.remove(
+      'tgui-dialog-list-reveal_armed',
+      'tgui-dialog-list-reveal_morph',
+      'tgui-dialog-list-reveal_row',
+    );
+    reveal.style.transition = '';
+    reveal.style.height = '0px';
+    pullResetTimerRef.current = setTimeout(() => {
+      pullResetTimerRef.current = null;
+      const el = archiveRevealRef.current;
+      if (!el) return;
+      el.classList.remove('tgui-dialog-list-reveal_visible');
+      el.setAttribute('aria-hidden', 'true');
+      el.style.transition = '';
+    }, 210);
+  };
+
   const snapBackArchiveReveal = () => {
     const reveal = archiveRevealRef.current;
     if (!reveal) return;
     clearPullResetTimer();
+    reveal.classList.remove('tgui-dialog-list-reveal_armed', 'tgui-dialog-list-reveal_morph', 'tgui-dialog-list-reveal_row');
     reveal.style.transition = '';
     void reveal.offsetHeight;
     reveal.style.height = '0px';
@@ -198,8 +249,35 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
     }, 210);
   };
 
+  const revealArchiveRow = () => {
+    const reveal = archiveRevealRef.current;
+    if (!reveal) return;
+    clearPullResetTimer();
+    clearArchiveMorphTimer();
+    archiveRevealedRef.current = true;
+    reveal.classList.remove('tgui-dialog-list-reveal_armed');
+    reveal.classList.add('tgui-dialog-list-reveal_morph');
+    reveal.classList.add('tgui-dialog-list-reveal_visible');
+    reveal.setAttribute('aria-hidden', 'false');
+    const currentHeight = reveal.getBoundingClientRect?.().height || parseFloat(reveal.style.height) || 0;
+    reveal.style.transition = currentHeight < ARCHIVE_PULL_ROW ? 'none' : '';
+    reveal.style.height = `${ARCHIVE_PULL_ROW}px`;
+    if (currentHeight < ARCHIVE_PULL_ROW) {
+      void reveal.offsetHeight;
+      reveal.style.transition = '';
+    }
+    archiveMorphTimerRef.current = setTimeout(() => {
+      archiveMorphTimerRef.current = null;
+      const el = archiveRevealRef.current;
+      if (!el) return;
+      el.classList.remove('tgui-dialog-list-reveal_morph');
+      el.classList.add('tgui-dialog-list-reveal_row');
+    }, ARCHIVE_MORPH_MS);
+  };
+
   const beginArchivePull = (kind: 'pointer' | 'touch', startX: number, startY: number, pointerId?: number, touchId?: number): boolean => {
     if (pullGestureRef.current) return false;
+    if (archiveRevealedRef.current) return false;
     const scroller = listScrollerRef.current;
     if (!pullContextRef.current.enabled || !scroller || scroller.scrollTop > 0.5) return false;
     clearPullSuppressTimer();
@@ -230,16 +308,20 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
       }
       g.active = true;
       clearPullResetTimer();
+      clearArchiveMorphTimer();
       cancelLongPress();
       listWrapRef.current?.classList.add('tgui-dialog-list-wrap_pulling');
       setArchiveRevealVisible(true);
     }
-    const pull = dy <= 0 ? 0 : dy <= ARCHIVE_PULL_HEIGHT ? dy : ARCHIVE_PULL_HEIGHT + (dy - ARCHIVE_PULL_HEIGHT) * 0.35;
+    const pull = dy <= 0 ? 0 : dy <= ARCHIVE_PULL_ARM ? dy : ARCHIVE_PULL_ARM + (dy - ARCHIVE_PULL_ARM) * 0.35;
     g.pull = Math.min(ARCHIVE_PULL_MAX, Math.max(0, pull));
     const reveal = archiveRevealRef.current;
     if (reveal) {
       reveal.style.transition = 'none';
       reveal.style.height = `${g.pull}px`;
+      const armed = g.pull >= ARCHIVE_PULL_ARM;
+      reveal.classList.toggle('tgui-dialog-list-reveal_armed', armed);
+      reveal.classList.remove('tgui-dialog-list-reveal_morph', 'tgui-dialog-list-reveal_row');
     }
     try { ev.preventDefault?.(); } catch {}
     return true;
@@ -253,7 +335,7 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
     listWrapRef.current?.classList.remove('tgui-dialog-list-wrap_pulling');
     if (cancel) g.cancelled = true;
     const wasActive = g.active && !g.cancelled;
-    const shouldOpen = fire && wasActive && g.pull >= ARCHIVE_PULL_THRESHOLD;
+    const shouldReveal = fire && wasActive && g.pull >= ARCHIVE_PULL_ARM;
     if (wasActive) {
       pullSuppressedRef.current = true;
       clearPullSuppressTimer();
@@ -262,22 +344,24 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
         pullSuppressedRef.current = false;
       }, 350);
     }
-    if (shouldOpen) {
-      clearPullResetTimer();
-      const reveal = archiveRevealRef.current;
-      if (reveal) {
-        reveal.style.transition = 'none';
-        reveal.style.height = `${ARCHIVE_PULL_HEIGHT}px`;
-      }
-      pullContextRef.current.dispatch({ type: 'SET_ARCHIVE_OPEN', open: true });
+    if (shouldReveal) {
+      revealArchiveRow();
     } else if (g.active) {
       snapBackArchiveReveal();
     }
-    return shouldOpen;
+    return shouldReveal;
+  };
+
+  const onMainListScroll = (e: Event) => {
+    const target = (e.currentTarget || e.target) as HTMLElement | null;
+    if (!target || target.scrollTop <= 1) return;
+    collapseArchiveRow();
   };
 
   const onListClickCapture = (e: MouseEvent) => {
     if (!pullSuppressedRef.current) return;
+    const target = e.target as HTMLElement | null;
+    if (archiveRevealedRef.current && target?.closest?.('.ArchiveItem')) return;
     pullSuppressedRef.current = false;
     clearPullSuppressTimer();
     e.preventDefault();
@@ -516,6 +600,7 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
     ? Math.max(0, Number(state.archiveFolder.unreadCount) || 0)
     : archivedDialogs.reduce((sum, d) => sum + Math.max(0, Number(d.unreadCount) || 0), 0);
   const archiveTitle = state.archiveFolder?.title || t(S.ARCHIVE_TITLE);
+  const archiveSubtitle = archivedDialogs.map(d => getPeerName(d.peer, state.selfUserId)).filter(Boolean).join(', ');
   const showArchiveRow = !!state.archiveFolder || archivedDialogs.length > 0;
   const canPullArchive = !state.archiveOpen && selectedFolderId === 0 && showArchiveRow;
   pullContextRef.current = { enabled: canPullArchive, dispatch };
@@ -710,15 +795,26 @@ function SidebarView({ state, dispatch, storyVideoStreamUrl, sendStory }: { stat
                   aria-hidden="true"
                   style="height:0px"
                 >
+                  <div class="tgui-archive-pull" aria-hidden="true">
+                    <span class="tgui-archive-pull__fill" />
+                    <span class="tgui-archive-pull__track" />
+                    <span class="tgui-archive-pull__knob"><ArchivePullArrowIcon /></span>
+                    <span class="tgui-archive-pull__hint tgui-archive-pull__hint_pull">{t(S.ARCHIVE_PULL_HINT)}</span>
+                    <span class="tgui-archive-pull__hint tgui-archive-pull__hint_release">{t(S.ARCHIVE_PULL_RELEASE)}</span>
+                  </div>
                   <ArchiveRow
                     collapsed={collapsed}
                     unread={archiveUnread}
                     title={archiveTitle}
-                    onClick={() => dispatch({ type: 'SET_ARCHIVE_OPEN', open: true })}
+                    subtitle={archiveSubtitle}
+                    onClick={() => {
+                      if (!archiveRevealedRef.current) return;
+                      dispatch({ type: 'SET_ARCHIVE_OPEN', open: true });
+                    }}
                   />
                 </div>
               ) : null}
-              <CustomScrollbar className="tgui-sidebar-list" contentRef={listScrollerRef}>
+              <CustomScrollbar className="tgui-sidebar-list" contentRef={listScrollerRef} onScroll={onMainListScroll}>
                 {visibleDialogs.length === 0
                   ? (selectedFolderId > 0
                     ? <div class="tgui-folder-empty"><Text variant="desc">{t(S.FOLDER_EMPTY)}</Text></div>

@@ -3,6 +3,7 @@ import { useEffect, useRef } from '@ton-ai/atom/hooks';
 import { t, S } from '@ton-ai/gram-lang';
 import { requestPhoto } from './media-source.js';
 import { useNearViewport } from './use-near-viewport.js';
+import { MessageViews } from './message-shell.js';
 function siteColor(site: string): string {
   let hash = 0;
   for (let i = 0; i < site.length; i++) hash = site.charCodeAt(i) + ((hash << 5) - hash);
@@ -24,13 +25,15 @@ function pickPhotoUrl(photo: any): string {
   return '';
 }
 
-export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext }: {
+export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, views, footer }: {
   m: any;
   timeStr: string;
   out: boolean;
   status: 'pending' | 'sent' | 'delivered' | 'read';
   sameSenderPrev?: boolean;
   sameSenderNext?: boolean;
+  views?: number;
+  footer?: any;
 }) {
   const wp = m.media?.webpage;
   const wpState = wp?._;
@@ -163,8 +166,9 @@ export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSen
             </div>
           </div>
         ) : null}
-
+        {footer}
         <div class="link-msg__meta">
+          <MessageViews views={views} />
           <span>{timeStr}</span>
           {out ? (
             <svg class="icon" viewBox="0 0 24 24" width="15" height="11">

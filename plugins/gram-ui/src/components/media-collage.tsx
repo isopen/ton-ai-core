@@ -3,8 +3,8 @@ import { useState, useEffect, useRef, useCallback } from '@ton-ai/atom/hooks';
 import { Image } from '../primitives/image.js';
 import { PhotoLoader } from './photo-loader.js';
 import { VideoPreview } from './video-preview.js';
-import { Checkmark } from './checkmark.js';
 import { MediaCaption } from './media-caption.js';
+import { MessageMeta } from './message-shell.js';
 import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE, mediaFormatFromDocument, mediaFormatFromPhoto, mediaFormatFromUrl, resolveMediaSource } from './emoji-source.js';
 import type { ImageSpec } from '../types.js';
@@ -51,6 +51,7 @@ export function MediaCollage({
   captionDocumentSources,
   onOpenAt,
   out = false,
+  views,
 }: {
   items: MediaCollageItem[];
   timeStr: string;
@@ -62,6 +63,7 @@ export function MediaCollage({
   captionDocumentSources?: Record<number | string, string>;
   onOpenAt?: (index: number) => void;
   out?: boolean;
+  views?: number;
 }) {
   const n = items.length;
   const visible = items.slice(0, MAX_VISIBLE);
@@ -217,15 +219,12 @@ export function MediaCollage({
         );
       })}
       {!caption ? (
-        <div class="MessageBubble__meta MessageBubble__meta_overlay MediaCollage__meta">
-          <span class="MessageBubble__time">{timeStr}</span>
-          {out ? <Checkmark status={status} className="MessageBubble__status" /> : null}
-        </div>
+        <MessageMeta overlay className="MediaCollage__meta" time={timeStr} out={out} status={status} views={views} />
       ) : null}
     </div>
     {caption ? (
       <div class={'MediaCollage__caption' + (out ? ' MediaCollage__caption_out' : '')} style={`max-width:${layout.width}px`}>
-        <MediaCaption text={caption} entities={captionEntities} documentUrls={captionDocumentUrls || {}} documentSources={captionDocumentSources} timeStr={timeStr} out={out} status={status} />
+        <MediaCaption text={caption} entities={captionEntities} documentUrls={captionDocumentUrls || {}} documentSources={captionDocumentSources} timeStr={timeStr} out={out} status={status} views={views} />
       </div>
     ) : null}
   </Fragment>

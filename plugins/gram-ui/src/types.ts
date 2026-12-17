@@ -1,4 +1,6 @@
 import type { LangOption } from '@ton-ai/gram-lang';
+import type { ContentFeatures } from './content-config.js';
+import type { ReactionHoverEffectSetting } from './reaction-effects.js';
 
 export interface PeerInfo {
     type: 'user' | 'chat' | 'channel';
@@ -116,6 +118,9 @@ export interface Message {
     fwdPeer?: PeerInfo | null;
 
     localMedia?: LocalMediaState;
+
+    reactions?: MessageReaction[];
+    views?: number;
 }
 
 export interface LocalMediaItem {
@@ -196,6 +201,8 @@ export interface AppState {
     renderTick: number;
     imageQuality: 'min' | 'medium' | 'max';
     animationsEnabled: boolean;
+    contentFeatures: ContentFeatures;
+    reactionHoverEffect: ReactionHoverEffectSetting;
     mapProvider: 'google' | 'yandex' | 'dgis';
     messageFontSize: number;
     messageFontFractional: boolean;
@@ -222,7 +229,8 @@ export interface AppState {
   avatarSources: Record<string, string>;
   inactiveButtons: Record<string, true>;
   buttonNotice: { messageId: number | string; text: string; version: number; rel?: { x: number; y: number; w: number; h: number } | null } | null;
-  reactions: Record<number, MessageReaction[]>;
+  reactions: Record<number | string, MessageReaction[]>;
+  peerReactionConfigs: Record<string, PeerReactionConfig>;
   peerWallpapers: Record<string, any>;
   accountWallpapers: any[] | null;
   defaultWallpaper: any | null;
@@ -232,6 +240,16 @@ export interface MessageReaction {
   emoji: string;
   count: number;
   chosen: boolean;
+  documentId?: string;
+  paid?: boolean;
+  chosenOrder?: number;
+}
+
+export interface PeerReactionConfig {
+  enabled: boolean;
+  allowedEmojis?: string[];
+  allowedCustomEmojis?: string[];
+  allowCustom?: boolean;
 }
 
 export interface ImageSource {
@@ -317,6 +335,8 @@ export type UIAction =
     | { type: 'SET_PLUGIN_SKILLS'; skills: Array<{ id: string; label: string }> }
     | { type: 'SET_IMAGE_QUALITY'; quality: 'min' | 'medium' | 'max' }
     | { type: 'SET_ANIMATIONS_ENABLED'; v: boolean }
+    | { type: 'SET_CONTENT_FEATURES'; features: Partial<ContentFeatures> }
+    | { type: 'SET_REACTION_HOVER_EFFECT'; effect: ReactionHoverEffectSetting }
     | { type: 'SET_MAP_PROVIDER'; provider: 'google' | 'yandex' | 'dgis' }
     | { type: 'SET_MESSAGE_FONT_SIZE'; size: number }
     | { type: 'SET_MESSAGE_FONT_FRACTIONAL'; v: boolean }
@@ -337,11 +357,13 @@ export type UIAction =
     | { type: 'CLEAR_BUTTON_NOTICE' }
     | { type: 'UPDATE_MESSAGE_DOCUMENT_THUMB'; messageId: number | string; thumbType: string; url: string }
     | { type: 'UPDATE_MESSAGE_DOCUMENT_SOURCE'; messageId: number | string; cacheSource: string }
-    | { type: 'SET_MESSAGE_REACTIONS'; messageId: number; reactions: MessageReaction[] }
+    | { type: 'SET_MESSAGE_REACTIONS'; messageId: number | string; reactions: MessageReaction[]; peerKey?: string }
+    | { type: 'SET_PEER_REACTION_CONFIG'; peerKey: string; config: PeerReactionConfig }
+    | { type: 'SET_PEER_REACTION_CONFIGS'; configs: Record<string, PeerReactionConfig> }
     | { type: 'SET_PEER_WALLPAPER'; peerKey: string; wallpaper: any }
     | { type: 'SET_ACCOUNT_WALLPAPERS'; wallpapers: any[] }
     | { type: 'SET_DEFAULT_WALLPAPER'; wallpaper: any | null }
-    | { type: 'TOGGLE_REACTION'; messageId: number; emoji: string }
+    | { type: 'TOGGLE_REACTION'; messageId: number | string; emoji: string }
     | { type: 'CLEAR_EMPTY_CHAT_DOCUMENT' }
     | { type: 'CLEAR_EMOJI_DOCUMENTS'; keys?: string[] }
     | { type: 'LOGOUT' };

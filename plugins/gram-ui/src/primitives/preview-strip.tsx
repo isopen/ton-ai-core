@@ -12,6 +12,7 @@ export interface PreviewStripHandle {
 export interface PreviewStripProps {
   as?: 'div' | 'nav' | 'ul';
   className?: string;
+  orientation?: 'horizontal' | 'vertical';
   ariaLabel?: string;
   tabIndex?: number;
   scrollbar?: boolean;
@@ -33,8 +34,8 @@ export function PreviewStrip(props: PreviewStripProps) {
   const propsRef = useRef<PreviewStripProps>(props);
   propsRef.current = props;
   const tagRef = useRef<HTMLElement | null>(null);
-  const dragRef = useRef<{ scroller: HTMLElement; startX: number; startLeft: number; moved: boolean; pointerId: number | undefined } | null>(null);
-  const animRef = useRef<{ scroller: HTMLElement; raf: number } | null>(null);
+  const dragRef = useRef<{ scroller: HTMLElement; vertical: boolean; startPos: number; startOffset: number; moved: boolean; pointerId: number | undefined } | null>(null);
+  const animRef = useRef<{ scroller: HTMLElement; raf: number; vertical: boolean } | null>(null);
   const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressClickRef = useRef(false);
   const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -45,6 +46,15 @@ export function PreviewStrip(props: PreviewStripProps) {
     const el = tagRef.current;
     if (!el) return null;
     return propsRef.current.scrollbar ? (el.parentElement as HTMLElement | null) : el;
+  };
+
+  const isVertical = () => propsRef.current.orientation === 'vertical';
+  const scrollExtent = (scroller: HTMLElement, vertical: boolean) => vertical ? scroller.scrollHeight : scroller.scrollWidth;
+  const viewExtent = (scroller: HTMLElement, vertical: boolean) => vertical ? scroller.clientHeight : scroller.clientWidth;
+  const scrollOffset = (scroller: HTMLElement, vertical: boolean) => vertical ? scroller.scrollTop : scroller.scrollLeft;
+  const applyScrollOffset = (scroller: HTMLElement, vertical: boolean, value: number): void => {
+    if (vertical) scroller.scrollTop = value;
+    else scroller.scrollLeft = value;
   };
 
   const stopAnimation = () => {
@@ -69,26 +79,27 @@ export function PreviewStrip(props: PreviewStripProps) {
     const scroller = getScroller();
     if (!scroller) return;
     stopAnimation();
-    const from = scroller.scrollLeft;
+    const vertical = isVertical();
+    const from = scrollOffset(scroller, vertical);
     if (Math.abs(target - from) < 1) return;
     if (typeof requestAnimationFrame !== 'function') {
-      scroller.scrollLeft = target;
+      applyScrollOffset(scroller, vertical, target);
       notifyScroll();
       return;
     }
     const duration = 400;
     const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const anim: { scroller: HTMLElement; raf: number } = { scroller, raf: 0 };
+    const anim: { scroller: HTMLElement; raf: number; vertical: boolean } = { scroller, raf: 0, vertical };
     animRef.current = anim;
     const step = (now: number) => {
       if (animRef.current !== anim) return;
       const progress = Math.min(1, Math.max(0, (now - start) / duration));
-      scroller.scrollLeft = from + (target - from) * progress;
+      applyScrollOffset(scroller, vertical, from + (target - from) * progress);
       notifyScroll();
       if (progress < 1) {
         anim.raf = requestAnimationFrame(step);
       } else {
-        scroller.scrollLeft = target;
+        applyScrollOffset(scroller, vertical, target);
         animRef.current = null;
       }
     };
@@ -98,17 +109,19 @@ export function PreviewStrip(props: PreviewStripProps) {
   const scrollToChild = (child: HTMLElement | null, options: { center?: boolean; animate?: boolean } = {}) => {
     const scroller = getScroller();
     if (!scroller || !child) return;
+    const vertical = isVertical();
     const sr = scroller.getBoundingClientRect();
     const cr = child.getBoundingClientRect();
-    if (sr.width <= 0 || cr.width <= 0) return;
-    const max = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+    if ((vertical ? sr.height : sr.width) <= 0 || (vertical ? cr.height : cr.width) <= 0) return;
+    const max = Math.max(0, scrollExtent(scroller, vertical) - viewExtent(scroller, vertical));
+    const current = scrollOffset(scroller, vertical);
     const target = options.center !== false
-      ? scroller.scrollLeft + ((cr.left + cr.width / 2) - (sr.left + sr.width / 2))
-      : scroller.scrollLeft + (cr.left - sr.left);
+      ? current + ((vertical ? (cr.top + cr.height / 2) - (sr.top + sr.height / 2) : (cr.left + cr.width / 2) - (sr.left + sr.width / 2)))
+      : current + ((vertical ? cr.top : cr.left) - (vertical ? sr.top : sr.left));
     const clamped = Math.max(0, Math.min(max, target));
     if (options.animate === false) {
       stopAnimation();
-      scroller.scrollLeft = clamped;
+      applyScrollOffset(scroller, vertical, clamped);
       notifyScroll();
       return;
     }
@@ -119,7 +132,7 @@ export function PreviewStrip(props: PreviewStripProps) {
     stopAnimation();
     clearWheelTimer();
     const scroller = getScroller();
-    if (scroller) scroller.scrollLeft = 0;
+    if (scroller) applyScrollOffset(scroller, isVertical(), 0);
     notifyScroll();
   };
 
@@ -143,10 +156,12 @@ export function PreviewStrip(props: PreviewStripProps) {
     stopAnimation();
     clearWheelTimer();
     propsRef.current.onInteract?.(scroller);
+    const vertical = isVertical();
     dragRef.current = {
       scroller,
-      startX: e.clientX || 0,
-      startLeft: scroller.scrollLeft,
+      vertical,
+      startPos: (vertical ? e.clientY : e.clientX) || 0,
+      startOffset: scrollOffset(scroller, vertical),
       moved: false,
       pointerId: e.pointerId,
     };
@@ -157,18 +172,19 @@ export function PreviewStrip(props: PreviewStripProps) {
     if (propsRef.current.wheel === false) return;
     const scroller = getScroller();
     if (!scroller) return;
-    if (scroller.scrollWidth <= scroller.clientWidth) return;
+    const vertical = isVertical();
+    if (scrollExtent(scroller, vertical) <= viewExtent(scroller, vertical)) return;
     const dx = Number(e.deltaX) || 0;
     const dy = Number(e.deltaY) || 0;
     const raw = Math.abs(dx) > Math.abs(dy) ? dx : dy;
     if (!raw) return;
-    const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? scroller.clientWidth : 1;
+    const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? viewExtent(scroller, vertical) : 1;
     e.preventDefault();
     stopAnimation();
     clearWheelTimer();
     propsRef.current.onInteract?.(scroller);
-    const max = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-    scroller.scrollLeft = Math.max(0, Math.min(max, scroller.scrollLeft + raw * unit));
+    const max = Math.max(0, scrollExtent(scroller, vertical) - viewExtent(scroller, vertical));
+    applyScrollOffset(scroller, vertical, Math.max(0, Math.min(max, scrollOffset(scroller, vertical) + raw * unit)));
     notifyScroll();
     propsRef.current.onFocus?.(scroller);
     if (typeof propsRef.current.onCenter === 'function') {
@@ -195,11 +211,11 @@ export function PreviewStrip(props: PreviewStripProps) {
     const onMove = (e: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag || e.pointerId !== drag.pointerId) return;
-      const dx = (e.clientX || 0) - drag.startX;
-      if (Math.abs(dx) > 4) drag.moved = true;
+      const delta = ((drag.vertical ? e.clientY : e.clientX) || 0) - drag.startPos;
+      if (Math.abs(delta) > 4) drag.moved = true;
       const scroller = getScroller();
       if (!scroller) return;
-      scroller.scrollLeft = drag.startLeft - dx;
+      applyScrollOffset(scroller, drag.vertical, drag.startOffset - delta);
       notifyScroll();
       propsRef.current.onFocus?.(scroller);
     };

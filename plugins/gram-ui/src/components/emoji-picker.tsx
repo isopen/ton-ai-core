@@ -12,6 +12,7 @@ import { MediaSourceBadge } from './media-source-badge.js';
 import { mediaFormatFromDocument, resolveEmojiFormat, resolveEmojiSource, resolveKeyedSource, resolveMediaSource } from './emoji-source.js';
 import { EmojiPickerSettings } from './emoji-picker-settings.js';
 import { STATIC_SKIN_TONE_BASES, getSupportedStaticCategories } from './static-emoji.js';
+import { POPULAR_REACTION_EMOJIS, QUICK_REACTION_EMOJIS } from '../reaction-constants.js';
 import { beginHeavyAnimation } from '../utils/heavy-animation.js';
 import { clampMessageFontSize, readMessageFontSize, MESSAGE_FONT_DEFAULT, messageFontPx } from '../utils.js';
 import { PreviewStrip, type PreviewStripHandle } from '../primitives/preview-strip.js';
@@ -24,7 +25,6 @@ const pickerLog = getLogger('gram-ui:picker');
 
 const ITEM_SIZE = 40;
 const GAP = 2;
-const PADDING = 8;
 const HEADER_H = 24;
 
 export function pickerCellSize(fontSize?: number): number {
@@ -276,10 +276,10 @@ function CategorySection({ cat, index, mounted, limit, columns, documentUrls, do
     <div class="tgui-emoji-cat" style={`height:${reservedH}px`}>
       <div class="tgui-emoji-cat-header">{cat.name}</div>
       {mounted ? (
-        <div ref={gridRef} class="tgui-emoji-grid" style={`position:relative;grid-template-columns:repeat(auto-fill, ${cell}px)`}>
+        <div ref={gridRef} class="tgui-emoji-grid" style={`position:relative;grid-template-columns:repeat(${columns}, minmax(0, 1fr))`}>
           {cells}
           {hasMore && (
-            <div ref={moreRef} class="tgui-emoji-cat-more" style={`width:${columns * (cell + GAP) - GAP}px`} />
+            <div ref={moreRef} class="tgui-emoji-cat-more" style="width:100%" />
           )}
           <canvas ref={canvasRef} class="tgui-emoji-shared-canvas" style="position:absolute;left:0;top:0;pointer-events:none" />
         </div>
@@ -747,7 +747,10 @@ function PickerIcon({ name }: { name: string }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.4" fill="currentColor" /><circle cx="12" cy="12" r="1.4" fill="currentColor" /><circle cx="19" cy="12" r="1.4" fill="currentColor" /></svg>;
 }
 
-export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, onClose, className = '' }: { dispatch?: Dispatch; documentUrls: Record<string, string>; documentSources?: Record<number | string, string>; onPick?: (emoji: string) => void; onClose?: () => void; className?: string }) {
+export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, onClose, className = '', mode = 'default', recentKey }: { dispatch?: Dispatch; documentUrls: Record<string, string>; documentSources?: Record<number | string, string>; onPick?: (emoji: string, docId?: string) => void; onClose?: () => void; className?: string; mode?: 'default' | 'reaction'; recentKey?: string }) {
+  const reactionMode = mode === 'reaction';
+  const recentStoreKey = recentKey || RECENT_KEY;
+  const inputId = reactionMode ? 'reactionPickerSearch' : 'pickerSearch';
   const cell = pickerCellSize();
   const [tab, setTab] = useState<PickerTab>('emoji');
   const [recent, setRecent] = useState<RecentEmoji[]>([]);
@@ -830,7 +833,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   }, []);
 
   useEffect(() => {
-    void loadPickerRecent(RECENT_KEY, RECENT_MAX).then((list) => {
+    void loadPickerRecent(recentStoreKey, RECENT_MAX).then((list) => {
       if (list.length > 0) {
         recentRef.current = list;
         setRecent(list);
@@ -851,9 +854,9 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
       unsubStickers();
       unsubEmojiSets();
       unsubGifs();
-        savePickerRecent(RECENT_KEY, recentRef.current, RECENT_MAX);
+        savePickerRecent(recentStoreKey, recentRef.current, RECENT_MAX);
     };
-  }, []);
+  }, [recentStoreKey]);
 
   useEffect(() => {
     const onPointer = (e: PointerEvent | MouseEvent) => {
@@ -951,7 +954,9 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
     if (!el) return;
     let raf = 0;
     const measure = () => {
-      const next = Math.max(1, Math.floor((el.clientWidth - 24 - PADDING * 2 + GAP) / (cell + GAP)));
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      const next = Math.max(1, Math.floor((width - 24 + GAP) / (cell + GAP)));
       setColumns((prev) => (prev === next ? prev : next));
     };
     const onResize = () => {
@@ -990,8 +995,8 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   const pushRecent = useCallback((entry: RecentEmoji) => {
     recentRef.current = [entry, ...recentRef.current.filter((x) => entry.d ? x.d !== entry.d : (x.d || x.g !== entry.g))].slice(0, RECENT_MAX);
     setRecent(recentRef.current);
-    savePickerRecent(RECENT_KEY, recentRef.current, RECENT_MAX);
-  }, []);
+    savePickerRecent(recentStoreKey, recentRef.current, RECENT_MAX);
+  }, [recentStoreKey]);
 
   const guardFocusClose = useCallback(() => {
     skipFocusCloseRef.current = true;
@@ -1025,7 +1030,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
 
   const onPickRecent = useCallback((entry: RecentEmoji) => {
     if (onPick) {
-      onPick(entry.g);
+      onPick(entry.g, entry.d || undefined);
       onClose?.();
       return;
     }
@@ -1042,12 +1047,13 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
       pickerLog.warn('[picker] emoji doc without glyph id=' + String(doc?.id ?? ''));
       return;
     }
+    const docId = String(doc?.id ?? '');
     if (onPick) {
-      onPick(glyph);
+      onPick(glyph, docId || undefined);
       onClose?.();
       return;
     }
-    insertEmojiDoc(String(doc?.id ?? ''), glyph);
+    insertEmojiDoc(docId, glyph);
   }, [onPick, onClose, insertEmojiDoc]);
 
   const onPickSticker = useCallback((doc: any, setId?: string, accessHash?: string) => {
@@ -1116,7 +1122,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
     setActiveMood('');
     setEmojiMood(null);
     setSearchFocused(false);
-    const input = document.getElementById('pickerSearch') as HTMLInputElement | null;
+    const input = document.getElementById(inputId) as HTMLInputElement | null;
     input?.blur();
   };
 
@@ -1136,7 +1142,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
     return (
       <div key={s.id}>
         <div class="pack-head section-title--spaced"><b>{pack?.title || s.title || t(S.PICKER_EMOJI)}</b></div>
-        <div class="emoji-grid" style={`grid-template-columns:repeat(auto-fill, ${cell}px)`}>
+        <div class="emoji-grid" style={`grid-template-columns:repeat(${columns}, minmax(0, 1fr))`}>
           {docs.map((d: any) => (
             <EmojiDocCell key={String(d?.id)} docId={String(d?.id ?? '')} glyph={resolveDocGlyph(d, getStickerPack(s.id)) || ''} documentUrls={documentUrls} documentSources={documentSources} doc={d} onPick={() => onPickEmojiDoc(d, getStickerPack(s.id))} />
           ))}
@@ -1417,9 +1423,15 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
       }
     }
   } else {
-    if (recent.length > 0) {
+    if (!reactionMode && recent.length > 0) {
       emojiRows.push({ kind: 'header', key: 'sec-recent', catKey: 'sec-recent', title: t(S.PICKER_RECENT), variant: 'section' });
       emojiRows.push({ kind: 'recent', key: 'recent-row', catKey: 'sec-recent', entries: recent.slice(0, 8) });
+    }
+    if (reactionMode) {
+      emojiRows.push({ kind: 'header', key: 'sec-popular', catKey: 'sec-popular', title: t(S.PICKER_POPULAR), variant: 'section' });
+      chunkIntoRows(POPULAR_REACTION_EMOJIS.map((g) => [g, g] as const), Math.max(1, columns)).forEach((items, i) => {
+        emojiRows.push({ kind: 'glyphs', key: 'sec-popular-r' + i, catKey: 'sec-popular', items });
+      });
     }
     for (const cat of getSupportedStaticCategories()) {
       const catKey = 'sec-' + cat.id;
@@ -1580,31 +1592,47 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
   stickerRowsRef.current = stickerRows;
 
   return (
-    <div ref={rootRef} class={'picker tgui-picker' + (className ? ' ' + className : '')} id="picker">
+    <div ref={rootRef} class={'picker tgui-picker' + (reactionMode ? ' tgui-picker_reaction' : '') + (className ? ' ' + className : '')} id={reactionMode ? 'reaction-picker' : 'picker'}>
       <div class="picker-head">
-        <Tabs
-          label={t(S.PICKER_TABS_LABEL)}
-          variant="underline"
-          className="picker-tabs"
-          tabClassName="ptab"
-          activeClassName="active"
-          active={tab}
-          onSelect={(id) => activate(id as PickerTab)}
-          items={PICKER_TABS}
-        />
-        <div class="picker-search-row">
+        {reactionMode && recent.length > 0 ? (
+          <div class="tgui-reaction-picker__recent" role="group" aria-label={t(S.PICKER_RECENT)}>
+            {recent.slice(0, 8).map((entry, idx) => (
+              <button
+                key={String(entry.d || entry.g) + idx}
+                type="button"
+                class="tgui-reaction-picker__recent-item"
+                title={entry.g}
+                aria-label={entry.g}
+                onClick={() => onPickRecent(entry)}
+              >{entry.g}</button>
+            ))}
+          </div>
+        ) : null}
+        {!reactionMode ? (
+          <Tabs
+            label={t(S.PICKER_TABS_LABEL)}
+            variant="underline"
+            className="picker-tabs"
+            tabClassName="ptab"
+            activeClassName="active"
+            active={tab}
+            onSelect={(id) => activate(id as PickerTab)}
+            items={PICKER_TABS}
+          />
+        ) : null}
+        <div class={'picker-search-row' + (reactionMode ? ' tgui-reaction-picker__search-row' : '')}>
           <div class={'picker-search' + (showMoodStrip ? ' has-mood-strip' : '')}>
             {hasActiveFilter ? (
               <button type="button" class="picker-search-back" aria-label={t(S.PICKER_BACK)} title={t(S.PICKER_BACK)} onClick={resetFilters}>
                 <PickerIcon name="back" />
               </button>
             ) : (
-              <button type="button" class="picker-search-focus" aria-label={searchPlaceholder} title={searchPlaceholder} onClick={() => { const input = document.getElementById('pickerSearch') as HTMLInputElement | null; input?.focus(); }}>
+              <button type="button" class="picker-search-focus" aria-label={searchPlaceholder} title={searchPlaceholder} onClick={() => { const input = document.getElementById(inputId) as HTMLInputElement | null; input?.focus(); }}>
                 <PickerIcon name="search" />
               </button>
             )}
             <input
-              id="pickerSearch"
+              id={inputId}
               type="search"
               aria-label={searchPlaceholder}
               placeholder={searchPlaceholder}
@@ -1626,6 +1654,13 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
           </div>
         </div>
       </div>
+      {reactionMode ? (
+        <div class="tgui-reaction-picker__quick" role="group" aria-label={t(S.MESSAGE_REACTIONS)}>
+          {QUICK_REACTION_EMOJIS.map((glyph) => (
+            <button key={glyph} type="button" class="tgui-reaction-picker__quick-btn" onClick={() => pickGlyph(glyph)}>{glyph}</button>
+          ))}
+        </div>
+      ) : null}
 
       <div class="panel panel-active" data-panel={tab} onPointerDown={onPanelUserInput} onWheel={onPanelUserInput} onKeyDown={onPanelUserInput}>
         {tab === 'emoji' ? (
@@ -1660,7 +1695,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
               }
               if (row.kind === 'glyphs') {
                 return (
-                  <div class="emoji-grid emoji-grid--static" style={`grid-template-columns:repeat(auto-fill, ${cell}px);font-size:${Math.round(cell * 0.6)}px`}>
+                  <div class="emoji-grid emoji-grid--static" style={`grid-template-columns:repeat(${columns}, minmax(0, 1fr));font-size:${Math.round(cell * 0.6)}px`}>
                     {row.items.map(([glyph, name]) => {
                       const shown = applySkinTone(glyph, skinTone);
                       return <button key={glyph} type="button" class="emoji-btn-cell" aria-label={name} onClick={() => onPickEmoji(shown)}>{shown}</button>;
@@ -1671,14 +1706,14 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
               if (row.kind === 'docs') {
                 if (row.placeholder) {
                   return (
-                    <div class="emoji-grid" style={`grid-template-columns:repeat(auto-fill, ${cell}px)`}>
+                    <div class="emoji-grid" style={`grid-template-columns:repeat(${columns}, minmax(0, 1fr))`}>
                       {Array.from({ length: row.placeholder }, (_, i) => <span key={i} class="picker-sk" />)}
                     </div>
                   );
                 }
                 const pack = getStickerPack(row.packId);
                 return (
-                  <div class="emoji-grid" style={`grid-template-columns:repeat(auto-fill, ${cell}px)`}>
+                  <div class="emoji-grid" style={`grid-template-columns:repeat(${columns}, minmax(0, 1fr))`}>
                     {row.docs.map((d: any) => (
                       <EmojiDocCell key={String(d?.id)} docId={String(d?.id ?? '')} glyph={resolveDocGlyph(d, pack) || ''} documentUrls={documentUrls} documentSources={documentSources} doc={d} onPick={() => onPickEmojiDoc(d, pack)} />
                     ))}
@@ -1687,7 +1722,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
               }
               if (row.kind === 'recent') {
                 return (
-                  <div class="recent-row" style={`grid-template-columns:repeat(auto-fill, ${cell}px)`}>
+                  <div class="recent-row" style={`grid-template-columns:repeat(${columns}, minmax(0, 1fr))`}>
                     {row.entries.map((r) => {
                       if (r.d) {
                         return <EmojiDocCell key={'d' + r.d} docId={r.d} glyph={r.g} documentUrls={documentUrls} documentSources={documentSources} doc={findDocById(r.d) || undefined} onPick={() => onPickRecent(r)} />;
@@ -1772,7 +1807,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
             }}
           />
         )}
-        {tab === 'emoji' ? (
+        {tab === 'emoji' && !reactionMode ? (
           <div class="cat-strip">
             <PreviewStrip
               as="nav"
@@ -1800,7 +1835,7 @@ export function EmojiPicker({ dispatch, documentUrls, documentSources, onPick, o
         ) : null}
       </div>
 
-      {tab !== 'gif' ? (
+      {tab !== 'gif' && !reactionMode ? (
         <div class="picker-footer">
           <button type="button" class="icon-btn pack-gear" aria-label={t(S.PICKER_PACK_SETTINGS)} title={t(S.PICKER_PACK_SETTINGS)} onClick={() => setSettingsOpen(true)}>
             <PickerIcon name="gear" />

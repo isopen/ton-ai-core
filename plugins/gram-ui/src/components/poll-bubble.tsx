@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from '@ton-ai/atom/hooks';
 import { t, S, tpl } from '@ton-ai/gram-lang';
 import { getLogger } from '@ton-ai/gram-debug';
 import { EmojiText } from './emoji-text.js';
-import { Checkmark } from './checkmark.js';
+import { MessageMeta, MessageBubbleSurface, type MessageDeliveryStatus } from './message-shell.js';
 import { Radio } from '../primitives/radio.js';
 import { Checkbox } from '../primitives/checkbox.js';
 import { Image } from '../primitives/image.js';
@@ -100,18 +100,30 @@ interface PollAnswerVoters {
   voters: number;
 }
 
-export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, onOpenPhoto, documentUrls, photoSource, documentProgress, documentSources }: {
+export function pollBubbleStyle(m: any): string | undefined {
+  const media = m?.media || {};
+  const attachedPhoto = media.attached_media?.photo || media.photo || null;
+  const attachedDoc = media.attached_media?.document || media.document || null;
+  const docAttrs: any[] = Array.isArray(attachedDoc?.attributes) ? attachedDoc.attributes : [];
+  const attachVideo = !!attachedDoc && (
+    (attachedDoc.mime_type || '').toLowerCase().startsWith('video/')
+    || docAttrs.some((a: any) => a._ === 'documentAttributeVideo' || a._ === 'documentAttributeAnimated')
+  );
+  const attachSpec = attachedPhoto ? buildImageSpec({ media: { photo: attachedPhoto } }) : null;
+  return (attachSpec || attachVideo) ? 'width:fit-content;max-width:320px' : undefined;
+}
+
+export function PollBody({ m, timeStr, out, status, onOpenPhoto, documentUrls, photoSource, documentProgress, documentSources, views }: {
   m: any;
   timeStr: string;
   out: boolean;
-  status: 'pending' | 'sent' | 'delivered' | 'read';
-  sameSenderPrev?: boolean;
-  sameSenderNext?: boolean;
+  status: MessageDeliveryStatus;
   onOpenPhoto?: (image: ImageSpec, index: number) => void;
   documentUrls?: Record<number | string, string>;
   photoSource?: string;
   documentProgress?: Record<number | string, number>;
   documentSources?: Record<number | string, string>;
+  views?: number;
 }) {
   const media = m.media || {};
   const poll = media.poll || {};
@@ -325,11 +337,6 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
     } catch { return false; }
   };
 
-  let cls = 'MessageBubble MessageBubble_poll';
-  cls += out ? ' MessageBubble_out' : ' MessageBubble_in';
-  if (sameSenderPrev) cls += ' MessageBubble_group_prev';
-  if (sameSenderNext) cls += ' MessageBubble_group_next';
-
   const fsA = fullscreenOpt ? answers.find((a: any) => keyOf(a) === fullscreenOpt) : null;
   const fsAm = fsA?.media && fsA.media.document && getMediaType(fsA.media) === 'video' ? fsA.media : null;
   let fsW = 0;
@@ -351,7 +358,7 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
   const fsVm = fsAm ? { id: pollAnswerKey(m, fullscreenOpt || ''), media: fsAm, message: '', entities: [] } : null;
 
   return (
-    <div class={cls} data-zzpicked={Array.from(picked).join(',')} style={(attachSpec || attachVideo) ? 'width:fit-content;max-width:320px' : undefined}>
+    <Fragment>
       <div class="tgui-poll-header">📊 {quiz ? t(S.POLL_QUIZ) : t(S.POLL_TITLE)}{closed ? ' · ' + t(S.POLL_CLOSED) : ''}</div>
       <div class="tgui-poll-question"><EmojiText text={qText} entities={qEnts} documentUrls={documentUrls || {}} documentSources={documentSources} /></div>
       {!multi && !poll.public_voters ? <div class="tgui-poll-sub">{t(S.POLL_ANONYMOUS)}</div> : null}
@@ -518,11 +525,9 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
       {canVote && multi ? (
         <button class="tgui-poll-vote" type="button" disabled={picked.size === 0 || sending} onClick={vote}>{tpl(S.POLL_DONE, { count: picked.size })}</button>
       ) : null}
-      <div class="MessageBubble__meta">
+      <MessageMeta time={timeStr} out={out} status={status} views={views}>
         <span class="tgui-poll-total">{effTotal === 1 ? t(S.POLL_VOTE_ONE) : effTotal > 0 ? tpl(S.POLL_VOTES_MANY, { count: effTotal.toLocaleString('en-US') }) : t(S.POLL_NO_VOTES)}</span>
-        <span class="MessageBubble__time">{timeStr}</span>
-        {out ? <Checkmark status={status} className="MessageBubble__status" /> : null}
-      </div>
+      </MessageMeta>
       {fsVm ? createPortal((
         <div class="tgui-poll-fs" onClick={() => setFullscreenOpt(null)}>
           <div class="tgui-poll-fs_box" style={`width:${fsW}px;max-width:100%`} onClick={(e: any) => e.stopPropagation()}>
@@ -535,6 +540,32 @@ export function PollBubble({ m, timeStr, out, status, sameSenderPrev, sameSender
           </div>
         </div>
       ), typeof document !== 'undefined' ? document.body : null) : null}
-    </div>
+    </Fragment>
+  );
+}
+
+export function PollBubble(props: {
+  m: any;
+  timeStr: string;
+  out: boolean;
+  status: MessageDeliveryStatus;
+  sameSenderPrev?: boolean;
+  sameSenderNext?: boolean;
+  onOpenPhoto?: (image: ImageSpec, index: number) => void;
+  documentUrls?: Record<number | string, string>;
+  photoSource?: string;
+  documentProgress?: Record<number | string, number>;
+  documentSources?: Record<number | string, string>;
+}) {
+  const { m, out, sameSenderPrev, sameSenderNext } = props;
+  return (
+    <MessageBubbleSurface
+      out={out}
+      sameSenderPrev={sameSenderPrev}
+      sameSenderNext={sameSenderNext}
+      bubble={{ base: 'MessageBubble MessageBubble_poll', style: pollBubbleStyle(m) }}
+    >
+      <PollBody {...props} />
+    </MessageBubbleSurface>
   );
 }

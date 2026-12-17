@@ -9,6 +9,7 @@ import { MediaSourceBadge } from './media-source-badge.js';
 import { UNKNOWN_SOURCE, resolveEmojiFormat, resolveEmojiSource, resolveMediaSource } from './emoji-source.js';
 import { ensureEmojiStickers, getEmojiAlt, getEmojiDocId, isEmojiStickersLoaded, matchEmojiRuns, normalizeEmoji, requestEmojiDownload, resolveEntityDocId, subscribeEmojiMap } from './emoji-store.js';
 import { messageFontPx, MESSAGE_FONT_DEFAULT } from '../utils.js';
+import { useEmojiMode, type EmojiMode } from '../content-config.js';
 import { getLogger } from '@ton-ai/gram-debug';
 
 const log = getLogger('gram-ui:emoji-text');
@@ -179,11 +180,15 @@ function scaleWrap(size: number, node: any): any {
 }
 
 export function AnimatedEmoji({ docId, url, alt, size = 56, autoplay = true, loop = true, playKey, showLastFrame, fontScaled = false, source, documentSources }: { docId?: string; url: string; alt?: string; size?: number; autoplay?: boolean; loop?: boolean; playKey?: string; showLastFrame?: boolean; fontScaled?: boolean; source?: string; documentSources?: Record<number | string, string> }) {
+  const emojiMode = useEmojiMode();
   useEffect(() => {
-    if (!url) {
-      requestEmojiDownload(docId, alt, 2);
-    }
-  }, [docId, url, alt]);
+    if (!emojiMode.enabled || !emojiMode.animated || url) return;
+    requestEmojiDownload(docId, alt, 2);
+  }, [docId, url, alt, emojiMode.enabled, emojiMode.animated]);
+  if (!emojiMode.enabled || !emojiMode.animated) {
+    const fallback = alt || (docId ? getEmojiAlt(docId) : '') || '';
+    return fallback ? <span class="tgui-emoji-fallback">{fallback}</span> : null;
+  }
   if (!docId && !url) {
     const stub = <span class="tgui-emoji-inline" style={`display:inline-block;width:${size}px;height:${size}px;vertical-align:-0.06em`} />;
     const marked = <>{stub}<MediaSourceBadge source={UNKNOWN_SOURCE} variant="dot" absolute={true} /></>;
@@ -198,8 +203,12 @@ export function AnimatedEmoji({ docId, url, alt, size = 56, autoplay = true, loo
   return <span style="position:relative;display:inline-block">{inner}<MediaSourceBadge source={effSource} variant="dot" absolute={true} format={effFormat.format || undefined} formatDetail={effFormat.detail || undefined} loading={effFormat.format ? (url ? false : true) : undefined} /></span>;
 }
 
-function appendMappedRuns(segments: EmojiSegment[], value: string): void {
+function appendMappedRuns(segments: EmojiSegment[], value: string, standardEnabled = true): void {
   if (!value) return;
+  if (!standardEnabled) {
+    segments.push({ type: 'text', value });
+    return;
+  }
   let pos = 0;
   for (const r of matchEmojiRuns(value)) {
     if (r.start > pos) segments.push({ type: 'text', value: value.slice(pos, r.start) });
@@ -258,7 +267,7 @@ function scheduleGlyphDoc(alt: string, docId: string): void {
   }, 0);
 }
 
-function buildSegments(text: string, emojiEntities: any[]): EmojiSegment[] {
+function buildSegments(text: string, emojiEntities: any[], standardEnabled = true): EmojiSegment[] {
   const cuts: Array<{ start: number; end: number; docId: string; alt: string }> = [];
   for (const e of emojiEntities) {
     const rawAlt = text.slice(e.offset, e.offset + e.length);
@@ -272,11 +281,11 @@ function buildSegments(text: string, emojiEntities: any[]): EmojiSegment[] {
   let pos = 0;
   for (const c of cuts) {
     if (c.start < pos) continue;
-    if (c.start > pos) appendMappedRuns(segments, text.slice(pos, c.start));
+    if (c.start > pos) appendMappedRuns(segments, text.slice(pos, c.start), standardEnabled);
     segments.push({ type: 'emoji', docId: c.docId, value: c.alt, custom: true });
     pos = c.end;
   }
-  appendMappedRuns(segments, text.slice(pos));
+  appendMappedRuns(segments, text.slice(pos), standardEnabled);
   return segments;
 }
 
@@ -302,30 +311,40 @@ function isEmojiOnlyText(text: string, entities?: any[]): boolean {
 export const EmojiAutoplayContext = createContext<boolean | null>(null);
 
 export function EmojiText({ text, entities, documentUrls, documentSources, inlineSize = INLINE_EMOJI_SIZE, singleLine = false, ctx = 'chat', fontScaled = true }: { text: string; entities?: any[]; documentUrls: Record<number, string>; documentSources?: Record<number | string, string>; inlineSize?: number; singleLine?: boolean; ctx?: 'dialog' | 'chat'; fontScaled?: boolean }) {
+  const emojiMode = useEmojiMode();
+  if (!emojiMode.enabled || !emojiMode.animated || (!emojiMode.standard && !emojiMode.custom)) {
+    return <>{text}</>;
+  }
+  return <EmojiTextInner text={text} entities={entities} documentUrls={documentUrls} documentSources={documentSources} inlineSize={inlineSize} singleLine={singleLine} ctx={ctx} fontScaled={fontScaled} emojiMode={emojiMode} />;
+}
+
+function EmojiTextInner({ text, entities, documentUrls, documentSources, inlineSize = INLINE_EMOJI_SIZE, singleLine = false, ctx = 'chat', fontScaled = true, emojiMode }: { text: string; entities?: any[]; documentUrls: Record<number, string>; documentSources?: Record<number | string, string>; inlineSize?: number; singleLine?: boolean; ctx?: 'dialog' | 'chat'; fontScaled?: boolean; emojiMode: EmojiMode }) {
   const storeSources = useDocSourcesMap();
   const effectiveSources = (documentSources ?? storeSources) as Record<number | string, string> | undefined;
-  const emojiEntities = (entities || [])
+  const emojiEntities = (emojiMode.custom ? (entities || []) : [])
     .map((e: any) => ({ e, off: Number(e?.offset), len: Number(e?.length) }))
     .filter((x: any) => x.e?._ === 'messageEntityCustomEmoji' && Number.isFinite(x.off) && Number.isFinite(x.len) && x.len > 0)
     .sort((a: any, b: any) => a.off - b.off)
     .map((x: any) => ({ ...x.e, offset: x.off, length: x.len }));
   const emojiIdsKey = emojiEntities.map((e: any) => String(e.document_id)).join(',');
 
-  const singleEmoji = getSingleRegularEmoji(text, entities);
+  const singleEmoji = emojiMode.standard ? getSingleRegularEmoji(text, emojiEntities) : undefined;
   const [mapVersion, setMapVersion] = useState(0);
   const [stickersLoaded, setStickersLoaded] = useState(() => isEmojiStickersLoaded());
   const [settledVersion, setSettledVersion] = useState(0);
   const settleTimer = useRef(0);
   const lastEmojiSigRef = useRef('');
-  const hasPotentialEmoji = emojiEntities.length > 0 || matchEmojiRuns(text).length > 0;
+  const hasPotentialEmoji = (emojiMode.custom && emojiEntities.length > 0) || (emojiMode.standard && matchEmojiRuns(text).length > 0);
   useEffect(() => {
     if (!hasPotentialEmoji) return;
-    ensureEmojiStickers();
-    const customIds = new Set(emojiEntities.map((e: any) => String(e.document_id)));
+    if (emojiMode.standard) ensureEmojiStickers();
+    const customIds = emojiMode.custom ? new Set(emojiEntities.map((e: any) => String(e.document_id))) : new Set<string>();
     const runAlts = new Set<string>();
-    for (const r of matchEmojiRuns(text)) runAlts.add(normalizeEmoji(r.emoji));
-    for (const r of matchEmojiRuns(text)) {
-      if (!getEmojiDocId(r.emoji)) requestEmojiDownload(undefined, r.emoji, 1, ctx);
+    if (emojiMode.standard) {
+      for (const r of matchEmojiRuns(text)) runAlts.add(normalizeEmoji(r.emoji));
+      for (const r of matchEmojiRuns(text)) {
+        if (!getEmojiDocId(r.emoji)) requestEmojiDownload(undefined, r.emoji, 1, ctx);
+      }
     }
 
     return subscribeEmojiMap((changed) => {
@@ -341,7 +360,7 @@ export function EmojiText({ text, entities, documentUrls, documentSources, inlin
       lastEmojiSigRef.current = sig;
       setMapVersion((v) => v + 1);
     });
-  }, [emojiIdsKey, hasPotentialEmoji]);
+  }, [emojiIdsKey, hasPotentialEmoji, emojiMode.standard, emojiMode.custom]);
 
   useEffect(() => {
     if (mapVersion === 0 || mapVersion === settledVersion) return;
@@ -359,14 +378,14 @@ export function EmojiText({ text, entities, documentUrls, documentSources, inlin
   }, [mapVersion, settledVersion]);
 
   useEffect(() => {
-    if (!singleEmoji || getEmojiDocId(singleEmoji)) return;
+    if (!emojiMode.standard || !singleEmoji || getEmojiDocId(singleEmoji)) return;
     requestEmojiDownload(undefined, singleEmoji, 1, ctx);
-  }, [singleEmoji]);
+  }, [singleEmoji, emojiMode.standard]);
 
-  const segsKey = text + '\u0001' + emojiIdsKey + '\u0001' + settledVersion;
+  const segsKey = text + '\u0001' + emojiIdsKey + '\u0001' + settledVersion + '\u0001' + (emojiMode.standard ? 's1' : 's0') + (emojiMode.custom ? 'c1' : 'c0');
   const segsRef = useRef<{ key: string; segments: EmojiSegment[] } | null>(null);
   if (!segsRef.current || segsRef.current.key !== segsKey) {
-    segsRef.current = { key: segsKey, segments: buildSegments(text, emojiEntities) };
+    segsRef.current = { key: segsKey, segments: buildSegments(text, emojiEntities, emojiMode.standard) };
   }
   const segments = segsRef.current.segments;
 
@@ -374,7 +393,7 @@ export function EmojiText({ text, entities, documentUrls, documentSources, inlin
     warnEmojiEntitiesDropped(text, entities || []);
   }
 
-  const emojiOnly = isEmojiOnlyText(text, entities);
+  const emojiOnly = isEmojiOnlyText(text, emojiEntities);
   const isDialog = ctx === 'dialog';
 
   const loneEmoji = singleEmoji !== undefined

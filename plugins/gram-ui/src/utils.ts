@@ -554,6 +554,31 @@ export function wallpaperThumbType(doc: any): string | null {
     return types.length > 0 ? types[0] : null;
 }
 
+const wallpaperInlineThumbCache = new WeakMap<object, string>();
+
+export function wallpaperInlineThumb(wallpaper: any): string {
+    const doc = wallpaperPhotoDoc(wallpaper);
+    if (!doc || typeof doc !== 'object') return '';
+    const hit = wallpaperInlineThumbCache.get(doc);
+    if (hit !== undefined) return hit;
+    const thumbs = Array.isArray(doc.thumbs) ? doc.thumbs : [];
+    let found = '';
+    for (const s of thumbs) {
+        if (!s || typeof s !== 'object') continue;
+        found = thumbUrl(s);
+        if (found) break;
+    }
+    if (found) wallpaperInlineThumbCache.set(doc, found);
+    return found;
+}
+
+export function wallpaperThumbUrlKey(wallpaper: any): string {
+    const doc = wallpaperPhotoDoc(wallpaper);
+    if (!doc || doc.id == null) return '';
+    const id = String(doc.id);
+    return id ? 'wallpaper-thumb-' + id : '';
+}
+
 export function wallColorToCss(color: unknown): string {
     if (typeof color !== 'number' || !Number.isFinite(color)) return '';
     const u = color >>> 0;
