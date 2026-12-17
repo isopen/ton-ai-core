@@ -131,6 +131,41 @@ export class HevcPlayback {
         return pushed;
     }
 
+    supportsDirectPresent(): boolean {
+        return !!this.dec && this.dec.supportsPendingView();
+    }
+
+    decodeAhead(): number {
+        const dec = this.dec;
+        if (!dec) return 0;
+        const pending = dec.pendingCount();
+        if (pending < 0) return 0;
+        let pushed = 0;
+        while (pushed < MAX_PUSHES_PER_CALL && dec.pendingCount() < MAX_QUEUE_FRAMES && this.nextSample < this.samples.length) {
+            if (!this.pushSample()) break;
+            pushed += 1;
+        }
+        if (this.nextSample >= this.samples.length && !this.flushed && !this.streaming) {
+            this.flushed = true;
+            dec.flush();
+        }
+        return pushed;
+    }
+
+    presentDue(ms: number, onFrame: (frame: HevcFrame) => void): number {
+        const dec = this.dec;
+        if (!dec) return 0;
+        let shown = 0;
+        while (dec.pendingCount() > 0) {
+            if (dec.pendingPts() > ms) break;
+            const frame = dec.nextView();
+            if (!frame) break;
+            onFrame(frame);
+            shown += 1;
+        }
+        return shown;
+    }
+
     takeDue(ms: number): HevcFrame | null {
         if (!this.queue.length) return null;
         const first = this.queue[0];
@@ -171,13 +206,18 @@ export class HevcPlayback {
         for (const nal of this.parameterSets) dec.pushAnnexB(nal);
     }
 
-    private pushNext(): boolean {
+    private pushSample(): boolean {
         const dec = this.dec;
         if (!dec) return false;
         const sample = this.samples[this.nextSample];
         if (!sample || sample.offset + sample.size > this.byteLength) return false;
         this.nextSample += 1;
         dec.pushLengthPrefixed(this.bytes.subarray(sample.offset, sample.offset + sample.size), sample.ptsMs);
+        return true;
+    }
+
+    private pushNext(): boolean {
+        if (!this.pushSample()) return false;
         this.drain();
         return true;
     }

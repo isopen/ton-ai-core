@@ -10,6 +10,7 @@
     "scripts": {
         "build": "rm -rf dist && tsc && mkdir -p dist/rust && cp -r src/rust/wasm dist/rust/wasm",
         "wasm": "bash src/rust/build.sh",
+        "wasm:threads": "bash src/rust/build-threads.sh",
         "clean": "rm -rf dist"
     },
     "dependencies": {

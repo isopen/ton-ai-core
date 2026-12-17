@@ -1,3 +1,4 @@
+#![cfg_attr(all(target_arch = "wasm32", target_feature = "atomics"), feature(stdarch_wasm_atomic_wait))]
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -334,6 +335,78 @@ pub extern "C" fn hevc_chroma_height(handle: u32) -> u32 {
     with_state(handle, |state| state.chroma_h, 0)
 }
 
+#[no_mangle]
+pub extern "C" fn hevc_pending_count(handle: u32) -> u32 {
+    with_state(handle, |state| state.pending.len() as u32, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn hevc_pending_pts(handle: u32) -> i64 {
+    with_state(handle, |state| state.pending.front().map(|pending| pending.pts).unwrap_or(-1), -1)
+}
+
+#[no_mangle]
+pub extern "C" fn hevc_set_thread_count(count: u32) {
+    codec::decode::set_parallel_threads(count);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn hevc_thread_main(thread_idx: u32) {
+    codec::decode::thread_main(thread_idx);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+const MAX_THREADS: usize = 8;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+const THREAD_STACK_SIZE: usize = 256 * 1024;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+const THREAD_TLS_SLOT: usize = 1024;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[allow(dead_code)]
+#[repr(align(16))]
+struct AlignedStack([u8; THREAD_STACK_SIZE]);
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[allow(dead_code)]
+#[repr(align(16))]
+struct AlignedTls([u8; THREAD_TLS_SLOT]);
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static mut THREAD_STACKS: [AlignedStack; MAX_THREADS] = [const { AlignedStack([0; THREAD_STACK_SIZE]) }; MAX_THREADS];
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static mut THREAD_TLS: [AlignedTls; MAX_THREADS] = [const { AlignedTls([0; THREAD_TLS_SLOT]) }; MAX_THREADS];
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn hevc_thread_max() -> u32 {
+    MAX_THREADS as u32
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn hevc_thread_stack_top(index: u32) -> u32 {
+    let index = index as usize;
+    if index >= MAX_THREADS {
+        return 0;
+    }
+    let base = std::ptr::addr_of!(THREAD_STACKS) as usize;
+    ((base + (index + 1) * THREAD_STACK_SIZE - 16) & !15) as u32
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn hevc_thread_tls_base(index: u32) -> u32 {
+    let index = index as usize;
+    if index >= MAX_THREADS {
+        return 0;
+    }
+    let base = std::ptr::addr_of!(THREAD_TLS) as usize;
+    ((base + index * THREAD_TLS_SLOT + 15) & !15) as u32
+}
+
 fn clamp_u8(v: i32) -> u8 {
     if v < 0 {
         0
@@ -608,6 +681,43 @@ mod tests {
 
     const YUV420_INTER: &[u8] = include_bytes!("../../../tests/fixtures/yuv420_x265_tiny_inter_8b.hevc");
     const INTRA_444: &[u8] = include_bytes!("../../../tests/fixtures/yuv444_x265_intra_8b.hevc");
+    const WPP_720P: &[u8] = include_bytes!("../../../tests/fixtures/yuv420_x265_wpp_720p_8b.hevc");
+
+    fn frame_hash(frame: &Frame) -> (usize, usize, u64) {
+        let (bytes, cw, ch) = frame.yuv420.as_ref().expect("yuv420 frame");
+        let mut hash = 1469598103934665603u64;
+        for &byte in bytes {
+            hash = (hash ^ byte as u64).wrapping_mul(1099511628211);
+        }
+        (*cw as usize, *ch as usize, hash)
+    }
+
+    fn decode_wpp_hashes(threads: u32) -> Vec<(usize, usize, u64)> {
+        codec::decode::set_parallel_threads(threads);
+        let nals = parse_annex_b(WPP_720P);
+        let mut dec = Decoder::new().with_display_order();
+        dec.set_yuv420_output(true);
+        let mut out = Vec::new();
+        for nal in &nals {
+            dec.decode_nal(nal).expect("decode wpp fixture");
+            while let Some(frame) = dec.next_output() {
+                out.push(frame_hash(&frame));
+            }
+        }
+        while let Some(frame) = dec.flush() {
+            out.push(frame_hash(&frame));
+        }
+        codec::decode::set_parallel_threads(1);
+        out
+    }
+
+    #[test]
+    fn parallel_wpp_matches_sequential() {
+        let sequential = decode_wpp_hashes(1);
+        let parallel = decode_wpp_hashes(3);
+        assert_eq!(sequential.len(), 3);
+        assert_eq!(sequential, parallel);
+    }
 
     fn decode_annexb(data: &[u8]) -> (usize, usize, usize) {
         let mut state = State::new();

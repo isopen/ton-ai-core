@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+use std::sync::atomic::AtomicUsize;
 
 use super::cabac::{Cabac, Contexts};
 use super::cabac_tables::ctx;
@@ -160,8 +163,8 @@ struct SliceDecoder<'a> {
     pic: &'a mut Picture,
     refs_l0: &'a [Option<&'a Picture>],
     refs_l1: &'a [Option<&'a Picture>],
-    ref_pocs: [Vec<i32>; 2],
-    ref_is_lt: [Vec<bool>; 2],
+    ref_pocs: [&'a [i32]; 2],
+    ref_is_lt: [&'a [bool]; 2],
     collocated: Option<&'a Picture>,
     collocated_from_l0: bool,
     collocated_ref_idx: u32,
@@ -187,6 +190,7 @@ struct SliceDecoder<'a> {
     tq_bypass_cur: bool,
     mc_ring0: [i32; 512],
     mc_ring1: [i32; 512],
+    scratch: [i32; 5 * 1024],
 }
 
 impl<'a> SliceDecoder<'a> {
@@ -200,8 +204,8 @@ impl<'a> SliceDecoder<'a> {
         pic: &'a mut Picture,
         refs_l0: &'a [Option<&'a Picture>],
         refs_l1: &'a [Option<&'a Picture>],
-        ref_pocs: [Vec<i32>; 2],
-        ref_is_lt: [Vec<bool>; 2],
+        ref_pocs: [&'a [i32]; 2],
+        ref_is_lt: [&'a [bool]; 2],
         collocated: Option<&'a Picture>,
         poc: i32,
         recorded_slice_addr: i32,
@@ -244,6 +248,7 @@ impl<'a> SliceDecoder<'a> {
             tq_bypass_cur: false,
             mc_ring0: [0i32; 512],
             mc_ring1: [0i32; 512],
+            scratch: [0i32; 5 * 1024],
         }
     }
 
@@ -864,7 +869,7 @@ impl<'a> SliceDecoder<'a> {
         }
         let mut diff_count = 0;
         for list in 0..2 {
-            for &p in &self.ref_pocs[list] {
+            for &p in self.ref_pocs[list] {
                 if p > self.poc {
                     diff_count += 1;
                     break;
@@ -889,9 +894,10 @@ impl<'a> SliceDecoder<'a> {
         part_mode: PartMode,
         part_idx: u8,
         single_mcl: bool,
-    ) -> Vec<MvField> {
-        let max_cand = self.sh.max_num_merge_cand as usize;
-        let mut list = Vec::with_capacity(max_cand);
+        out: &mut [MvField; 8],
+    ) -> usize {
+        let max_cand = (self.sh.max_num_merge_cand as usize).min(out.len());
+        let mut count = 0usize;
         let x0i = x0 as i32;
         let y0i = y0 as i32;
         let wi = w as i32;
@@ -912,9 +918,10 @@ impl<'a> SliceDecoder<'a> {
             self.spatial_cand_available(x0, y0, a1.0, a1.1)
         };
         if avail_a1 {
-            list.push(mvf(a1));
-            if list.len() >= max_cand {
-                return list;
+            out[count] = mvf(a1);
+            count += 1;
+            if count >= max_cand {
+                return count;
             }
         }
         let avail_b1 = if (!single_mcl && part_idx_prunes_b1(part_mode, part_idx))
@@ -925,9 +932,10 @@ impl<'a> SliceDecoder<'a> {
             self.spatial_cand_available(x0, y0, b1.0, b1.1)
         };
         if avail_b1 && !(avail_a1 && merge_eq(&mvf(b1), &mvf(a1))) {
-            list.push(mvf(b1));
-            if list.len() >= max_cand {
-                return list;
+            out[count] = mvf(b1);
+            count += 1;
+            if count >= max_cand {
+                return count;
             }
         }
         let avail_b0 = self.spatial_cand_available(x0, y0, b0.0, b0.1)
@@ -935,9 +943,10 @@ impl<'a> SliceDecoder<'a> {
             && !self.same_mer(b0.0, b0.1, x0i, y0i)
             && !(avail_b1 && merge_eq(&mvf(b0), &mvf(b1)));
         if avail_b0 {
-            list.push(mvf(b0));
-            if list.len() >= max_cand {
-                return list;
+            out[count] = mvf(b0);
+            count += 1;
+            if count >= max_cand {
+                return count;
             }
         }
         let avail_a0 = self.spatial_cand_available(x0, y0, a0.0, a0.1)
@@ -945,24 +954,26 @@ impl<'a> SliceDecoder<'a> {
             && !self.same_mer(a0.0, a0.1, x0i, y0i)
             && !(avail_a1 && merge_eq(&mvf(a0), &mvf(a1)));
         if avail_a0 {
-            list.push(mvf(a0));
-            if list.len() >= max_cand {
-                return list;
+            out[count] = mvf(a0);
+            count += 1;
+            if count >= max_cand {
+                return count;
             }
         }
-        if list.len() < 4 {
+        if count < 4 {
             let avail_b2 = self.spatial_cand_available(x0, y0, b2.0, b2.1)
                 && !self.same_mer(b2.0, b2.1, x0i, y0i)
                 && !(avail_a1 && merge_eq(&mvf(b2), &mvf(a1)))
                 && !(avail_b1 && merge_eq(&mvf(b2), &mvf(b1)));
             if avail_b2 {
-                list.push(mvf(b2));
-                if list.len() >= max_cand {
-                    return list;
+                out[count] = mvf(b2);
+            count += 1;
+                if count >= max_cand {
+                    return count;
                 }
             }
         }
-        if self.sh.slice_temporal_mvp_enabled && list.len() < max_cand {
+        if self.sh.slice_temporal_mvp_enabled && count < max_cand {
             let mv_l0 = self.temporal_luma_motion_vector(x0, y0, w, h, 0, 0);
             let mv_l1 = if self.sh.slice_type == 0 {
                 self.temporal_luma_motion_vector(x0, y0, w, h, 0, 1)
@@ -981,13 +992,14 @@ impl<'a> SliceDecoder<'a> {
                     f.ref_idx[1] = 0;
                     f.mv[1] = mv;
                 }
-                list.push(f);
-                if list.len() >= max_cand {
-                    return list;
+                out[count] = f;
+            count += 1;
+                if count >= max_cand {
+                    return count;
                 }
             }
         }
-        let nb_orig = list.len();
+        let nb_orig = count;
         if self.sh.slice_type == 0 && nb_orig > 1 && nb_orig < max_cand {
             const PAIRS: [[usize; 2]; 12] = [
                 [0, 1], [1, 0], [0, 2], [2, 0], [1, 2], [2, 1],
@@ -995,45 +1007,48 @@ impl<'a> SliceDecoder<'a> {
             ];
             let max_comb = (nb_orig * (nb_orig - 1)).min(12);
             for pair in PAIRS.iter().take(max_comb) {
-                if list.len() >= max_cand {
+                if count >= max_cand {
                     break;
                 }
-                let l0 = list[pair[0]];
-                let l1 = list[pair[1]];
+                let l0 = out[pair[0]];
+                let l1 = out[pair[1]];
                 if l0.pred_flag & 1 != 0 && l1.pred_flag & 2 != 0 {
                     let p0 = self.ref_pocs[0].get(l0.ref_idx[0] as usize).copied();
                     let p1 = self.ref_pocs[1].get(l1.ref_idx[1] as usize).copied();
                     if p0 != p1 || l0.mv[0] != l1.mv[1] {
-                        list.push(MvField {
+                        out[count] = MvField {
                             pred_flag: 3,
                             ref_idx: [l0.ref_idx[0], l1.ref_idx[1]],
                             mv: [l0.mv[0], l1.mv[1]],
-                        });
+                        };
+            count += 1;
                     }
                 }
             }
         }
         let mut zero_idx = 0u32;
-        while list.len() < max_cand {
+        while count < max_cand {
             if self.sh.slice_type == 0 {
                 let ref0 = if zero_idx < self.sh.num_ref_idx_l0_active { zero_idx as i8 } else { 0 };
                 let ref1 = if zero_idx < self.sh.num_ref_idx_l1_active { zero_idx as i8 } else { 0 };
-                list.push(MvField {
+                out[count] = MvField {
                     pred_flag: 3,
                     ref_idx: [ref0, ref1],
                     mv: [Mv::default(); 2],
-                });
+                };
+                count += 1;
             } else {
                 let ref0 = if zero_idx < self.sh.num_ref_idx_l0_active { zero_idx as i8 } else { 0 };
-                list.push(MvField {
+                out[count] = MvField {
                     pred_flag: 1,
                     ref_idx: [ref0, -1],
                     mv: [Mv::default(); 2],
-                });
+                };
+                count += 1;
             }
             zero_idx += 1;
         }
-        list
+        count
     }
 
     fn amvp_same_ref_mv(
@@ -1311,8 +1326,9 @@ impl<'a> SliceDecoder<'a> {
             } else {
                 (x0, y0, w, h, part_idx)
             };
-            let cands = self.build_merge_candidates(mx, my, mw, mh, part_mode, minidx, single_mcl);
-            let idx = (merge_idx as usize).min(cands.len().saturating_sub(1));
+            let mut cands = [MvField::default(); 8];
+            let count = self.build_merge_candidates(mx, my, mw, mh, part_mode, minidx, single_mcl, &mut cands);
+            let idx = (merge_idx as usize).min(count.saturating_sub(1));
             field = cands[idx];
             if field.pred_flag == 3 && w + h == 12 {
                 field.pred_flag = 1;
@@ -1710,71 +1726,6 @@ impl<'a> SliceDecoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_residual_block(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        log2_size: u8,
-        block: &mut ResidualBlock,
-        is_intra_luma_4x4: bool,
-    ) {
-        let size = 1usize << log2_size;
-        let bd = if plane == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
-        if plane >= 3 || self.pic.plane_w[plane] == 0 || self.pic.plane_h[plane] == 0 {
-            return;
-        }
-        if block.max_abs == 0 {
-            return;
-        }
-        let pw = self.pic.plane_w[plane];
-        let ph = self.pic.plane_h[plane];
-        if x >= pw || y >= ph {
-            return;
-        }
-        let w = size.min(pw - x);
-        let h = size.min(ph - y);
-        let stride = self.pic.strides[plane];
-        let max = ((1i32 << bd) - 1) as i32;
-        if !block.transform_skip && !block.transquant_bypass && block.max_abs <= 700_000 && (2..=5).contains(&log2_size) {
-            let coeffs = &mut block.coeffs;
-            let dst = &mut self.pic.planes[plane];
-            inverse_transform_add_i32_bounded(
-                coeffs,
-                log2_size,
-                bd,
-                is_intra_luma_4x4,
-                block.nz_cols,
-                block.nz_rows,
-                self.sps.range_ext.extended_precision_processing,
-                dst,
-                stride,
-                x,
-                y,
-                w,
-                h,
-                max,
-            );
-            return;
-        }
-        if !block.transform_skip && !block.transquant_bypass {
-            inverse_transform_i32_bounded(
-                &mut block.coeffs,
-                log2_size,
-                bd,
-                is_intra_luma_4x4,
-                block.nz_cols,
-                block.nz_rows,
-                block.max_abs,
-                self.sps.range_ext.extended_precision_processing,
-            );
-        }
-        let coeffs = &block.coeffs;
-        let dst = &mut self.pic.planes[plane];
-        add_residual_rows(coeffs, dst, stride, x, y, size, w, h, max);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn decode_transform_unit(
         &mut self,
         x0: usize,
@@ -1969,7 +1920,10 @@ impl<'a> SliceDecoder<'a> {
                 } else {
                     ScanOrder::Diag
                 };
-                let mut block = decode_residual_coding(
+                let luma_len = 1usize << (2 * log2_trafo_size as usize);
+                let coeffs = &mut self.scratch[0..luma_len];
+                coeffs.fill(0);
+                let block = decode_residual_coding(
                     &mut self.cabac,
                     &mut self.ctxs,
                     self.sps,
@@ -1981,13 +1935,17 @@ impl<'a> SliceDecoder<'a> {
                     is_intra,
                     luma_mode,
                     tq_bypass,
+                    coeffs,
                 );
-                self.apply_residual_block(
+                apply_residual_block(
+                    &mut self.pic,
+                    self.sps,
                     0,
                     x0,
                     y0,
                     log2_trafo_size,
-                    &mut block,
+                    &block,
+                    coeffs,
                     log2_trafo_size == 2 && is_intra,
                 );
             }
@@ -2014,6 +1972,11 @@ impl<'a> SliceDecoder<'a> {
                     } else {
                         ScanOrder::Diag
                     };
+                    let residual_idx = (c_idx - 1) * nblocks + bi;
+                    let slot = 1 + residual_idx;
+                    let len = 1usize << (2 * block.log2_c as usize);
+                    let coeffs = &mut self.scratch[slot * 1024..slot * 1024 + len];
+                    coeffs.fill(0);
                     let rb = decode_residual_coding(
                         &mut self.cabac,
                         &mut self.ctxs,
@@ -2026,8 +1989,9 @@ impl<'a> SliceDecoder<'a> {
                         is_intra,
                         chroma_mode,
                         tq_bypass,
+                        coeffs,
                     );
-                    residuals[(c_idx - 1) * nblocks + bi] = Some(rb);
+                    residuals[residual_idx] = Some(rb);
                 }
             }
             for c_idx in 1..=2usize {
@@ -2049,13 +2013,20 @@ impl<'a> SliceDecoder<'a> {
                             tq_bypass,
                         );
                     }
-                    if let Some(rb) = residuals[(c_idx - 1) * nblocks + bi].as_mut() {
-                        self.apply_residual_block(
+                    let residual_idx = (c_idx - 1) * nblocks + bi;
+                    if let Some(rb) = residuals[residual_idx] {
+                        let slot = 1 + residual_idx;
+                        let len = 1usize << (2 * block.log2_c as usize);
+                        let coeffs = &mut self.scratch[slot * 1024..slot * 1024 + len];
+                        apply_residual_block(
+                            &mut self.pic,
+                            self.sps,
                             c_idx,
                             block.x_c,
                             block.y_c,
                             block.log2_c,
-                            rb,
+                            &rb,
+                            coeffs,
                             false,
                         );
                     }
@@ -2324,6 +2295,534 @@ fn scale_mv(mv: Mv, td: i32, tb: i32) -> Mv {
 }
 
 #[allow(clippy::too_many_arguments)]
+const MAX_PARALLEL_ROWS: usize = 128;
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+const PARALLEL_SUPPORTED: bool = false;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+const PARALLEL_SUPPORTED: bool = true;
+
+static THREAD_COUNT: AtomicU32 = AtomicU32::new(1);
+static PARALLEL_LOCK: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_parallel_threads(count: u32) {
+    THREAD_COUNT.store(count.max(1), Ordering::Relaxed);
+}
+
+fn parallel_threads() -> usize {
+    if !PARALLEL_SUPPORTED {
+        return 1;
+    }
+    THREAD_COUNT.load(Ordering::Relaxed) as usize
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+struct ParallelJob {
+    sps: *const Sps,
+    pps: *const Pps,
+    sh: *const SliceHeader,
+    rbsp: *const u8,
+    rbsp_len: usize,
+    pic: *mut Picture,
+    refs_l0: *const Option<&'static Picture>,
+    refs_l0_len: usize,
+    refs_l1: *const Option<&'static Picture>,
+    refs_l1_len: usize,
+    ref_pocs: [(*const i32, usize); 2],
+    ref_is_lt: [(*const bool, usize); 2],
+    collocated: *const Picture,
+    poc: i32,
+    recorded_slice_addr: i32,
+    weighted: bool,
+    epb_positions: *const u32,
+    epb_positions_len: usize,
+    w_ctbs: usize,
+    h_ctbs: usize,
+    nthreads: usize,
+    row_offsets: *const usize,
+    snapshots: *mut Contexts,
+    progress: *mut AtomicU32,
+    threads_done: AtomicU32,
+    error: AtomicU32,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static JOB_GEN: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static JOB_PTR: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn wait_u32(atom: &AtomicU32, expected: u32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    unsafe {
+        core::arch::wasm32::memory_atomic_wait32(atom.as_ptr() as *mut i32, expected as i32, 20_000_000);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    {
+        let _ = (atom, expected);
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn notify_u32(atom: &AtomicU32, count: u32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(atom.as_ptr() as *mut i32, count);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    {
+        let _ = (atom, count);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn acquire_parallel_lock() {
+    let mut spins = 0u32;
+    loop {
+        if PARALLEL_LOCK.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return;
+        }
+        spins = spins.wrapping_add(1);
+        if spins > 4000 {
+            wait_u32(&PARALLEL_LOCK, 1);
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn release_parallel_lock() {
+    PARALLEL_LOCK.store(0, Ordering::Release);
+    notify_u32(&PARALLEL_LOCK, 1);
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn wait_for_progress(job: &ParallelJob, row: usize, target: u32) -> Result<(), DecodeError> {
+    let atom = unsafe { &*job.progress.add(row) };
+    let mut misses = 0u32;
+    let mut spins = 0u32;
+    loop {
+        if job.error.load(Ordering::Acquire) != 0 {
+            return Err(DecodeError::InvalidData);
+        }
+        let value = atom.load(Ordering::Acquire);
+        if value >= target {
+            return Ok(());
+        }
+        if spins < 2000 {
+            spins += 1;
+            std::hint::spin_loop();
+            continue;
+        }
+        misses += 1;
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        if misses > 5000 {
+            return Err(DecodeError::InvalidData);
+        }
+        wait_u32(atom, value);
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn store_progress(job: &ParallelJob, row: usize, value: u32) {
+    let atom = unsafe { &*job.progress.add(row) };
+    atom.store(value, Ordering::Release);
+    notify_u32(atom, 1);
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn parallel_row_offsets(sh: &SliceHeader, epb: &[u32], rbsp_len: usize, h_ctbs: usize) -> Result<Vec<usize>, DecodeError> {
+    let header_bytes = sh.header_bytes as usize;
+    let epb_in_header = epb.iter().filter(|&&p| (p as usize) < header_bytes).count();
+    let raw_data_start = header_bytes + epb_in_header;
+    let mut offsets = Vec::with_capacity(h_ctbs);
+    offsets.push(header_bytes);
+    for row in 1..h_ctbs {
+        let nal_offset = *sh.entry_point_offsets.get(row - 1).ok_or(DecodeError::InvalidData)? as usize;
+        let target_raw = raw_data_start.checked_add(nal_offset).ok_or(DecodeError::InvalidData)?;
+        let epb_in_data = epb.iter().filter(|&&p| {
+            let p = p as usize;
+            p >= raw_data_start && p < target_raw
+        }).count();
+        let offset = header_bytes
+            .checked_add(nal_offset)
+            .and_then(|v| v.checked_sub(epb_in_data))
+            .ok_or(DecodeError::InvalidData)?;
+        if offset + 2 > rbsp_len {
+            return Err(DecodeError::InvalidData);
+        }
+        offsets.push(offset);
+    }
+    Ok(offsets)
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn parallel_eligible(sps: &Sps, pps: &Pps, sh: &SliceHeader) -> bool {
+    if !PARALLEL_SUPPORTED || parallel_threads() < 2 {
+        return false;
+    }
+    if !pps.entropy_coding_sync_enabled {
+        return false;
+    }
+    if pps.num_tile_columns.max(1) != 1 || pps.num_tile_rows.max(1) != 1 {
+        return false;
+    }
+    if sh.dependent_slice_segment || !sh.first_slice_segment || sh.segment_address != 0 {
+        return false;
+    }
+    let w_ctbs = sps.pic_width_in_ctbs() as usize;
+    let h_ctbs = sps.pic_height_in_ctbs() as usize;
+    if w_ctbs < 2 || h_ctbs < 2 || h_ctbs > MAX_PARALLEL_ROWS {
+        return false;
+    }
+    sh.entry_point_offsets.len() == h_ctbs - 1
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn decode_parallel_row(job: &ParallelJob, row: usize) -> Result<(), DecodeError> {
+    let sps: &Sps = unsafe { &*job.sps };
+    let pps: &Pps = unsafe { &*job.pps };
+    let sh: &SliceHeader = unsafe { &*job.sh };
+    let rbsp: &[u8] = unsafe { std::slice::from_raw_parts(job.rbsp, job.rbsp_len) };
+    let epb: &[u32] = unsafe { std::slice::from_raw_parts(job.epb_positions, job.epb_positions_len) };
+    let pic: &mut Picture = unsafe { &mut *job.pic };
+    let refs_l0: &[Option<&Picture>] = unsafe { std::slice::from_raw_parts(job.refs_l0, job.refs_l0_len) };
+    let refs_l1: &[Option<&Picture>] = unsafe { std::slice::from_raw_parts(job.refs_l1, job.refs_l1_len) };
+    let ref_pocs = [
+        unsafe { std::slice::from_raw_parts(job.ref_pocs[0].0, job.ref_pocs[0].1) },
+        unsafe { std::slice::from_raw_parts(job.ref_pocs[1].0, job.ref_pocs[1].1) },
+    ];
+    let ref_is_lt = [
+        unsafe { std::slice::from_raw_parts(job.ref_is_lt[0].0, job.ref_is_lt[0].1) },
+        unsafe { std::slice::from_raw_parts(job.ref_is_lt[1].0, job.ref_is_lt[1].1) },
+    ];
+    let collocated = if job.collocated.is_null() {
+        None
+    } else {
+        Some(unsafe { &*job.collocated })
+    };
+    let w_ctbs = job.w_ctbs;
+    if row > 0 {
+        wait_for_progress(job, row - 1, 2u32.min(w_ctbs as u32))?;
+    }
+    let offset = unsafe { *job.row_offsets.add(row) };
+    let cabac = Cabac::new(rbsp, offset).map_err(|_| DecodeError::InvalidData)?;
+    let ctxs = if row == 0 {
+        Contexts::new(sh.slice_type, sh.slice_qp_y, sh.cabac_init)
+    } else {
+        unsafe { (*job.snapshots.add(row - 1)).clone() }
+    };
+    let mut dec = SliceDecoder::new(
+        sps,
+        pps,
+        sh,
+        cabac,
+        ctxs,
+        pic,
+        refs_l0,
+        refs_l1,
+        ref_pocs,
+        ref_is_lt,
+        collocated,
+        job.poc,
+        job.recorded_slice_addr,
+        job.weighted,
+        epb,
+    );
+    let ctb_log2 = sps.ctb_log2_size();
+    let ctb_size = 1usize << ctb_log2;
+    for col in 0..w_ctbs {
+        if job.error.load(Ordering::Acquire) != 0 {
+            return Err(DecodeError::InvalidData);
+        }
+        if row > 0 {
+            let need = ((col + 2).min(w_ctbs)) as u32;
+            wait_for_progress(job, row - 1, need)?;
+        }
+        let rs = row * w_ctbs + col;
+        let x0 = col * ctb_size;
+        let y0 = row * ctb_size;
+        dec.pic.slice_addr[rs] = dec.recorded_slice_addr;
+        dec.pic.deblock_disabled[rs] = dec.sh.deblocking_disabled;
+        dec.pic.deblock_beta[rs] = (dec.sh.beta_offset_div2 * 2) as i8;
+        dec.pic.deblock_tc[rs] = (dec.sh.tc_offset_div2 * 2) as i8;
+        dec.pic.filter_slice_edges[rs] = dec.sh.loop_filter_across_slices;
+        let tile_id = dec.pic.tile_id[rs];
+        let left_avail = col > 0
+            && dec.pic.slice_addr[rs - 1] == dec.recorded_slice_addr
+            && dec.pic.tile_id[rs - 1] == tile_id;
+        let up_avail = row > 0
+            && dec.pic.slice_addr[rs - w_ctbs] == dec.recorded_slice_addr
+            && dec.pic.tile_id[rs - w_ctbs] == tile_id;
+        let left_sao = if left_avail { Some(dec.pic.sao_params[rs - 1].clone()) } else { None };
+        let up_sao = if up_avail { Some(dec.pic.sao_params[rs - w_ctbs].clone()) } else { None };
+        let sao = decode_sao_param(
+            &mut dec.cabac,
+            &mut dec.ctxs,
+            sps,
+            pps,
+            sh,
+            left_avail,
+            up_avail,
+            left_sao.as_ref(),
+            up_sao.as_ref(),
+        );
+        dec.pic.sao_params[rs] = sao;
+        let more = dec.decode_coding_quadtree(x0, y0, ctb_log2, 0)?;
+        if col == 1 && row + 1 < job.h_ctbs {
+            unsafe {
+                *job.snapshots.add(row) = dec.ctxs.clone();
+            }
+        }
+        store_progress(job, row, (col + 1) as u32);
+        if !more {
+            if row + 1 == job.h_ctbs {
+                break;
+            }
+            return Err(DecodeError::InvalidData);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+fn run_parallel_rows(job: &ParallelJob, thread_idx: usize) -> Result<(), DecodeError> {
+    let nthreads = job.nthreads;
+    if nthreads == 0 || thread_idx >= nthreads {
+        return Ok(());
+    }
+    let mut row = thread_idx;
+    while row < job.h_ctbs {
+        if job.error.load(Ordering::Acquire) != 0 {
+            return Err(DecodeError::InvalidData);
+        }
+        decode_parallel_row(job, row)?;
+        row += nthreads;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn thread_main(thread_idx: u32) {
+    let mut last_gen = 0u32;
+    loop {
+        loop {
+            let gen = JOB_GEN.load(Ordering::Acquire);
+            if gen != last_gen {
+                last_gen = gen;
+                break;
+            }
+            unsafe {
+                core::arch::wasm32::memory_atomic_wait32(JOB_GEN.as_ptr() as *mut i32, gen as i32, 10_000_000);
+            }
+        }
+        let job_ptr = JOB_PTR.load(Ordering::Acquire);
+        if job_ptr == 0 {
+            continue;
+        }
+        let job = unsafe { &*(job_ptr as *const ParallelJob) };
+        if run_parallel_rows(job, thread_idx as usize).is_err() {
+            job.error.store(1, Ordering::Release);
+        }
+        job.threads_done.fetch_add(1, Ordering::AcqRel);
+        notify_u32(&job.threads_done, 1);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn dispatch_parallel(job: &ParallelJob) -> Result<(), DecodeError> {
+    let helpers = job.nthreads.saturating_sub(1);
+    let ptr = job as *const ParallelJob as usize;
+    JOB_PTR.store(ptr, Ordering::Release);
+    JOB_GEN.fetch_add(1, Ordering::AcqRel);
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(JOB_GEN.as_ptr() as *mut i32, helpers as u32);
+    }
+    let main_result = run_parallel_rows(job, 0);
+    if main_result.is_err() {
+        job.error.store(1, Ordering::Release);
+    }
+    loop {
+        let done = job.threads_done.load(Ordering::Acquire) as usize;
+        if done >= helpers {
+            break;
+        }
+        wait_u32(&job.threads_done, done as u32);
+    }
+    if main_result.is_err() || job.error.load(Ordering::Acquire) != 0 {
+        return Err(DecodeError::InvalidData);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_parallel(job: &ParallelJob) -> Result<(), DecodeError> {
+    let nthreads = job.nthreads;
+    let ptr = job as *const ParallelJob as usize;
+    let mut failed = false;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..nthreads)
+            .map(|thread_idx| {
+                scope.spawn(move || {
+                    let job = unsafe { &*(ptr as *const ParallelJob) };
+                    if run_parallel_rows(job, thread_idx).is_err() {
+                        job.error.store(1, Ordering::Release);
+                    }
+                })
+            })
+            .collect();
+        if run_parallel_rows(job, 0).is_err() {
+            job.error.store(1, Ordering::Release);
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                failed = true;
+            }
+        }
+    });
+    if failed || job.error.load(Ordering::Acquire) != 0 {
+        return Err(DecodeError::InvalidData);
+    }
+    Ok(())
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+#[allow(clippy::too_many_arguments)]
+fn decode_slice_segment_parallel(
+    pic: &mut Picture,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+    rbsp: &[u8],
+    refs_l0: &[Option<&Picture>],
+    refs_l1: &[Option<&Picture>],
+    ref_pocs_l0: &[i32],
+    ref_pocs_l1: &[i32],
+    ref_is_lt_l0: &[bool],
+    ref_is_lt_l1: &[bool],
+    collocated: Option<&Picture>,
+    poc: i32,
+    recorded_slice_addr: i32,
+    weighted: bool,
+    epb_positions: &[u32],
+) -> Result<(), DecodeError> {
+    let w_ctbs = sps.pic_width_in_ctbs() as usize;
+    let h_ctbs = sps.pic_height_in_ctbs() as usize;
+    let nthreads = parallel_threads().max(1);
+    let row_offsets = parallel_row_offsets(sh, epb_positions, rbsp.len(), h_ctbs)?;
+    let mut snapshots: Vec<Contexts> = Vec::with_capacity(h_ctbs);
+    for _ in 0..h_ctbs {
+        snapshots.push(Contexts::new(sh.slice_type, sh.slice_qp_y, sh.cabac_init));
+    }
+    let progress: Vec<AtomicU32> = (0..h_ctbs).map(|_| AtomicU32::new(0)).collect();
+    let job = ParallelJob {
+        sps: sps as *const Sps,
+        pps: pps as *const Pps,
+        sh: sh as *const SliceHeader,
+        rbsp: rbsp.as_ptr(),
+        rbsp_len: rbsp.len(),
+        pic: pic as *mut Picture,
+        refs_l0: refs_l0.as_ptr() as *const Option<&'static Picture>,
+        refs_l0_len: refs_l0.len(),
+        refs_l1: refs_l1.as_ptr() as *const Option<&'static Picture>,
+        refs_l1_len: refs_l1.len(),
+        ref_pocs: [
+            (ref_pocs_l0.as_ptr(), ref_pocs_l0.len()),
+            (ref_pocs_l1.as_ptr(), ref_pocs_l1.len()),
+        ],
+        ref_is_lt: [
+            (ref_is_lt_l0.as_ptr(), ref_is_lt_l0.len()),
+            (ref_is_lt_l1.as_ptr(), ref_is_lt_l1.len()),
+        ],
+        collocated: collocated.map_or(std::ptr::null(), |p| p as *const Picture),
+        poc,
+        recorded_slice_addr,
+        weighted,
+        epb_positions: epb_positions.as_ptr(),
+        epb_positions_len: epb_positions.len(),
+        w_ctbs,
+        h_ctbs,
+        nthreads,
+        row_offsets: row_offsets.as_ptr(),
+        snapshots: snapshots.as_mut_ptr(),
+        progress: progress.as_ptr() as *mut AtomicU32,
+        threads_done: AtomicU32::new(0),
+        error: AtomicU32::new(0),
+    };
+    acquire_parallel_lock();
+    let result = dispatch_parallel(&job);
+    release_parallel_lock();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_residual_block(
+    pic: &mut Picture,
+    sps: &Sps,
+    plane: usize,
+    x: usize,
+    y: usize,
+    log2_size: u8,
+    block: &ResidualBlock,
+    coeffs: &mut [i32],
+    is_intra_luma_4x4: bool,
+) {
+        let size = 1usize << log2_size;
+        let bd = if plane == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma } as u32;
+        if plane >= 3 || pic.plane_w[plane] == 0 || pic.plane_h[plane] == 0 {
+            return;
+        }
+        if block.max_abs == 0 {
+            return;
+        }
+        let pw = pic.plane_w[plane];
+        let ph = pic.plane_h[plane];
+        if x >= pw || y >= ph {
+            return;
+        }
+        let w = size.min(pw - x);
+        let h = size.min(ph - y);
+        let stride = pic.strides[plane];
+        let max = ((1i32 << bd) - 1) as i32;
+        if !block.transform_skip && !block.transquant_bypass && block.max_abs <= 700_000 && (2..=5).contains(&log2_size) {
+            let dst = &mut pic.planes[plane];
+            inverse_transform_add_i32_bounded(
+                coeffs,
+                log2_size,
+                bd,
+                is_intra_luma_4x4,
+                block.nz_cols,
+                block.nz_rows,
+                sps.range_ext.extended_precision_processing,
+                dst,
+                stride,
+                x,
+                y,
+                w,
+                h,
+                max,
+            );
+            return;
+        }
+        if !block.transform_skip && !block.transquant_bypass {
+            inverse_transform_i32_bounded(
+                coeffs,
+                log2_size,
+                bd,
+                is_intra_luma_4x4,
+                block.nz_cols,
+                block.nz_rows,
+                block.max_abs,
+                sps.range_ext.extended_precision_processing,
+            );
+        }
+        let dst = &mut pic.planes[plane];
+        add_residual_rows(coeffs, dst, stride, x, y, size, w, h, max);
+    }
+
+
 pub fn decode_slice_segment(
     pic: &mut Picture,
     sps: &Sps,
@@ -2342,10 +2841,31 @@ pub fn decode_slice_segment(
     weighted: bool,
     epb_positions: &[u32],
 ) -> Result<(), DecodeError> {
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    if parallel_eligible(sps, pps, sh) {
+        return decode_slice_segment_parallel(
+            pic,
+            sps,
+            pps,
+            sh,
+            rbsp,
+            refs_l0,
+            refs_l1,
+            ref_pocs_l0,
+            ref_pocs_l1,
+            ref_is_lt_l0,
+            ref_is_lt_l1,
+            collocated,
+            poc,
+            recorded_slice_addr,
+            weighted,
+            epb_positions,
+        );
+    }
     let cabac = Cabac::new(rbsp, sh.header_bytes).map_err(|_| DecodeError::InvalidData)?;
     let ctxs = Contexts::new(sh.slice_type, sh.slice_qp_y, sh.cabac_init);
-    let ref_pocs = [ref_pocs_l0.to_vec(), ref_pocs_l1.to_vec()];
-    let ref_is_lt = [ref_is_lt_l0.to_vec(), ref_is_lt_l1.to_vec()];
+    let ref_pocs = [ref_pocs_l0, ref_pocs_l1];
+    let ref_is_lt = [ref_is_lt_l0, ref_is_lt_l1];
     let mut dec = SliceDecoder::new(
         sps,
         pps,

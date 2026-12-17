@@ -2,6 +2,7 @@ import { HevcPlayback } from '@ton-ai/hevc';
 import type { HevcFrame, HevcOutput } from '@ton-ai/hevc';
 
 export type HevcWorkerPost = (msg: any, transfer?: Transferable[]) => void;
+export type HevcFramePresenter = (frame: HevcFrame) => void;
 
 const PRESENT_MARGIN_MS = 50;
 const TICK_MS = 40;
@@ -20,9 +21,14 @@ export class HevcWorkerCore {
     private streaming = false;
     private output: HevcOutput = 'rgba';
     private lastSeekAt = -Infinity;
+    private presenter: HevcFramePresenter | null = null;
 
     constructor(post: HevcWorkerPost) {
         this.post = post;
+    }
+
+    setPresenter(presenter: HevcFramePresenter | null): void {
+        this.presenter = presenter;
     }
 
     openStream(output: HevcOutput = 'rgba'): void {
@@ -36,6 +42,10 @@ export class HevcWorkerCore {
     open(bytes: Uint8Array, output: HevcOutput = 'rgba'): boolean {
         this.openStream(output);
         this.append(bytes);
+        if (this.playback) {
+            this.playback.endStream();
+            this.pump();
+        }
         return this.playback !== null;
     }
 
@@ -96,6 +106,14 @@ export class HevcWorkerCore {
     }
 
     private pumpPausedSeek(playback: HevcPlayback): void {
+        if (this.presenter && playback.supportsDirectPresent()) {
+            for (let i = 0; i < 4096; i += 1) {
+                const shown = playback.presentDue(this.clock, (frame) => this.postFrame(frame));
+                const pushed = playback.decodeAhead();
+                if (pushed === 0 && shown === 0) break;
+            }
+            return;
+        }
         let best: HevcFrame | null = null;
         for (let i = 0; i < 4096; i += 1) {
             if (playback.queueLength() > 0) {
@@ -146,23 +164,43 @@ export class HevcWorkerCore {
             this.post({ type: 'resync', at: this.clock });
         }
         const deadline = performance.now() + PUMP_BUDGET_MS;
+        const direct = !!this.presenter && playback.supportsDirectPresent();
         for (let i = 0; i < PUMP_MAX_FRAMES; i += 1) {
             if (i > 0 && performance.now() >= deadline) return;
+            if (direct) {
+                const pushed = playback.decodeAhead();
+                let any = false;
+                const limit = this.lastPostedPts < 0 ? this.clock + 1000 : this.clock;
+                const shown = playback.presentDue(limit, (frame) => {
+                    this.postFrame(frame);
+                    any = true;
+                });
+                if (pushed === 0 && shown === 0) return;
+                continue;
+            }
             const pushed = playback.decodeMore();
             let any = false;
-            const dueLimit = this.lastPostedPts < 0 ? this.clock + 1000 : this.clock + PRESENT_MARGIN_MS;
+            const dueLimit = this.lastPostedPts < 0 ? this.clock + 1000 : this.clock + (this.presenter ? 0 : PRESENT_MARGIN_MS);
+            let latest: HevcFrame | null = null;
             for (;;) {
                 const due = playback.takeDue(dueLimit);
                 if (!due) break;
-                this.postFrame(due);
+                if (this.presenter) latest = due;
+                else this.postFrame(due);
                 any = true;
             }
+            if (latest) this.postFrame(latest);
             if (pushed === 0 && !any) return;
         }
     }
 
-    private postFrame(frame: { pts: number; width: number; height: number; yuv?: Uint8Array; rgba?: Uint8Array; chromaWidth?: number; chromaHeight?: number }): void {
+    private postFrame(frame: HevcFrame): void {
         this.lastPostedPts = frame.pts;
+        if (this.presenter) {
+            this.presenter(frame);
+            this.post({ type: 'drawn', pts: frame.pts });
+            return;
+        }
         if (frame.yuv) {
             const buffer = frame.yuv.buffer;
             this.post({ type: 'frame', pts: frame.pts, width: frame.width, height: frame.height, yuv: frame.yuv, chromaWidth: frame.chromaWidth, chromaHeight: frame.chromaHeight }, buffer instanceof ArrayBuffer ? [buffer] : []);

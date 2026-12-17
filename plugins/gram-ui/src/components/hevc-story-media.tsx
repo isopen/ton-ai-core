@@ -1,8 +1,9 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef, useState } from '@ton-ai/atom/hooks';
 import { getLogger } from '@ton-ai/gram-debug';
-import { getHevcWasmBinary } from '@ton-ai/hevc';
+import { getHevcWasmBinary, getHevcWasmModule } from '@ton-ai/hevc';
 import { YuvCanvasRenderer } from './yuv-canvas.js';
+import { getHevcThreadPool } from './hevc-threads.js';
 
 const log = getLogger('gram-ui:stories');
 
@@ -28,6 +29,23 @@ type WorkerFrame = {
   chromaWidth?: number;
   chromaHeight?: number;
 };
+
+type OpenMessage = {
+  type: 'open';
+  wasm: WebAssembly.Module | ArrayBuffer;
+  output: 'yuv' | 'rgba';
+  canvas?: OffscreenCanvas;
+  wasmMemory?: WebAssembly.Memory;
+  stackTop?: number;
+  tlsBase?: number;
+  threads?: number;
+};
+
+type OffscreenCapableCanvas = HTMLCanvasElement & {
+  transferControlToOffscreen?: () => OffscreenCanvas;
+};
+
+const MAX_FALLBACK_FRAMES = 4;
 
 function transferable(buffer: ArrayBufferLike): ArrayBuffer {
   if (buffer instanceof ArrayBuffer) return buffer;
@@ -85,6 +103,7 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
     let renderer: YuvCanvasRenderer | null = null;
     let reportedAt = performance.now();
     let lastDrawnPts = 0;
+    let workerOwnsCanvas = false;
     const FIRST_BATCH_BYTES = 256 * 1024;
     const STREAM_BATCH_BYTES = 1024 * 1024;
 
@@ -92,28 +111,60 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
       .then(async (response) => {
         if (cancelled) return;
         log.info('[stories] hevc stream start ' + url.slice(0, 48));
-        const wasmBytes = getHevcWasmBinary();
-        if (typeof Worker === 'undefined' || !wasmBytes) {
+        const pool = await getHevcThreadPool();
+        if (cancelled) return;
+        const wasmModule = getHevcWasmModule();
+        const wasmBytes = wasmModule ? null : getHevcWasmBinary();
+        const openModule = pool ? pool.module : wasmModule;
+        const openBytes = openModule ? null : wasmBytes;
+        if (typeof Worker === 'undefined' || (!openModule && !openBytes)) {
           log.warn('[stories] hevc worker unavailable');
           cbRef.current.onUnavailable();
           return;
         }
         const worker = new Worker(new URL('./hevc.worker.js', import.meta.url));
         workerRef.current = worker;
-        renderer = canvasRef.current ? YuvCanvasRenderer.create(canvasRef.current) : null;
-        log.info('[stories] hevc render ' + (renderer ? 'webgl-yuv' : '2d-rgba'));
+        const canvas = canvasRef.current;
+        let offscreen: OffscreenCanvas | null = null;
+        if (canvas && typeof OffscreenCanvas !== 'undefined') {
+          const transfer = (canvas as OffscreenCapableCanvas).transferControlToOffscreen;
+          if (typeof transfer === 'function') {
+            try {
+              offscreen = transfer.call(canvas);
+            } catch {
+              offscreen = null;
+            }
+          }
+        }
+        workerOwnsCanvas = offscreen !== null;
+        if (!workerOwnsCanvas) {
+          renderer = canvas ? YuvCanvasRenderer.create(canvas) : null;
+          log.info('[stories] hevc render ' + (renderer ? 'webgl-yuv' : '2d-rgba'));
+        }
         worker.onerror = (event: any) => {
           log.warn('[stories] hevc worker error: ' + String(event?.message || event).slice(0, 160));
         };
         worker.onmessageerror = () => log.warn('[stories] hevc worker message error');
         worker.onmessage = (event: MessageEvent) => {
           const msg = event.data;
-          if (!msg) return;
+          if (!msg || cancelled) return;
           if (msg.type === 'frame') {
             receivedCount += 1;
             if (msg.pts > receivedPts) receivedPts = msg.pts;
             frames.push(msg);
-            while (frames.length > 16) frames.shift();
+            while (frames.length > MAX_FALLBACK_FRAMES) frames.shift();
+          } else if (msg.type === 'render') {
+            log.info('[stories] hevc render ' + msg.mode);
+          } else if (msg.type === 'drawn') {
+            receivedCount += 1;
+            if (msg.pts > receivedPts) receivedPts = msg.pts;
+            lastDrawnPts = msg.pts;
+            drawnCount += 1;
+            if (!drawn && workerOwnsCanvas) {
+              drawn = true;
+              setReadyUrl(url);
+              cbRef.current.onReady();
+            }
           } else if (msg.type === 'resync') {
             log.info('[stories] hevc resync at=' + Math.round(msg.at) + 'ms');
           } else if (msg.type === 'failed') {
@@ -123,7 +174,26 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
             log.info('[stories] hevc worker ready ' + msg.width + 'x' + msg.height + ' dur=' + Math.round(msg.durationMs));
           }
         };
-        worker.postMessage({ type: 'open', wasm: wasmBytes.buffer, output: renderer ? 'yuv' : 'rgba' }, [transferable(wasmBytes.buffer)]);
+        const openTransfer: Transferable[] = [];
+        const openMessage: OpenMessage = {
+          type: 'open',
+          wasm: openModule ?? transferable(openBytes!.buffer),
+          output: renderer ? 'yuv' : 'rgba',
+        };
+        if (!openModule && openBytes) openTransfer.push(transferable(openBytes.buffer));
+        if (offscreen) {
+          openMessage.canvas = offscreen;
+          openTransfer.push(offscreen);
+        }
+        if (pool) {
+          const slot = pool.acquireDecodeSlot();
+          openMessage.wasmMemory = pool.memory;
+          openMessage.stackTop = slot.stackTop;
+          openMessage.tlsBase = slot.tlsBase;
+          openMessage.threads = pool.threads;
+          log.info('[stories] hevc threads=' + pool.threads);
+        }
+        worker.postMessage(openMessage, openTransfer);
         worker.postMessage({ type: 'playing', value: !pausedRef.current });
         const step = () => {
           if (cancelled) return;
@@ -131,26 +201,29 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
             const el = videoRef.current;
             const ms = el ? el.currentTime * 1000 : -1;
             if (el && !el.ended) {
-              if (Math.abs(ms - lastClockSent) >= 30) {
+              const clockStep = workerOwnsCanvas ? 8 : 30;
+              if (Math.abs(ms - lastClockSent) >= clockStep) {
                 lastClockSent = ms;
                 worker.postMessage({ type: 'clock', ms });
               }
-              let best: WorkerFrame | null = null;
-              for (const frame of frames) if (frame.pts <= ms) best = frame;
-              if (!best && !drawn) {
-                for (const frame of frames) if (!best || frame.pts < best.pts) best = frame;
-              }
-              if (best && best.pts !== lastPts) {
-                draw(best, renderer);
-                lastPts = best.pts;
-                lastDrawnPts = best.pts;
-                drawnCount += 1;
-                const bestPts = best.pts;
-                frames = frames.filter((frame) => frame.pts > bestPts);
-                if (!drawn) {
-                  drawn = true;
-                  setReadyUrl(url);
-                  cbRef.current.onReady();
+              if (!workerOwnsCanvas) {
+                let best: WorkerFrame | null = null;
+                for (const frame of frames) if (frame.pts <= ms) best = frame;
+                if (!best && !drawn) {
+                  for (const frame of frames) if (!best || frame.pts < best.pts) best = frame;
+                }
+                if (best && best.pts !== lastPts) {
+                  draw(best, renderer);
+                  lastPts = best.pts;
+                  lastDrawnPts = best.pts;
+                  drawnCount += 1;
+                  const bestPts = best.pts;
+                  frames = frames.filter((frame) => frame.pts > bestPts);
+                  if (!drawn) {
+                    drawn = true;
+                    setReadyUrl(url);
+                    cbRef.current.onReady();
+                  }
                 }
               }
             }
@@ -218,10 +291,32 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
       cancelled = true;
       cancelAnimationFrame(raf);
       const worker = workerRef.current;
+      workerRef.current = null;
       if (worker) {
-        try { worker.postMessage({ type: 'close' }); } catch {}
-        worker.terminate();
-        workerRef.current = null;
+        let terminated = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const terminate = () => {
+          if (terminated) return;
+          terminated = true;
+          if (timer !== null) clearTimeout(timer);
+          try { worker.terminate(); } catch {}
+        };
+        if (typeof worker.addEventListener === 'function' && typeof worker.removeEventListener === 'function') {
+          const onClosed = (event: MessageEvent) => {
+            if (event.data?.type !== 'closed') return;
+            worker.removeEventListener('message', onClosed);
+            terminate();
+          };
+          worker.addEventListener('message', onClosed);
+          timer = setTimeout(() => {
+            worker.removeEventListener('message', onClosed);
+            terminate();
+          }, 1000);
+          try { worker.postMessage({ type: 'close' }); } catch { terminate(); }
+        } else {
+          try { worker.postMessage({ type: 'close' }); } catch {}
+          terminate();
+        }
       }
       renderer?.dispose();
       renderer = null;
@@ -290,7 +385,7 @@ export function HevcStoryMedia({ url, posterUrl, paused, muted, videoRefCb, onRe
         onError={() => log.warn('[stories] hevc audio element error ' + url.slice(0, 40))}
       />
       {posterUrl ? <img class="StoryViewer__media StoryViewer__poster" src={posterUrl} alt="" aria-hidden="true" /> : null}
-      <canvas ref={canvasRef} class="StoryViewer__media StoryViewer__hevcCanvas" />
+      <canvas key={url} ref={canvasRef} class="StoryViewer__media StoryViewer__hevcCanvas" />
     </div>
   );
 }

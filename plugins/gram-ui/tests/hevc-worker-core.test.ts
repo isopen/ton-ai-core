@@ -6,6 +6,7 @@ import { HevcWorkerCore } from '../dist/components/hevc-worker-core.js';
 
 const wasmBinary = readFileSync(join(process.cwd(), 'plugins/hevc/src/rust/wasm/hevc_wasm.wasm'));
 const yuv420Inter = readFileSync(join(process.cwd(), 'plugins/hevc/tests/fixtures/yuv420_x265_tiny_inter_8b.hevc'));
+const openGop = readFileSync(join(process.cwd(), 'plugins/hevc/tests/fixtures/yuv420_x265_open_gop_8b.hevc'));
 
 function annexBNals(data: Uint8Array): Uint8Array[] {
     const out: Uint8Array[] = [];
@@ -197,6 +198,55 @@ describe('HevcWorkerCore', () => {
         expect(frames.length).toBe(1);
         expect(frames[0].pts).toBeLessThanOrEqual(180);
         expect(frames[0].pts).toBeGreaterThanOrEqual(120);
+    });
+
+    test('presenter draws due frames without posting buffers and reports drawn', () => {
+        const posted: Array<{ msg: any; transfer?: Transferable[] }> = [];
+        const core = new HevcWorkerCore((msg, transfer) => posted.push({ msg, transfer }));
+        const drawn: Array<{ pts: number; length: number }> = [];
+        core.setPresenter((frame) => drawn.push({ pts: frame.pts, length: frame.yuv ? frame.yuv.length : frame.rgba ? frame.rgba.length : 0 }));
+        expect(core.open(muxMp4(accessUnits(yuv420Inter), 64, 48), 'yuv')).toBe(true);
+        core.setPlaying(true);
+        for (let t = 0; t <= 400 && drawn.length < 3; t += 40) core.setClock(t);
+        core.close();
+        expect(posted.filter((p) => p.msg.type === 'frame')).toHaveLength(0);
+        expect(drawn.length).toBeGreaterThan(1);
+        expect(drawn[0].length).toBe(64 * 48 + 32 * 24 * 2);
+        const drawnMessages = posted.filter((p) => p.msg.type === 'drawn');
+        expect(drawnMessages.length).toBe(drawn.length);
+        expect(drawnMessages[drawnMessages.length - 1].msg.pts).toBe(drawn[drawn.length - 1].pts);
+        expect(drawnMessages.every((p) => !p.transfer || p.transfer.length === 0)).toBe(true);
+    });
+
+    test('presenter receives a frame on a paused seek without transfers', () => {
+        const posted: Array<{ msg: any; transfer?: Transferable[] }> = [];
+        const core = new HevcWorkerCore((msg, transfer) => posted.push({ msg, transfer }));
+        const drawn: number[] = [];
+        core.setPresenter((frame) => drawn.push(frame.pts));
+        expect(core.open(muxMp4(accessUnits(yuv420Inter), 64, 48), 'yuv')).toBe(true);
+        core.setPlaying(false);
+        core.seek(180);
+        core.close();
+        expect(drawn.length).toBeGreaterThan(0);
+        expect(drawn[drawn.length - 1]).toBeLessThanOrEqual(180);
+        expect(drawn[drawn.length - 1]).toBeGreaterThanOrEqual(120);
+        expect(posted.filter((p) => p.msg.type === 'frame')).toHaveLength(0);
+        expect(posted.filter((p) => p.msg.type === 'drawn').length).toBe(drawn.length);
+    });
+
+    test('presenter decodes the reordered open gop in display order without buffered frames', () => {
+        const posted: any[] = [];
+        const core = new HevcWorkerCore((msg) => posted.push(msg));
+        const drawn: number[] = [];
+        core.setPresenter((frame) => drawn.push(frame.pts));
+        expect(core.open(muxMp4(accessUnits(openGop), 64, 48), 'yuv')).toBe(true);
+        core.setPlaying(true);
+        for (let t = 0; t <= 600 && drawn.length < 12; t += 40) core.setClock(t);
+        core.close();
+        expect(drawn.length).toBe(12);
+        for (let i = 1; i < drawn.length; i += 1) expect(drawn[i]).toBeGreaterThanOrEqual(drawn[i - 1]);
+        expect(posted.filter((msg) => msg.type === 'frame')).toHaveLength(0);
+        expect(posted.filter((msg) => msg.type === 'drawn').length).toBe(12);
     });
 
     test('reports failed for bytes that are not an HEVC mp4', () => {

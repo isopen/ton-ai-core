@@ -50,8 +50,10 @@ MP4 demuxing and PTS.
 ## Limits
 
 - No audio: the audio track still belongs to the regular media pipeline.
-- Decoding is single-threaded software; WPP and tile entry points are decoded
-  sequentially without worker threads.
+- Decoding is software-based. With cross-origin isolation (`crossOriginIsolated`
+  and COOP/COEP headers) and the optional threaded wasm build
+  (`wasm/hevc_threads.wasm`), single-slice WPP streams decode CTU rows across a
+  small worker pool; other streams and non-isolated contexts stay single-threaded.
 
 ## Tests
 

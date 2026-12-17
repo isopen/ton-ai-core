@@ -80,6 +80,80 @@ describe('HevcStoryMedia', () => {
         container.remove();
     });
 
+    test('transfers the canvas to the worker and becomes ready on worker draw notifications', async () => {
+        const sent: Array<{ msg: any; transfer?: Transferable[] }> = [];
+        class FakeWorker {
+            onmessage: ((e: any) => void) | null = null;
+            onerror: ((e: any) => void) | null = null;
+            onmessageerror: (() => void) | null = null;
+            constructor() { workers.push(this); }
+            postMessage(msg: any, transfer?: Transferable[]) { sent.push({ msg, transfer }); }
+            terminate() { }
+            emit(data: any) { this.onmessage?.({ data } as any); }
+        }
+        const workers: FakeWorker[] = [];
+        (global as any).Worker = FakeWorker;
+        const offscreen = { fake: 'offscreen' };
+        (global as any).OffscreenCanvas = function () { };
+        const descriptor = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'transferControlToOffscreen');
+        Object.defineProperty(HTMLCanvasElement.prototype, 'transferControlToOffscreen', {
+            configurable: true,
+            value: () => offscreen,
+        });
+        let reads = 0;
+        (global as any).fetch = () => Promise.resolve({
+            body: {
+                getReader: () => ({
+                    read: async () => {
+                        if (reads >= 1) return { done: true, value: undefined };
+                        reads += 1;
+                        return { done: false, value: new Uint8Array(128) };
+                    },
+                    cancel: async () => { },
+                }),
+            },
+        });
+        const raf = jest.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+        const cancelRaf = jest.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => { });
+        let ready = 0;
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const Probe: any = () => h(HevcStoryMedia as any, {
+            url: 'blob:offscreen',
+            paused: true,
+            videoRefCb: () => {},
+            onReady: () => { ready += 1; },
+            onUnavailable: () => {},
+            onEnded: () => {},
+            onDuration: () => {},
+        });
+        render(Probe, container);
+        await settle(40);
+        try {
+            expect(workers.length).toBe(1);
+            const open = sent.find((entry) => entry.msg.type === 'open');
+            expect(open).toBeTruthy();
+            expect(open!.msg.canvas).toBe(offscreen);
+            expect(open!.transfer).toContain(offscreen);
+            expect(open!.msg.wasm).toBeInstanceOf(WebAssembly.Module);
+            const worker = workers[0];
+            worker.emit({ type: 'render', mode: 'webgl-yuv' });
+            worker.emit({ type: 'ready', width: 64, height: 48, durationMs: 160 });
+            expect(ready).toBe(0);
+            worker.emit({ type: 'drawn', pts: 0 });
+            expect(ready).toBe(1);
+            worker.emit({ type: 'drawn', pts: 40 });
+            expect(ready).toBe(1);
+        } finally {
+            raf.mockRestore();
+            cancelRaf.mockRestore();
+            delete (global as any).OffscreenCanvas;
+            if (descriptor) Object.defineProperty(HTMLCanvasElement.prototype, 'transferControlToOffscreen', descriptor);
+            else delete (HTMLCanvasElement.prototype as any).transferControlToOffscreen;
+            container.remove();
+        }
+    });
+
     test('batches stream chunks and holds audio until the first frame is drawn', async () => {
         const chunkSize = 64 * 1024;
         const totalChunks = 8;

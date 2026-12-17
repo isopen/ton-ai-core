@@ -14,9 +14,8 @@ const SIG_CTX_IDX_MAP: [u8; 80] = [
 
 const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ResidualBlock {
-    pub coeffs: Vec<i32>,
     pub log2_size: u8,
     pub last_sig_x: u32,
     pub last_sig_y: u32,
@@ -137,6 +136,7 @@ pub fn decode_residual_coding(
     is_intra: bool,
     intra_mode: u8,
     cu_transquant_bypass: bool,
+    coeffs: &mut [i32],
 ) -> ResidualBlock {
     let c_idx = plane;
     let skip_allowed = !cu_transquant_bypass
@@ -211,7 +211,6 @@ pub fn decode_residual_coding(
     let range_shift = if rext.extended_precision_processing { 15.max(bd + 6) } else { 15 };
     let coeff_min = -(1i64 << range_shift);
     let coeff_max = (1i64 << range_shift) - 1;
-    let mut coeffs = vec![0i32; size * size];
     let mut sig_cg_bits = 0u64;
     let mut greater1_ctx = 1u32;
     let mut max_coeff_x = 0usize;
@@ -466,7 +465,6 @@ pub fn decode_residual_coding(
         }
     }
     ResidualBlock {
-        coeffs,
         log2_size,
         last_sig_x: last_x,
         last_sig_y: last_y,

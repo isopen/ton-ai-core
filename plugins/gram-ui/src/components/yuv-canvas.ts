@@ -44,6 +44,10 @@ function compile(gl: WebGLRenderingContext, type: number, source: string): WebGL
     return shader;
 }
 
+type WebGlCanvas = {
+    getContext(contextId: 'webgl', options?: WebGLContextAttributes): WebGLRenderingContext | null;
+};
+
 export class YuvCanvasRenderer {
     private gl: WebGLRenderingContext;
     private textures: WebGLTexture[];
@@ -56,10 +60,10 @@ export class YuvCanvasRenderer {
         this.sizes = [[0, 0], [0, 0], [0, 0]];
     }
 
-    static create(canvas: HTMLCanvasElement): YuvCanvasRenderer | null {
+    static create(canvas: HTMLCanvasElement | OffscreenCanvas): YuvCanvasRenderer | null {
         let gl: WebGLRenderingContext | null = null;
         try {
-            gl = canvas.getContext('webgl', { alpha: false, premultipliedAlpha: false, antialias: false }) as WebGLRenderingContext | null;
+            gl = (canvas as unknown as WebGlCanvas).getContext('webgl', { alpha: false, premultipliedAlpha: false, antialias: false });
         } catch {
             gl = null;
         }

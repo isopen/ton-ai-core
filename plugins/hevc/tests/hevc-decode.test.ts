@@ -1,7 +1,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { HevcVideoDecoder, initHevcWasm, isHevcWasmActive } from '../dist/ts/index.js';
+import { getHevcWasmModule, HevcVideoDecoder, initHevcWasm, isHevcWasmActive } from '../dist/ts/index.js';
 
 const wasmBinary = readFileSync(join(__dirname, '../src/rust/wasm/hevc_wasm.wasm'));
 const yuv420Inter = readFileSync(join(__dirname, 'fixtures/yuv420_x265_tiny_inter_8b.hevc'));
@@ -54,6 +54,7 @@ describe('hevc wasm decoder', () => {
 
     test('exposes the decoder wasm', () => {
         expect(isHevcWasmActive()).toBe(true);
+        expect(getHevcWasmModule()).toBeInstanceOf(WebAssembly.Module);
     });
 
     test('decodes an Annex B stream into RGBA frames', () => {
