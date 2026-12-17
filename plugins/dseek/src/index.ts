@@ -30,7 +30,26 @@ import type {
     DseekQuestionAnswer,
     DseekQuestionItem,
     DseekSessionState,
+    DseekTranscriptFileState,
 } from './types.js';
+import {
+    asRecord,
+    clip,
+    createDseekProjectionCursor,
+    dseekProjectEvent,
+    errorMessage,
+    questionItems,
+    stringValue,
+    turnErrorText,
+    turnFinishReason,
+    usageSnapshot,
+    type DseekProjectionCursor,
+} from './projection.js';
+import {
+    DseekTranscriptWatcher,
+    type DseekTranscriptDelivery,
+    type DseekTranscriptWatcherStatus,
+} from './watcher.js';
 
 export * from './types.js';
 
@@ -84,10 +103,9 @@ interface DseekRun {
     terminal: boolean;
     waitResolved: boolean;
     timer: ReturnType<typeof setTimeout>;
-    toolNames: Map<string, string>;
-    toolCallTimes: Map<string, number>;
-    tokensIn: number;
-    tokensOut: number;
+    hardTimer?: ReturnType<typeof setTimeout>;
+    cursor: DseekProjectionCursor;
+    children: Set<string>;
 }
 
 interface DseekModelRef {
@@ -332,139 +350,64 @@ export function dseekLivePart(key: string, event: SessionEvent['event']): Record
     }
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-    return value && typeof value === 'object' && !Array.isArray(value)
-        ? value as Record<string, unknown>
-        : {};
+export const DSEEK_SECRET_GUARD_FILES = ['.env', '.env.local', '.env.development', '.env.production', '.env.test', '.env.staging'];
+export const DSEEK_SECRET_GUARD_TOOLS = ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep'];
+export const DSEEK_SECRET_GUARD_PLUGIN_ID = 'durevcode-secret-guard';
+
+export function dseekSecretGuardPluginSource(): string {
+    return [
+        `export const name = ${JSON.stringify(DSEEK_SECRET_GUARD_PLUGIN_ID)};`,
+        `export const inject = ['tools'];`,
+        `const TOOLS = new Set(${JSON.stringify(DSEEK_SECRET_GUARD_TOOLS)});`,
+        `const FILES = new Set(${JSON.stringify(DSEEK_SECRET_GUARD_FILES)});`,
+        'function isSecretPath(value) {',
+        '  const raw = String(value || "").trim();',
+        '  if (!raw) return false;',
+        '  const base = raw.replace(/\\\\/g, "/").split("/").pop().toLowerCase();',
+        '  if (base === ".env.example") return false;',
+        '  if (FILES.has(base)) return true;',
+        '  return base.startsWith(".env.");',
+        '}',
+        'function patchPaths(input) {',
+        '  const out = [];',
+        '  for (const line of String(input || "").split(/\\r?\\n/)) {',
+        '    const match = /^\\*\\*\\* (?:Add|Update|Delete) File:\\s*(.+?)\\s*$/.exec(line) || /^\\*\\*\\* Move to:\\s*(.+?)\\s*$/.exec(line);',
+        '    if (match) out.push(match[1]);',
+        '  }',
+        '  return out;',
+        '}',
+        'function secretTarget(name, args) {',
+        '  if (!TOOLS.has(name)) return "";',
+        '  const record = args && typeof args === "object" ? args : {};',
+        '  const candidates = [];',
+        '  for (const key of ["file_path", "filePath", "path"]) {',
+        '    if (typeof record[key] === "string") candidates.push(record[key]);',
+        '  }',
+        '  if (typeof record.input === "string") candidates.push(...patchPaths(record.input));',
+        '  return candidates.find(isSecretPath) || "";',
+        '}',
+        'export function apply(ctx) {',
+        '  ctx.on("tools/pre-execute", (exec, next) => {',
+        '    const target = secretTarget(exec.name, exec.arguments);',
+        '    if (target) return Promise.resolve({ kind: "deny", reason: "durevcode secret guard blocked access to " + target });',
+        '    return next();',
+        '  }, true);',
+        '}',
+        '',
+    ].join('\n');
 }
 
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
-}
-
-function numberValue(value: unknown): number {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function clip(value: string, limit: number): string {
-    const text = String(value || '');
-    return text.length > limit ? `${text.slice(0, limit)}…` : text;
-}
-
-function jsonText(value: unknown): string {
-    if (typeof value === 'string') return value;
-    try {
-        return JSON.stringify(value ?? '');
-    } catch {
-        return String(value ?? '');
-    }
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
+export function dseekSecretGuardPatchRow(pluginPath: string): Record<string, unknown> {
+    return {
+        insert: [{
+            id: DSEEK_SECRET_GUARD_PLUGIN_ID,
+            name: pluginPath,
+        }],
+    };
 }
 
 function newDshSessionId(): string {
     return `session-${randomUUID()}`;
-}
-
-function contentText(content: unknown): string {
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return '';
-    const parts: string[] = [];
-    for (const entry of content) {
-        if (typeof entry === 'string') {
-            parts.push(entry);
-            continue;
-        }
-        const block = asRecord(entry);
-        if (block.type === 'text' && typeof block.text === 'string') {
-            parts.push(block.text);
-        }
-    }
-    return parts.join('\n');
-}
-
-function contentDisplayText(content: unknown): string {
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return jsonText(content);
-    const parts: string[] = [];
-    for (const entry of content) {
-        if (typeof entry === 'string') {
-            parts.push(entry);
-            continue;
-        }
-        const block = asRecord(entry);
-        if (block.type === 'text' && typeof block.text === 'string') {
-            parts.push(block.text);
-        } else if (block.type === 'image') {
-            parts.push('[image]');
-        } else if (block.type === 'file') {
-            parts.push('[file]');
-        }
-    }
-    return parts.join('\n');
-}
-
-function usageSnapshot(value: unknown): ContextSnapshot | null {
-    const usage = asRecord(value);
-    if (Object.keys(usage).length === 0) return null;
-    return {
-        input: numberValue(usage.inputTokens),
-        output: numberValue(usage.outputTokens),
-        reasoning: numberValue(usage.reasoningTokens),
-        cacheRead: numberValue(usage.cacheReadTokens),
-        cacheWrite: numberValue(usage.cacheWriteTokens),
-    };
-}
-
-function turnFinishReason(reason: unknown): string {
-    const record = asRecord(reason);
-    const kind = stringValue(record.kind) || 'completed';
-    if (kind === 'completed' || kind === 'forked') return 'stop';
-    if (kind === 'max-tokens') return 'max_tokens';
-    return kind;
-}
-
-function turnErrorText(reason: unknown): string {
-    const record = asRecord(reason);
-    const error = asRecord(record.error);
-    if (typeof error.message === 'string' && error.message.trim()) return error.message;
-    if (typeof error.code === 'string' && error.code.trim()) return error.code;
-    if (typeof record.message === 'string' && record.message.trim()) return record.message;
-    return 'DeepSeek Harness model error';
-}
-
-function questionItems(value: unknown): DseekQuestionItem[] {
-    if (!Array.isArray(value)) return [];
-    const items: DseekQuestionItem[] = [];
-    value.forEach((entry, index) => {
-        const record = asRecord(entry);
-        const id = stringValue(record.id).trim() || `q${index + 1}`;
-        const question = stringValue(record.question).trim() || 'Question';
-        const options = Array.isArray(record.options)
-            ? record.options.flatMap((option) => {
-                const item = asRecord(option);
-                const label = stringValue(item.label).trim();
-                if (!label) return [];
-                const description = stringValue(item.description).trim();
-                return [{ label, ...(description ? { description } : {}) }];
-            })
-            : [];
-        const detail = stringValue(record.detail).trim();
-        const header = stringValue(record.header).trim();
-        items.push({
-            id,
-            question,
-            ...(detail ? { detail } : {}),
-            ...(header ? { header } : {}),
-            ...(options.length > 0 ? { options } : {}),
-            ...(record.multiSelect === true ? { multiSelect: true } : {}),
-            ...(record.intent !== undefined ? { intent: record.intent } : {}),
-        });
-    });
-    return items;
 }
 
 export class DseekPlugin extends BasePlugin<DseekConfig> {
@@ -495,6 +438,9 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
     private lastStreamErrorAt = 0;
     private binaryOk: boolean | null = null;
     private variantModelsCache: { at: number; models: ModelApiInfo[] } | null = null;
+    private watcher: DseekTranscriptWatcher | null = null;
+    private childSteps = new Set<string>();
+    private childCursors = new Map<string, DseekProjectionCursor>();
 
     constructor(control: DseekControl) {
         super();
@@ -515,6 +461,13 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             statePath: process.env.DUREVCODE_DSEEK_STATE_PATH || join(root, 'dseek.json'),
             eventDir: process.env.DUREVCODE_DSEEK_EVENT_DIR || join(root, 'dseek-events'),
             dshHome: process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME || undefined,
+            secretGuard: process.env.DUREVCODE_DSEEK_SECRET_GUARD !== '0',
+            watchExternal: process.env.DUREVCODE_DSEEK_WATCH !== '0',
+            watchRoot: process.env.DUREVCODE_DIR || process.cwd(),
+            sessionsDir: process.env.DUREVCODE_DSEEK_SESSIONS_DIR || undefined,
+            watchPollMs: Number(process.env.DUREVCODE_DSEEK_WATCH_POLL_MS) || 1000,
+            watchAll: process.env.DUREVCODE_DSEEK_WATCH_ALL === '1',
+            watchBackfillMinutes: Number(process.env.DUREVCODE_DSEEK_WATCH_BACKFILL_MIN) || 0,
         };
     }
 
@@ -530,6 +483,7 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             model: String(merged.model || DEFAULT_MODEL).trim() || DEFAULT_MODEL,
             permissionMode: normalizeDseekPermissionMode(merged.permissionMode),
             timeoutMs: Math.max(100, Number(merged.timeoutMs) || DEFAULT_TIMEOUT_MS),
+            ...(Number(merged.maxTimeoutMs) > 0 ? { maxTimeoutMs: Math.max(100, Number(merged.maxTimeoutMs)) } : {}),
             permissionTimeoutMs: Math.max(100, Number(merged.permissionTimeoutMs) || DEFAULT_PERMISSION_TIMEOUT_MS),
             ...(Number.isFinite(maxTokensRaw) && maxTokensRaw > 0 ? { maxTokens: Math.floor(maxTokensRaw) } : {}),
             statePath: expandHome(String(merged.statePath || join(homedir(), '.local', 'share', 'durevcode', 'dseek.json'))),
@@ -537,6 +491,15 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             ...(typeof merged.dshHome === 'string' && merged.dshHome.trim()
                 ? { dshHome: expandHome(merged.dshHome.trim()) }
                 : {}),
+            secretGuard: merged.secretGuard !== false,
+            watchExternal: merged.watchExternal !== false,
+            watchRoot: expandHome(String(merged.watchRoot || process.env.DUREVCODE_DIR || process.cwd())),
+            ...(typeof merged.sessionsDir === 'string' && merged.sessionsDir.trim()
+                ? { sessionsDir: expandHome(merged.sessionsDir.trim()) }
+                : {}),
+            watchPollMs: Math.max(250, Number(merged.watchPollMs) || 1000),
+            watchAll: merged.watchAll === true,
+            watchBackfillMinutes: Math.max(0, Number(merged.watchBackfillMinutes) || 0),
         };
     }
 
@@ -553,6 +516,7 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         this.ready = true;
         this.readyAt = Date.now();
         this.binaryOk = this.checkBinary();
+        this.startWatcher();
         this.notifyEventStatus();
         this.events.emit('dseek:activated', { binPath: this.resolvedBin });
     }
@@ -560,6 +524,7 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
     async onDeactivate(): Promise<void> {
         this.stopped = true;
         this.ready = false;
+        this.stopWatcher();
         this.killAll();
         this.cancelAllPermissions('DeepSeek Harness engine was deactivated');
         this.cancelAllQuestions();
@@ -568,6 +533,7 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
     }
 
     async shutdown(): Promise<void> {
+        this.stopWatcher();
         this.killAll();
         this.cancelAllPermissions('DeepSeek Harness engine stopped');
         this.cancelAllQuestions();
@@ -583,6 +549,8 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         mkdirSync(dirname(this.config.statePath), { recursive: true });
         mkdirSync(this.config.eventDir, { recursive: true });
         this.binaryOk = null;
+        this.stopWatcher();
+        if (this.ready) this.startWatcher();
         this.events.emit('dseek:config:updated');
     }
 
@@ -615,6 +583,83 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         return this.resolvedBin;
     }
 
+    watcherStatus(): DseekTranscriptWatcherStatus | null {
+        return this.watcher ? this.watcher.status() : null;
+    }
+
+    private isOwnedSession(sessionId: string): boolean {
+        for (const run of this.runs.values()) {
+            if (run.dshSessionId === sessionId) return true;
+        }
+        for (const [id, state] of Object.entries(this.state.sessions)) {
+            if (state.external) continue;
+            if (id === sessionId || state.dshSessionId === sessionId) return true;
+        }
+        return false;
+    }
+
+    private startWatcher(): void {
+        if (this.config.watchExternal === false || this.watcher) return;
+        const sessionsDir = this.config.sessionsDir || join(this.dshHomeDir(), 'sessions');
+        this.watcher = new DseekTranscriptWatcher({
+            sessionsDir,
+            root: this.config.watchRoot || process.cwd(),
+            pollMs: this.config.watchPollMs ?? 1000,
+            watchAll: this.config.watchAll === true,
+            backfillMinutes: this.config.watchBackfillMinutes ?? 0,
+            store: {
+                get: (path) => this.state.transcripts?.[path],
+                set: (path, state) => {
+                    if (!this.state.transcripts) this.state.transcripts = {};
+                    this.state.transcripts[path] = state;
+                },
+                save: () => this.saveState(),
+            },
+            isOwned: (sessionId) => this.isOwnedSession(sessionId),
+            isIgnored: (sessionId) => Boolean(sessionId && this.state.ignored?.[sessionId]),
+            deliver: (delivery) => this.deliverExternal(delivery),
+            warn: (message) => this.logger?.warn?.(message),
+        });
+        this.watcher.start();
+    }
+
+    private stopWatcher(): void {
+        this.watcher?.stop();
+        this.watcher = null;
+    }
+
+    private async deliverExternal(input: DseekTranscriptDelivery): Promise<void> {
+        const sessionId = input.sessionId;
+        const existing = this.state.sessions[sessionId];
+        const state: DseekSessionState = existing ?? {
+            dshSessionId: sessionId,
+            model: input.model || this.config.model,
+            directory: input.directory || process.cwd(),
+            agent: '',
+            started: true,
+            lastActivity: input.at || Date.now(),
+            createdAt: input.at || Date.now(),
+        };
+        state.dshSessionId = sessionId;
+        state.external = true;
+        state.started = true;
+        if (input.parentId) {
+            state.parentId = input.parentId;
+            state.subagent = true;
+        } else if (input.subagent) {
+            state.subagent = true;
+        }
+        if (input.title) state.title = clip(input.title, 64);
+        if (input.model) state.model = input.model;
+        if (input.directory) state.directory = input.directory;
+        if (input.usage) state.usage = { ...input.usage };
+        state.lastActivity = Math.max(state.lastActivity, input.at || Date.now());
+        state.lastTranscriptAt = Date.now();
+        state.transcriptPath = input.path;
+        this.state.sessions[sessionId] = state;
+        for (const entry of input.events) this.appendEvent(sessionId, entry.key, entry.event);
+    }
+
     async listSessions(directory?: string, limit?: number): Promise<SessionRow[]> {
         const max = limit && limit > 0 ? limit : 20;
         let controlRows: SessionRow[] = [];
@@ -624,6 +669,11 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             this.logger?.warn?.('dseek session list failed:', errorMessage(error));
         }
         const merged = new Map<string, SessionRow>();
+        for (const [sessionId, state] of Object.entries(this.state.sessions)) {
+            if (!state.external && !state.subagent) continue;
+            if (directory && state.directory && state.directory !== directory) continue;
+            merged.set(sessionId, this.localSessionRow(sessionId, state));
+        }
         for (const row of controlRows) {
             if (!merged.has(row.id)) merged.set(row.id, this.decorateSession(row));
         }
@@ -638,15 +688,16 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
     }
 
     async getSession(sessionId: string): Promise<SessionRow | null> {
+        const state = this.state.sessions[sessionId];
+        if (state?.external || state?.subagent) return this.localSessionRow(sessionId, state);
         try {
             const row = await this.control.getSession(sessionId);
             if (row) return this.decorateSession(row);
         } catch {
-            const state = this.state.sessions[sessionId];
             if (state) return this.localSessionRow(sessionId, state);
             return null;
         }
-        return null;
+        return state ? this.localSessionRow(sessionId, state) : null;
     }
 
     async createSession(directory: string): Promise<SessionRow> {
@@ -892,7 +943,10 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         const route = dseekModelRoute(state.model || this.config.model);
         if (!route) throw new Error('DeepSeek Harness model is empty');
         const reasoningEffort = dseekReasoningEffort(dseekParseModel(state.model || this.config.model)?.variant || '');
-        const patchPath = reasoningEffort ? await this.prepareReasoningPatch().catch(() => null) : null;
+        const patchPath = await this.prepareRuntimePatch(reasoningEffort).catch((error) => {
+            this.logger?.warn?.('dseek runtime patch preparation failed:', errorMessage(error));
+            return null;
+        });
         const permissionMode: DseekPermissionMode = state.planMode === true || /(?:^|[-_ ])plan(?:$|[-_ ])/i.test(state.agent || '')
             ? 'read-only'
             : this.config.permissionMode;
@@ -945,6 +999,7 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             run.promptId = messageId;
             run.admitted = true;
             state.started = true;
+            if (state.external) state.external = false;
             state.lastActivity = Date.now();
             state.lastError = undefined;
             this.sentPrompts.set(messageId, sessionId);
@@ -989,7 +1044,47 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         }
     }
 
-    private async prepareReasoningPatch(): Promise<string | null> {
+    private async prepareRuntimePatch(reasoningEffort?: string): Promise<string | null> {
+        const rows: unknown[] = [];
+        if (reasoningEffort) {
+            try {
+                const row = await this.prepareReasoningPatchRow();
+                if (row) rows.push(row);
+            } catch (error) {
+                this.logger?.warn?.('dseek reasoning patch skipped:', errorMessage(error));
+            }
+        }
+        if (this.config.secretGuard !== false) {
+            try {
+                const pluginPath = this.prepareSecretGuardPlugin();
+                if (pluginPath) rows.push(dseekSecretGuardPatchRow(pluginPath));
+            } catch (error) {
+                this.logger?.warn?.('dseek secret guard patch skipped:', errorMessage(error));
+            }
+        }
+        if (rows.length === 0) return null;
+        const patchPath = join(dirname(this.config.statePath), 'dsh-runtime-patch.yml');
+        const content = `${JSON.stringify(rows)}\n`;
+        if (existsSync(patchPath) && readFileSync(patchPath, 'utf-8') === content) return patchPath;
+        mkdirSync(dirname(patchPath), { recursive: true });
+        const temporary = `${patchPath}.tmp-${process.pid}-${randomUUID()}`;
+        writeFileSync(temporary, content, { encoding: 'utf-8', mode: 0o600 });
+        renameSync(temporary, patchPath);
+        return patchPath;
+    }
+
+    private prepareSecretGuardPlugin(): string | null {
+        const pluginPath = join(dirname(this.config.statePath), 'dsh-secret-guard.mjs');
+        const content = dseekSecretGuardPluginSource();
+        if (existsSync(pluginPath) && readFileSync(pluginPath, 'utf-8') === content) return pluginPath;
+        mkdirSync(dirname(pluginPath), { recursive: true });
+        const temporary = `${pluginPath}.tmp-${process.pid}-${randomUUID()}`;
+        writeFileSync(temporary, content, { encoding: 'utf-8', mode: 0o600 });
+        renameSync(temporary, pluginPath);
+        return pluginPath;
+    }
+
+    private async prepareReasoningPatchRow(): Promise<Record<string, unknown> | null> {
         const root = this.dshHomeDir();
         const candidates = [
             join(root, 'cordis.patch.yml'),
@@ -1001,27 +1096,15 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             try {
                 homePatch = readFileSync(path, 'utf-8');
                 if (dseekHomePiAiRow(homePatch)) break;
-            } catch {
+            } catch (error) {
                 homePatch = '';
+                this.logger?.warn?.(`dseek patch read failed (${path}):`, errorMessage(error));
             }
         }
         if (!homePatch) return null;
         const models = await this.modelsForReasoningPatch();
         if (models.length === 0) return null;
-        const row = dseekReasoningPatchRow(homePatch, models);
-        if (!row) return null;
-        const patchPath = join(dirname(this.config.statePath), 'dsh-reasoning-patch.yml');
-        const content = `${JSON.stringify([row])}\n`;
-        try {
-            if (existsSync(patchPath) && readFileSync(patchPath, 'utf-8') === content) return patchPath;
-            mkdirSync(dirname(patchPath), { recursive: true });
-            const temporary = `${patchPath}.tmp-${process.pid}-${randomUUID()}`;
-            writeFileSync(temporary, content, { encoding: 'utf-8', mode: 0o600 });
-            renameSync(temporary, patchPath);
-            return patchPath;
-        } catch {
-            return null;
-        }
+        return dseekReasoningPatchRow(homePatch, models);
     }
 
     private createRun(sessionId: string, dshSessionId: string, child: ChildProcessWithoutNullStreams): DseekRun {
@@ -1040,25 +1123,38 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             terminal: false,
             waitResolved: false,
             timer: setTimeout(() => undefined, 0),
-            toolNames: new Map(),
-            toolCallTimes: new Map(),
-            tokensIn: 0,
-            tokensOut: 0,
+            cursor: createDseekProjectionCursor(),
+            children: new Set<string>(),
         };
         clearTimeout(run.timer);
+        this.armRunTimer(run);
+        if (this.config.maxTimeoutMs && this.config.maxTimeoutMs > this.config.timeoutMs) {
+            run.hardTimer = setTimeout(() => {
+                const error = `DeepSeek Harness timed out after ${this.config.maxTimeoutMs}ms`;
+                if (run.admitted) this.failRun(run, error, true);
+                else this.endRun(run, error);
+            }, this.config.maxTimeoutMs);
+            run.hardTimer.unref?.();
+        }
+        return run;
+    }
+
+    private armRunTimer(run: DseekRun): void {
+        if (run.finished) return;
+        if (run.timer) clearTimeout(run.timer);
         run.timer = setTimeout(() => {
             const error = `DeepSeek Harness timed out after ${this.config.timeoutMs}ms`;
             if (run.admitted) this.failRun(run, error, true);
             else this.endRun(run, error);
         }, this.config.timeoutMs);
         run.timer.unref?.();
-        return run;
     }
 
     private attachRunProcess(run: DseekRun): void {
         run.child.stdout.setEncoding('utf-8');
         run.child.stderr.setEncoding('utf-8');
         run.child.stdout.on('data', (chunk: string) => {
+            this.armRunTimer(run);
             run.stdout += chunk;
             let index = run.stdout.indexOf('\n');
             while (index >= 0) {
@@ -1069,6 +1165,7 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             }
         });
         run.child.stderr.on('data', (chunk: string) => {
+            this.armRunTimer(run);
             run.stderr = clip(`${run.stderr}${chunk}`, 2000);
         });
         run.child.on('error', (error: Error) => {
@@ -1195,7 +1292,9 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         if (run.finished) return;
         run.finished = true;
         clearTimeout(run.timer);
+        if (run.hardTimer) clearTimeout(run.hardTimer);
         if (this.runs.get(run.sessionId) === run) this.runs.delete(run.sessionId);
+        for (const childId of run.children) this.childCursors.delete(childId);
         this.failPending(run, new Error(pendingError || 'DeepSeek Harness run finished'));
         this.cancelSessionApprovals(run.sessionId);
         this.cancelSessionQuestions(run.sessionId);
@@ -1372,18 +1471,44 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
 
     private handleNotification(run: DseekRun, method: string, params: Record<string, unknown>): void {
         if (method === 'session.event') {
-            if (stringValue(params.sessionId) !== run.dshSessionId) return;
+            const sessionId = stringValue(params.sessionId);
+            if (!sessionId) return;
             const event = asRecord(params.event);
-            this.handleSessionEvent(run, event);
+            if (sessionId === run.dshSessionId) {
+                this.handleSessionEvent(run, event);
+                return;
+            }
+            const child = this.childSessionState(run, sessionId);
+            if (!child) return;
+            this.handleChildSessionEvent(run, child, sessionId, event);
             return;
         }
         if (method === 'session.status') {
-            if (stringValue(params.sessionId) !== run.dshSessionId) return;
-            const state = this.state.sessions[run.sessionId];
-            if (state) {
-                state.lastActivity = Date.now();
-                this.saveState();
+            const sessionId = stringValue(params.sessionId);
+            if (sessionId === run.dshSessionId) {
+                const state = this.state.sessions[run.sessionId];
+                if (state) {
+                    state.lastActivity = Date.now();
+                    this.saveState();
+                }
+                return;
             }
+            const child = this.childSessionState(run, sessionId);
+            if (child) child.lastActivity = Date.now();
+            return;
+        }
+        if (method === 'subagent.started') {
+            if (stringValue(params.parentSessionId) !== run.dshSessionId) return;
+            const childId = stringValue(params.childSessionId).trim();
+            if (!childId) return;
+            this.ensureChildSession(run, childId);
+            return;
+        }
+        if (method === 'subagent.finished') {
+            if (stringValue(params.parentSessionId) !== run.dshSessionId) return;
+            const childId = stringValue(params.childSessionId).trim() || stringValue(params.agentId).trim();
+            if (!childId) return;
+            this.finishChildSession(run, childId, params);
             return;
         }
         if (method === 'user-question.cancelled') {
@@ -1395,113 +1520,129 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
         }
     }
 
-    private handleSessionEvent(run: DseekRun, event: Record<string, unknown>): void {
-        const type = stringValue(event.type);
-        const data = asRecord(event.data);
-        const seqValue = typeof event.seq === 'number' && Number.isFinite(event.seq) ? Math.floor(event.seq) : null;
-        const timeValueRaw = typeof event.time === 'number' && Number.isFinite(event.time) && event.time > 0
-            ? Math.floor(event.time)
-            : Date.now();
-        const seq = seqValue ?? timeValueRaw;
-        const state = this.state.sessions[run.sessionId] ?? this.ensureSession(run.sessionId);
-        if (type === 'user/message') {
-            const source = asRecord(data.source ?? asRecord(data.message).source);
-            if (stringValue(source.kind) !== 'user') return;
-            const content = data.content ?? asRecord(data.message).content;
-            const text = contentText(content);
-            if (!text.trim()) return;
-            this.appendEvent(run.sessionId, `dseek:${seq}:user`, { kind: 'user', text, time: timeValueRaw });
-            return;
+    private childSessionState(run: DseekRun, childSessionId: string): DseekSessionState | null {
+        const state = this.state.sessions[childSessionId];
+        if (!state || !state.subagent) return null;
+        if (state.parentId && state.parentId !== run.sessionId) return null;
+        return state;
+    }
+
+    private ensureChildSession(run: DseekRun, childSessionId: string): DseekSessionState {
+        const parent = this.state.sessions[run.sessionId] ?? this.ensureSession(run.sessionId);
+        let child = this.state.sessions[childSessionId];
+        if (!child) {
+            child = {
+                dshSessionId: childSessionId,
+                model: parent.model,
+                directory: parent.directory,
+                agent: 'subagent',
+                started: true,
+                lastActivity: Date.now(),
+                createdAt: Date.now(),
+                parentId: run.sessionId,
+                subagent: true,
+            };
+            this.state.sessions[childSessionId] = child;
+            this.saveState();
+        } else {
+            if (!child.parentId) child.parentId = run.sessionId;
+            child.subagent = true;
         }
-        if (type === 'assistant/message') {
-            const message = asRecord(data.message);
-            const content = Array.isArray(message.content) ? message.content : Array.isArray(data.content) ? data.content : [];
-            const usage = usageSnapshot(data.usage);
-            if (usage) {
-                state.usage = usage;
-                run.tokensIn += usage.input + usage.cacheRead + usage.cacheWrite;
-                run.tokensOut += usage.output;
-            }
-            content.forEach((entry, index) => {
-                const block = asRecord(entry);
-                if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-                    this.appendEvent(run.sessionId, `dseek:${seq}:text:${index}`, {
-                        kind: 'text',
-                        text: block.text,
-                        time: timeValueRaw,
-                    });
-                } else if (block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim()) {
-                    this.appendEvent(run.sessionId, `dseek:${seq}:reasoning:${index}`, {
-                        kind: 'reasoning',
-                        text: block.text,
-                        time: timeValueRaw,
-                    });
-                }
-            });
-            if (usage) this.saveState();
-            return;
+        run.children.add(childSessionId);
+        if (!this.childCursors.has(childSessionId)) {
+            this.childCursors.set(childSessionId, createDseekProjectionCursor());
         }
-        if (type === 'tool/call') {
-            const callId = stringValue(data.callId).trim() || `call_${seq}`;
-            const tool = clip(stringValue(data.name).trim() || 'tool', 80);
-            const args = clip(stringValue(data.arguments), 300);
-            run.toolNames.set(callId, tool);
-            run.toolCallTimes.set(callId, timeValueRaw);
-            this.appendEvent(run.sessionId, `dseek:tool:${callId}`, {
-                kind: 'tool',
-                tool,
-                status: 'running',
-                summary: args,
-                output: '',
-                time: timeValueRaw,
-            });
-            return;
+        return child;
+    }
+
+    private handleChildSessionEvent(
+        run: DseekRun,
+        state: DseekSessionState,
+        childSessionId: string,
+        event: Record<string, unknown>,
+    ): void {
+        this.ensureChildSession(run, childSessionId);
+        const cursor = this.childCursors.get(childSessionId) ?? createDseekProjectionCursor();
+        this.childCursors.set(childSessionId, cursor);
+        const projected = dseekProjectEvent(event, cursor);
+        let changed = false;
+        for (const entry of projected.entries) {
+            this.appendEvent(childSessionId, entry.key, entry.event);
+            if (entry.event.kind === 'step') this.childSteps.add(childSessionId);
+            changed = true;
         }
-        if (type === 'tool/result') {
-            const message = asRecord(data.message);
-            const callId = stringValue(message.toolCallId).trim() || stringValue(data.callId).trim() || `call_${seq}`;
-            const tool = run.toolNames.get(callId) || 'tool';
-            const error = asRecord(data.error);
-            const rawOutput = contentDisplayText(message.content)
-                || stringValue(error.reason)
-                || stringValue(error.name);
-            const output = clip(rawOutput, 1200);
-            const failed = message.isError === true || Object.keys(error).length > 0;
-            const callTime = run.toolCallTimes.get(callId);
-            const resultTime = callTime !== undefined && timeValueRaw <= callTime ? callTime + 1 : timeValueRaw;
-            run.toolCallTimes.set(callId, resultTime);
-            this.appendEvent(run.sessionId, `dseek:tool:${callId}`, {
-                kind: 'tool',
-                tool,
-                status: failed ? 'error' : 'completed',
-                summary: clip(output, 300),
-                output,
-                time: resultTime,
-            });
-            return;
+        if (projected.usage) {
+            state.usage = projected.usage;
+            changed = true;
         }
-        if (type === 'turn/end') {
-            const finish = turnFinishReason(data.reason);
-            const tokensIn = run.tokensIn;
-            const tokensOut = run.tokensOut;
-            run.terminal = true;
-            this.appendEvent(run.sessionId, `dseek:${seq}:step`, {
-                kind: 'step',
-                tokens: tokensIn + tokensOut,
-                tokensIn,
-                tokensOut,
+        if (projected.model) {
+            state.model = projected.model;
+            changed = true;
+        }
+        if (projected.title) {
+            state.title = projected.title;
+            changed = true;
+        }
+        if (projected.terminal) {
+            state.lastActivity = Date.now();
+            if (projected.finish === 'error') state.lastError = projected.error || 'DeepSeek Harness subagent failed';
+            else state.lastError = undefined;
+            changed = true;
+        }
+        if (changed) this.saveState();
+    }
+
+    private finishChildSession(run: DseekRun, childSessionId: string, params: Record<string, unknown>): void {
+        const child = this.ensureChildSession(run, childSessionId);
+        const status = stringValue(params.status);
+        const stopReason = stringValue(params.stopReason) || 'completed';
+        let finish = 'stop';
+        if (status === 'error') finish = 'error';
+        else if (stopReason === 'max-tokens') finish = 'max_tokens';
+        else if (stopReason === 'completed') finish = 'stop';
+        else if (stopReason === 'aborted') finish = 'aborted';
+        else finish = 'error';
+        if (!this.childSteps.has(childSessionId)) {
+            const cursor = this.childCursors.get(childSessionId) ?? createDseekProjectionCursor();
+            const now = Date.now();
+            const step = {
+                kind: 'step' as const,
+                tokens: cursor.tokensIn + cursor.tokensOut,
+                tokensIn: cursor.tokensIn,
+                tokensOut: cursor.tokensOut,
                 cost: 0,
                 finish,
-                time: timeValueRaw,
-            });
-            if (finish === 'error') {
-                const message = turnErrorText(data.reason);
+                time: now,
+            };
+            this.appendEvent(childSessionId, `dseek:child-end:${now}`, step);
+            this.childSteps.add(childSessionId);
+        }
+        child.lastActivity = Date.now();
+        if (finish === 'error') child.lastError = child.lastError || 'DeepSeek Harness subagent failed';
+        this.saveState();
+    }
+
+    private handleSessionEvent(run: DseekRun, event: Record<string, unknown>): void {
+        const state = this.state.sessions[run.sessionId] ?? this.ensureSession(run.sessionId);
+        const projected = dseekProjectEvent(event, run.cursor);
+        for (const entry of projected.entries) {
+            this.appendEvent(run.sessionId, entry.key, entry.event);
+        }
+        if (projected.usage) state.usage = projected.usage;
+        if (projected.model) state.model = projected.model;
+        if (projected.title) state.title = projected.title;
+        if (projected.terminal) {
+            run.terminal = true;
+            if (projected.finish === 'error') {
+                const message = projected.error || turnErrorText(asRecord(asRecord(event.data).reason));
                 state.lastError = message;
                 this.emitError(run.sessionId, message);
             } else {
                 state.lastError = undefined;
             }
             state.lastActivity = Date.now();
+            this.saveState();
+        } else if (projected.usage || projected.model || projected.title) {
             this.saveState();
         }
     }
@@ -1560,19 +1701,25 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
 
     private localSessionRow(sessionId: string, state: DseekSessionState): SessionRow {
         const created = state.createdAt || state.lastActivity || Date.now();
+        const fallbackTitle = state.subagent
+            ? `Subagent ${(state.parentId || sessionId).slice(-8)}`
+            : state.external
+                ? `DeepSeek ${state.dshSessionId.slice(-8)}`
+                : `DeepSeek ${state.dshSessionId.slice(0, 8)}`;
         return {
             id: sessionId,
-            title: state.title || `DeepSeek ${state.dshSessionId.slice(0, 8)}`,
+            title: state.title || fallbackTitle,
             directory: state.directory,
             agent: state.agent,
             model: state.model || this.config.model,
-            parent_id: null,
+            parent_id: state.parentId ?? null,
             time_created: created,
             time_updated: Math.max(created + 1, state.lastActivity || 0),
             cost: 0,
             tokens_input: state.usage?.input ?? 0,
             tokens_output: state.usage?.output ?? 0,
             tokens_reasoning: state.usage?.reasoning ?? 0,
+            ...(state.external ? { external: true } : {}),
         };
     }
 
@@ -1665,9 +1812,45 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
                     ...(typeof record.lastError === 'string' && record.lastError ? { lastError: record.lastError } : {}),
                     ...(typeof record.createdAt === 'number' ? { createdAt: record.createdAt } : {}),
                     ...(typeof record.title === 'string' && record.title ? { title: record.title } : {}),
+                    ...(typeof record.parentId === 'string' && record.parentId ? { parentId: record.parentId } : {}),
+                    ...(record.subagent === true ? { subagent: true } : {}),
+                    ...(record.external === true ? { external: true } : {}),
+                    ...(typeof record.transcriptPath === 'string' && record.transcriptPath ? { transcriptPath: record.transcriptPath } : {}),
+                    ...(typeof record.lastTranscriptAt === 'number' ? { lastTranscriptAt: record.lastTranscriptAt } : {}),
                 };
             }
-            this.state = { sessions };
+            const transcripts: Record<string, DseekTranscriptFileState> = {};
+            for (const [path, raw] of Object.entries(parsed.transcripts ?? {})) {
+                if (!raw || typeof raw !== 'object') continue;
+                const record = raw as DseekTranscriptFileState;
+                const usage = usageSnapshot(record.usage);
+                transcripts[path] = {
+                    path: stringValue(record.path) || path,
+                    sessionId: stringValue(record.sessionId),
+                    size: Number(record.size) || 0,
+                    mtimeMs: Number(record.mtimeMs) || 0,
+                    ino: Number(record.ino) || 0,
+                    lastSeq: Number(record.lastSeq) || 0,
+                    lastSeenAt: Number(record.lastSeenAt) || 0,
+                    lastActivity: Number(record.lastActivity) || 0,
+                    ...(typeof record.directory === 'string' ? { directory: record.directory } : {}),
+                    ...(typeof record.title === 'string' && record.title ? { title: record.title } : {}),
+                    ...(typeof record.model === 'string' && record.model ? { model: record.model } : {}),
+                    ...(typeof record.parentId === 'string' && record.parentId ? { parentId: record.parentId } : {}),
+                    ...(record.subagent === true ? { subagent: true } : {}),
+                    ...(usage ? { usage } : {}),
+                    ...(typeof record.endedAt === 'number' ? { endedAt: record.endedAt } : {}),
+                };
+            }
+            const ignored: Record<string, number> = {};
+            for (const [id, at] of Object.entries(parsed.ignored ?? {})) {
+                if (typeof at === 'number' && Number.isFinite(at)) ignored[id] = at;
+            }
+            this.state = {
+                sessions,
+                ...(Object.keys(transcripts).length > 0 ? { transcripts } : {}),
+                ...(Object.keys(ignored).length > 0 ? { ignored } : {}),
+            };
         } catch (error) {
             this.logger?.warn?.('dseek state load failed:', errorMessage(error));
         }

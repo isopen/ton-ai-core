@@ -9,11 +9,19 @@ export interface DseekConfig extends BasePluginConfig {
     model: string;
     permissionMode: DseekPermissionMode;
     timeoutMs: number;
+    maxTimeoutMs?: number;
     permissionTimeoutMs?: number;
     maxTokens?: number;
     statePath: string;
     eventDir: string;
     dshHome?: string;
+    secretGuard?: boolean;
+    watchExternal?: boolean;
+    watchRoot?: string;
+    sessionsDir?: string;
+    watchPollMs?: number;
+    watchAll?: boolean;
+    watchBackfillMinutes?: number;
 }
 
 export type DseekControl = Pick<OpencodePlugin,
@@ -42,10 +50,35 @@ export interface DseekSessionState {
     lastError?: string;
     createdAt?: number;
     title?: string;
+    parentId?: string;
+    subagent?: boolean;
+    external?: boolean;
+    transcriptPath?: string;
+    lastTranscriptAt?: number;
+}
+
+export interface DseekTranscriptFileState {
+    path: string;
+    sessionId: string;
+    size: number;
+    mtimeMs: number;
+    ino: number;
+    lastSeq: number;
+    lastSeenAt: number;
+    lastActivity: number;
+    directory?: string;
+    title?: string;
+    model?: string;
+    parentId?: string;
+    subagent?: boolean;
+    usage?: ContextSnapshot;
+    endedAt?: number;
 }
 
 export interface DseekPluginState {
     sessions: Record<string, DseekSessionState>;
+    transcripts?: Record<string, DseekTranscriptFileState>;
+    ignored?: Record<string, number>;
 }
 
 export interface DseekQuestionOption {

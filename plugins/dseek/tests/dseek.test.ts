@@ -1,14 +1,36 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import {
+    DSEEK_SECRET_GUARD_PLUGIN_ID,
     DseekPlugin,
     dseekChildEnv,
     dseekModelRoute,
     dseekParseModel,
     dseekReasoningEffort,
     dseekReasoningPatchRow,
+    dseekSecretGuardPatchRow,
+    dseekSecretGuardPluginSource,
 } from '../src/index.js';
+import { decodeDseekSessionFile } from '../src/watcher.js';
+
+function writeZstdSession(dir: string, sessionId: string, lines: string[], compressed = true): string {
+    const sessionDir = join(dir, sessionId);
+    mkdirSync(sessionDir, { recursive: true });
+    const file = join(sessionDir, compressed ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl');
+    const payload = Buffer.from(`${lines.join('\n')}\n`, 'utf-8');
+    if (!compressed) {
+        writeFileSync(file, payload);
+        return file;
+    }
+    const chunks: Buffer[] = [];
+    for (let index = 0; index < lines.length; index += 20) {
+        chunks.push(zstdCompressSync(Buffer.from(`${lines.slice(index, index + 20).join('\n')}\n`, 'utf-8')));
+    }
+    writeFileSync(file, Buffer.concat(chunks));
+    return file;
+}
 
 function fakeControl() {
     const rows = new Map<string, any>();
@@ -486,12 +508,17 @@ describe('DeepSeek Harness plugin', () => {
             const argv = JSON.parse(readFileSync(argsFile, 'utf-8')) as string[];
             const patchIndex = argv.indexOf('--patch');
             expect(patchIndex).toBeGreaterThan(0);
-            const patch = (JSON.parse(readFileSync(argv[patchIndex + 1], 'utf-8')) as Array<{
-                id: string;
-                config: { providers: Record<string, { models: Array<{ reasoningEfforts?: unknown }> }> };
-            }>)[0];
-            expect(patch.id).toBe('llm-pi-ai');
-            expect(patch.config.providers['opencode-go'].models[0].reasoningEfforts).toEqual({ max: 'max' });
+            const patchRows = JSON.parse(readFileSync(argv[patchIndex + 1], 'utf-8')) as Array<Record<string, any>>;
+            const patch = patchRows.find((row) => row.id === 'llm-pi-ai');
+            expect(patch?.id).toBe('llm-pi-ai');
+            expect(patch?.config.providers['opencode-go'].models[0].reasoningEfforts).toEqual({ max: 'max' });
+            const guardRow = patchRows.find((row) => Array.isArray(row.insert));
+            expect(guardRow?.insert[0]).toMatchObject({ id: DSEEK_SECRET_GUARD_PLUGIN_ID });
+            const guardPath = guardRow?.insert[0].name as string;
+            expect(existsSync(guardPath)).toBe(true);
+            expect(readFileSync(guardPath, 'utf-8')).toBe(dseekSecretGuardPluginSource());
+            expect(readFileSync(guardPath, 'utf-8')).toContain('.env.example');
+            expect(readFileSync(guardPath, 'utf-8')).toContain('tools/pre-execute');
             const promptFrame = first.find((frame) => frame.method === 'session/prompt');
             expect(promptFrame?.params).toEqual({
                 sessionId: expect.any(String),
@@ -708,7 +735,7 @@ describe('DeepSeek Harness plugin', () => {
 `);
         const { control } = fakeControl();
         const savedAgents = control.listAgents;
-        const plugin = await activatePlugin(dir, bin, { timeoutMs: 250, permissionTimeoutMs: 120 }, control);
+        const plugin = await activatePlugin(dir, bin, { timeoutMs: 1500, permissionTimeoutMs: 500 }, control);
         try {
             const session = await plugin.createSession(dir);
             const live: any[] = [];
@@ -785,6 +812,215 @@ describe('DeepSeek Harness plugin', () => {
             } finally {
                 await reloaded.shutdown();
             }
+        } finally {
+            await plugin.shutdown();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('builds the DeepSeek Harness secret guard plugin and skips it when disabled', async () => {
+        const source = dseekSecretGuardPluginSource();
+        expect(source).toContain(`export const name = "${DSEEK_SECRET_GUARD_PLUGIN_ID}"`);
+        expect(source).toContain('.env.example');
+        expect(source).toContain('tools/pre-execute');
+        expect(source).toContain('apply_patch');
+        expect(source).not.toMatch(/\/\/|\/\*/);
+        expect(dseekSecretGuardPatchRow('/tmp/guard.mjs')).toEqual({
+            insert: [{ id: DSEEK_SECRET_GUARD_PLUGIN_ID, name: '/tmp/guard.mjs' }],
+        });
+        const stripped = source
+            .replace(/export const /g, 'const ')
+            .replace(/export function /g, 'function ');
+        const factory = new Function(`${stripped}; return { apply, name };`) as () => {
+            name: string;
+            apply: (ctx: { on: (name: string, fn: (...args: any[]) => Promise<any>, prepend?: boolean) => void }) => void;
+        };
+        const mod = factory();
+        expect(mod.name).toBe(DSEEK_SECRET_GUARD_PLUGIN_ID);
+        const listeners: Array<{ name: string; fn: (...args: any[]) => Promise<any>; prepend?: boolean }> = [];
+        mod.apply({
+            on: (name, fn, prepend) => {
+                listeners.push({ name, fn, prepend });
+            },
+        });
+        expect(listeners[0]).toMatchObject({ name: 'tools/pre-execute', prepend: true });
+        const pre = listeners[0].fn;
+        const decide = (name: string, args: Record<string, unknown>) =>
+            pre({ name, arguments: args }, async () => ({ kind: 'allow' })) as Promise<{ kind: string }>;
+        expect(await decide('read', { file_path: '/repo/.env' })).toMatchObject({ kind: 'deny' });
+        expect(await decide('read', { file_path: '/repo/sub/.env.local' })).toMatchObject({ kind: 'deny' });
+        expect(await decide('read', { file_path: '/repo/.env.example' })).toEqual({ kind: 'allow' });
+        expect(await decide('edit', { file_path: '.env' })).toMatchObject({ kind: 'deny' });
+        expect(await decide('write', { file_path: '/repo/src/a.ts' })).toEqual({ kind: 'allow' });
+        expect(await decide('apply_patch', { input: '*** Begin Patch\n*** Update File: config/.env.production\n*** End Patch' }))
+            .toMatchObject({ kind: 'deny' });
+        expect(await decide('apply_patch', { input: '*** Begin Patch\n*** Update File: src/a.ts\n*** End Patch' }))
+            .toEqual({ kind: 'allow' });
+        expect(await decide('bash', { command: 'cat .env' })).toEqual({ kind: 'allow' });
+        expect(await decide('grep', { pattern: 'SECRET', path: '.env' })).toMatchObject({ kind: 'deny' });
+
+        const dir = mkdtempSync(join(tmpdir(), 'dseek-guard-off-'));
+        const argsFile = join(dir, 'argv.json');
+        const { bin } = fakeDsh(dir, `
+  emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } }, 1);
+  completeWait();
+`, { argsFile });
+        const plugin = await activatePlugin(dir, bin, { secretGuard: false });
+        try {
+            const session = await plugin.createSession(dir);
+            expect(await plugin.sendPrompt(session.id, 'hello')).toMatchObject({ admitted: true });
+            await waitFor(async () => (await plugin.readEvents(session.id)).some((entry) => entry.event.kind === 'step'));
+            await waitFor(() => (plugin as unknown as { runs: Map<string, unknown> }).runs.size === 0);
+            const argv = JSON.parse(readFileSync(argsFile, 'utf-8')) as string[];
+            expect(argv.includes('--patch')).toBe(false);
+            expect(existsSync(join(dir, 'dsh-secret-guard.mjs'))).toBe(false);
+        } finally {
+            await plugin.shutdown();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('streams DeepSeek Harness subagent child sessions and finishes them', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'dseek-subagent-'));
+        const childId = 'session-child-0001';
+        const { bin } = fakeDsh(dir, `
+  notify('subagent.started', { parentSessionId: sid, childSessionId: ${JSON.stringify(childId)} });
+  notify('session.event', {
+    sessionId: ${JSON.stringify(childId)},
+    event: {
+      type: 'assistant/message',
+      seq: 1,
+      time: Date.now(),
+      data: {
+        message: {
+          id: 'child-a1',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'child answer' }],
+          source: { kind: 'model', provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash' },
+        },
+        usage: { inputTokens: 4, outputTokens: 2, reasoningTokens: 0 },
+      },
+    },
+  });
+  notify('session.event', {
+    sessionId: ${JSON.stringify(childId)},
+    event: { type: 'tool/call', seq: 2, time: Date.now(), data: { callId: 'cc1', name: 'read', arguments: '{}' } },
+  });
+  notify('session.event', {
+    sessionId: ${JSON.stringify(childId)},
+    event: {
+      type: 'tool/result',
+      seq: 3,
+      time: Date.now(),
+      data: { message: { role: 'tool', toolCallId: 'cc1', content: [{ type: 'text', text: 'child tool output' }] } },
+    },
+  });
+  notify('subagent.finished', {
+    parentSessionId: sid,
+    childSessionId: ${JSON.stringify(childId)},
+    agentId: ${JSON.stringify(childId)},
+    provider: 'local',
+    status: 'ok',
+    stopReason: 'completed',
+  });
+  emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } }, 10);
+  completeWait();
+`);
+        const plugin = await activatePlugin(dir, bin);
+        try {
+            const session = await plugin.createSession(dir);
+            const live: any[] = [];
+            plugin.subscribeEvents((event) => live.push(event));
+            expect(await plugin.sendPrompt(session.id, 'delegate')).toMatchObject({ admitted: true });
+            await waitFor(async () => (await plugin.readEvents(session.id)).some((entry) => entry.event.kind === 'step'));
+            await waitFor(async () => (await plugin.readEvents(childId)).some((entry) => entry.event.kind === 'step'));
+            await waitFor(() => (plugin as unknown as { runs: Map<string, unknown> }).runs.size === 0);
+            const childRow = await plugin.getSession(childId);
+            expect(childRow).toMatchObject({ id: childId, parent_id: session.id });
+            expect(childRow?.title).toContain('Subagent');
+            const childEvents = await plugin.readEvents(childId);
+            expect(childEvents.some((entry) => entry.event.kind === 'text' && entry.event.text === 'child answer')).toBe(true);
+            expect(childEvents.some((entry) => entry.event.kind === 'tool' && entry.event.status === 'completed')).toBe(true);
+            expect(childEvents.some((entry) => entry.event.kind === 'step' && entry.event.finish === 'stop')).toBe(true);
+            expect(await plugin.readContextSnapshot(childId)).toMatchObject({ input: 4, output: 2 });
+            const rows = await plugin.listSessions(dir);
+            expect(rows.some((row) => row.id === childId && row.parent_id === session.id)).toBe(true);
+            expect(live.some((event) =>
+                event.type === 'message.part.updated'
+                && event.properties?.sessionID === childId
+                && event.properties?.part?.type === 'text')).toBe(true);
+        } finally {
+            await plugin.shutdown();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('mirrors external DeepSeek Harness zstd session logs and skips owned sessions', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'dseek-watch-'));
+        const dshHome = join(dir, 'dsh-home');
+        const sessionsRoot = join(dshHome, 'sessions');
+        const projectDir = join(sessionsRoot, '--project--');
+        const now = Date.now();
+        const externalId = 'session-external-0001';
+        const externalLines = [
+            JSON.stringify({ type: 'session', version: 4, id: externalId, createdAt: now - 5000, cwd: dir }),
+            JSON.stringify({ type: 'user/message', seq: 1, time: now - 3000, data: { content: [{ type: 'text', text: 'from terminal' }], source: { kind: 'user' } } }),
+            JSON.stringify({
+                type: 'assistant/message',
+                seq: 2,
+                time: now - 2000,
+                data: {
+                    message: {
+                        role: 'assistant',
+                        content: [{ type: 'reasoning', text: 'ext reasoning' }, { type: 'text', text: 'external answer' }],
+                        source: { kind: 'model', provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash' },
+                    },
+                    usage: { inputTokens: 7, outputTokens: 3, reasoningTokens: 1 },
+                },
+            }),
+            JSON.stringify({ type: 'session/title', seq: 3, time: now - 1500, data: { title: 'External terminal' } }),
+            JSON.stringify({ type: 'turn/end', seq: 4, time: now - 1000, data: { reason: { kind: 'completed' } } }),
+        ];
+        const file = writeZstdSession(projectDir, externalId, externalLines, true);
+        const decoded = decodeDseekSessionFile(readFileSync(file), true);
+        expect(decoded?.toString('utf-8')).toContain('external answer');
+        expect(decoded?.toString('utf-8')).toContain('turn/end');
+        expect(decodeDseekSessionFile(Buffer.from('not-zstd'), true)).toBeNull();
+
+        const { bin } = fakeDsh(dir, `
+  emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } }, 1);
+  completeWait();
+`);
+        const plugin = await activatePlugin(dir, bin, {
+            dshHome,
+            sessionsDir: sessionsRoot,
+            watchRoot: dir,
+            watchPollMs: 250,
+            watchBackfillMinutes: 5,
+        });
+        try {
+            await waitFor(async () => (await plugin.readEvents(externalId)).some((entry) => entry.event.kind === 'text'));
+            const events = await plugin.readEvents(externalId);
+            expect(events.some((entry) => entry.event.kind === 'user' && entry.event.text === 'from terminal')).toBe(true);
+            expect(events.some((entry) => entry.event.kind === 'text' && entry.event.text === 'external answer')).toBe(true);
+            expect(events.some((entry) => entry.event.kind === 'reasoning' && entry.event.text === 'ext reasoning')).toBe(true);
+            expect(events.some((entry) => entry.event.kind === 'step' && entry.event.finish === 'stop')).toBe(true);
+            const row = await plugin.getSession(externalId);
+            expect(row).toMatchObject({ id: externalId, title: 'External terminal', external: true });
+            expect(row?.model).toContain('deepseek-v4.1-flash');
+            expect(await plugin.readContextSnapshot(externalId)).toMatchObject({ input: 7, output: 3, reasoning: 1 });
+            expect((await plugin.listSessions(dir)).some((item) => item.id === externalId)).toBe(true);
+
+            const session = await plugin.createSession(dir);
+            const ownId = (plugin as unknown as { state: { sessions: Record<string, { dshSessionId: string }> } })
+                .state.sessions[session.id].dshSessionId;
+            writeZstdSession(projectDir, ownId, [
+                JSON.stringify({ type: 'session', version: 4, id: ownId, createdAt: now, cwd: dir }),
+                JSON.stringify({ type: 'user/message', seq: 1, time: now, data: { content: [{ type: 'text', text: 'own' }], source: { kind: 'user' } } }),
+            ], true);
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            expect(await plugin.readEvents(ownId)).toEqual([]);
+            expect(await plugin.getSession(ownId)).toBeNull();
         } finally {
             await plugin.shutdown();
             rmSync(dir, { recursive: true, force: true });
