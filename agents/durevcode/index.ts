@@ -1,4 +1,5 @@
 import './console-stamp';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
@@ -13,7 +14,7 @@ import type { HuggingFaceConfig, HuggingFaceDtype } from '@ton-ai/huggingface';
 import { OPENCODE_SERVER_DEFAULT_URL } from '@ton-ai/opencode';
 import { acquireDurevcodeLock, lockPathFor, releaseDurevcodeLock, sharedChatLockPath, DurevcodeLock } from './lock';
 import { AGENT_EVENTS, PLUGIN_EVENTS } from '@ton-ai/core';
-import type { McpServerConfig } from '@ton-ai/core';
+import type { McpProcess, McpProcessSpawner, McpServerConfig } from '@ton-ai/core';
 
 function loadDotEnv(): void {
     const file = join(__dirname, '.env');
@@ -150,6 +151,13 @@ function sessionIdList(): string[] {
     return multiple;
 }
 
+const nodeProcessSpawner: McpProcessSpawner = (command, args, options) =>
+    nodeSpawn(command, args, {
+        env: { ...process.env, ...(options.env ?? {}) },
+        cwd: options.cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+    }) as unknown as McpProcess;
+
 function ragMcpServers(): Record<string, McpServerConfig> | undefined {
     const server = process.env.DUREVCODE_RAG_SERVER?.trim();
     if (!server) return undefined;
@@ -158,6 +166,7 @@ function ragMcpServers(): Record<string, McpServerConfig> | undefined {
     return {
         'rag-memory': {
             transport: 'stdio',
+            spawn: nodeProcessSpawner,
             command,
             args: [server],
             ...(memoryFile ? { env: { RAG_MEMORY_FILE: memoryFile } } : {}),
