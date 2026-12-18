@@ -8,18 +8,6 @@ Join us on this exciting journey and explore new horizons in TON development! Yo
 
 Create what you believe!
 
-## Versioning
-
-Every workspace in `ton-ai-core` (`packages/*`, `plugins/*`, `agents/*`, `mcp/*`) uses global SemVer versioning configured in [`versioning.config.json`](versioning.config.json).
-
-- **MAJOR** (`1.4.2 -> 2.0.0`): breaking public API changes — removed/renamed exports, changed exported signatures/types, or breaking `package.json` API entry changes.
-- **MINOR** (`1.4.2 -> 1.5.0`): backwards-compatible additions — new exported functions/classes/types/constants/modules or new package export entries.
-- **PATCH** (`1.4.2 -> 1.4.3`): internal fixes without public API changes.
-
-Successful `npm run build` runs the auto-version step through `postbuild`; agents without a build step run it through `prestart` or `predeploy`. The `tgs-gallary` mini app runs the same global bump in `predeploy` and then regenerates its browser stamp `app/version.js`; generated `app/version.js` and `app/wasm-identity.js` are excluded from change analysis via `versioning.config.json`. Changes are compared against the workspace baseline snapshot: public TypeScript/JavaScript exports (functions and overloads, optional/rest parameters, classes and members, interfaces and type literals, unions, enums, variables, arrow functions, object shapes and literal types, re-exports, default exports, CommonJS assignments), Rust `pub` items, C header declarations, and `package.json` API fields are inspected; test and helper script folders are ignored. Safe additions classify as MINOR, removed/changed signatures, required members, types or entry points classify as MAJOR, and body-only changes classify as PATCH. If several changes are present, the highest level wins. For workspaces with no source files at all, `thresholds.minorLines` / `thresholds.majorLines` remain a fallback (overridable with `TON_AI_VERSION_MINOR_LINES` / `TON_AI_VERSION_MAJOR_LINES`).
-
-Explicit overrides take priority: `--major`, `--minor`, `--patch`, `--bump=<level>` on the CLI or `TON_AI_VERSION_BUMP=major|minor|patch` during a build. The helper lives in `scripts/auto-version.mjs`; `node scripts/auto-version.mjs --sync-baselines` records the current source tree as the baseline without bumping, `node scripts/auto-version.mjs <workspace-path> --dry-run` shows the planned bump, and running without a path detects the workspace from the current package directory. A bump updates `package.json`, `configs/*.json` tarball references and matching config versions, and lock files. Baselines are stored in the local git directory (`ton-ai-version-baseline.json`) and automatic bumps are skipped outside a git checkout.
-
 ## Get started
 
 ```bash

@@ -495,13 +495,7 @@ describe('global workspace auto-versioning', () => {
             'agents/tgs-gallary/app/wasm-identity.js',
         ]);
         const readme = readFileSync(join(repoRoot, 'README.md'), 'utf8');
-        expect(readme).toContain('versioning.config.json');
-        expect(readme).toContain('MAJOR');
-        expect(readme).toContain('MINOR');
-        expect(readme).toContain('PATCH');
-        expect(readme).toContain('TON_AI_VERSION_BUMP');
-        expect(readme).toContain('--major');
-        expect(readme).not.toContain('DUREVCODE_VERSION_');
+        expect(readme).not.toContain('## Versioning');
         let seen = 0;
         for (const group of ['packages', 'plugins', 'agents', 'mcp']) {
             const base = join(repoRoot, group);
