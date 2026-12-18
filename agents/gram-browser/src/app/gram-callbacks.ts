@@ -1,4 +1,4 @@
-import type { PeerInfo, Message, TelegramUICallbacks, CustomEmojiEntity, LocalMediaItem, DialogFilterInfo } from '@ton-ai/gram-ui';
+import type { PeerInfo, Message, SelectedTopic, TelegramUICallbacks, CustomEmojiEntity, LocalMediaItem, DialogFilterInfo } from '@ton-ai/gram-ui';
 import { wallpaperIdentity, storyItemFromRaw, storiesFromAllStories, sniffMp4VideoCodec, orderStoryVideoDocuments, encodeWaveformBytes, isVoiceMessage } from '@ton-ai/gram-ui';
 import { serializePeer } from '@ton-ai/telegram/dist/types';
 import { ensureHevcWasm } from './hevc-loader';
@@ -9,6 +9,7 @@ import {
   applyReadReceipt, attachScrollRead, cancelScrollRead, addOrphanedDialog,
   resolveFwdHeader, saveStoriesCache, fetchStories,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, saveScrollPosition,
+  parseMessageReplies, hydrateMessageReplies,
   findDialogEntry, findDialog, patchDialogByPeer, moveDialogFolderLocal, loadArchiveDialogs,
 } from './gram-utils';
 import { injectCachedPhotoUrls, prefetchPhotoCaches, injectCachedDocumentSources } from './gram-events';
@@ -16,6 +17,7 @@ import { getTypingStr } from './gram-typing';
 import { mergeHistoryMessages, insertHistoryMessage, minPositiveHistoryId } from './gram-history';
 import { ensureStoryStreaming, storyStreamUrl } from './gram-story-stream';
 import { parseServerReactions, applyPeerReactionConfigFromFull, fetchPeerReactionConfig } from './gram-reactions';
+import { openPostComments } from './gram-comments';
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 
 const histLog = getLogger('gram-browser:history');
@@ -234,6 +236,7 @@ function markLocalFailed(s: GramState, entry: MediaSendEntry): void {
 }
 
 function messageFromUpdate(raw: any, topicId: number): Message {
+  const replies = parseMessageReplies(raw.replies);
   return {
     id: raw.id,
     fromId: null,
@@ -247,6 +250,7 @@ function messageFromUpdate(raw: any, topicId: number): Message {
     groupedId: raw.grouped_id,
     topicId: topicId > 1 ? topicId : undefined,
     reactions: parseServerReactions(raw.reactions),
+    ...(replies ? { replies } : {}),
     views: typeof raw.views === 'number' ? raw.views : undefined,
   };
 }
@@ -748,6 +752,7 @@ export function createCallbacks(
       const optimistic: Message = {
         id: optimisticId, fromId: null, sender: t(S.SENDER_YOU),
         date: Math.floor(Date.now() / 1000), message: text, out: true, peerId: null,
+        topicId: topicId > 1 ? topicId : undefined,
         ...(uiEntities ? { entities: uiEntities } : {}),
       };
       const msgs = [...(s.tgui.current?.state.messages || []), optimistic];
@@ -1180,20 +1185,34 @@ export function createCallbacks(
               histLog.debug('[hist-dbg] empty-text msg id=' + raw.id, JSON.stringify(raw).slice(0, 12000));
             }
           }
-          const msgs = data.messages.map((m: any) => ({
-            id: m.id || 0, fromId: m.from_id,
-            sender: resolveSenderName(m.from_id, m.sender),
-            date: m.date || 0, message: m.message || '',
-            out: !!m.out, peerId: null, media: m.media, action: m.action, entities: m.entities,
-            replyToMsgId: repliedMsgIdOfRaw(m) || undefined,
-            topicId: topicIdOfRaw(m) || undefined,
-            replyMarkup: (m as any).reply_markup,
-            richMessage: (m as any).rich_message,
-            groupedId: m.grouped_id, fwdFrom: m.fwd_from,
-            reactions: parseServerReactions(m.reactions),
-            views: typeof m.views === 'number' ? m.views : undefined,
-            ...resolveFwdHeader(s, m.fwd_from, data.users, data.chats),
-          })).reverse();
+          const commentThreadId = topicId > 1
+            && s.selectedTopicRef.current?.kind === 'comments'
+            && s.selectedTopicRef.current.peerKey === peerKey
+            ? topicId
+            : 0;
+          const msgs = data.messages.map((m: any) => {
+            const mappedTopic = topicIdOfRaw(m) || (commentThreadId > 1 ? commentThreadId : 0);
+            const parsedReplies = parseMessageReplies(m.replies);
+            const replies = parsedReplies ? hydrateMessageReplies(parsedReplies, data.users, data.chats) : undefined;
+            return {
+              id: m.id || 0, fromId: m.from_id,
+              sender: resolveSenderName(m.from_id, m.sender),
+              date: m.date || 0, message: m.message || '',
+              out: !!m.out, peerId: null, media: m.media, action: m.action, entities: m.entities,
+              replyToMsgId: repliedMsgIdOfRaw(m) || undefined,
+              topicId: mappedTopic || undefined,
+              replyMarkup: (m as any).reply_markup,
+              richMessage: (m as any).rich_message,
+              groupedId: m.grouped_id, fwdFrom: m.fwd_from,
+              reactions: parseServerReactions(m.reactions),
+              ...(replies ? { replies } : {}),
+              views: typeof m.views === 'number' ? m.views : undefined,
+              ...resolveFwdHeader(s, m.fwd_from, data.users, data.chats),
+            };
+          }).reverse();
+          const freshThreadMsgs = commentThreadId > 1
+            ? msgs.filter((m: Message) => Number(m.id) !== commentThreadId)
+            : msgs;
           let result: Message[];
           const live = s.messagesCache.current.get(cacheKey);
           const liveList: Message[] = Array.isArray(live) ? live : [];
@@ -1202,11 +1221,11 @@ export function createCallbacks(
             ? liveList.filter(m => (Number(m.id) || 0) > freshMaxId)
             : liveList;
           const currentIds = new Set(current.map(m => Number(m.id) || 0));
-          const addedFresh = msgs.filter((m: Message) => !currentIds.has(Number(m.id) || 0)).length;
-          if (msgs.length === 0 || (maxId > 0 && addedFresh === 0)) {
+          const addedFresh = freshThreadMsgs.filter((m: Message) => !currentIds.has(Number(m.id) || 0)).length;
+          if (freshThreadMsgs.length === 0 || (maxId > 0 && addedFresh === 0)) {
             s.historyEndRef.current.add(cacheKey);
           }
-          if (msgs.length === 0 && maxId === 0) {
+          if (freshThreadMsgs.length === 0 && maxId === 0) {
             if (current.length === 0) {
               await setMessageCache(s, cacheKey, []);
               s.maxFetchedIdRef.current.delete(cacheKey);
@@ -1218,7 +1237,10 @@ export function createCallbacks(
               return name === m.sender ? m : { ...m, sender: name };
             });
             await setMessageCache(s, cacheKey, merged);
-            const minId = minPositiveHistoryId(merged);
+            const pagingMsgs = commentThreadId > 1
+              ? merged.filter((m: Message) => Number(m.id) !== commentThreadId)
+              : merged;
+            const minId = minPositiveHistoryId(pagingMsgs);
             if (minId > 0) {
               s.maxFetchedIdRef.current.set(cacheKey, minId);
             } else {
@@ -1281,7 +1303,7 @@ export function createCallbacks(
         }
       }
     },
-    selectPeer: (peer: PeerInfo) => {
+    selectPeer: (peer: PeerInfo, topic?: SelectedTopic | null) => {
       cancelScrollRead(s);
       const prevPeer = s.selectedPeerRef.current;
       if (prevPeer) {
@@ -1294,12 +1316,38 @@ export function createCallbacks(
       try {
         s.tgui.current?.dispatch({ type: 'CLEAR_BUTTON_INACTIVE' });
       } catch {}
-      s.selectedPeerRef.current = peer;
-      s.selectedTopicRef.current = null;
       const peerKey = `${peer.type}_${peer.id}`;
+      const thread = topic && topic.peerKey === peerKey ? topic : null;
+      s.selectedPeerRef.current = peer;
+      s.selectedTopicRef.current = thread;
       const typingNow = getTypingStr(peerKey, peer.type, s.typingMap?.current || new Map());
       s.lastHeaderTyping.current = typingNow;
       s.tgui.current?.setTypingText(typingNow);
+      if (thread) {
+        const threadKey = topicCacheKey(peerKey, thread.topicId);
+        const savedThreadRestore = s.scrollRestoreRef.current.get(threadKey);
+        s.tgui.current?.setScrollRestore(savedThreadRestore != null ? String(savedThreadRestore) : null);
+        void fetchPeerWallpaper(s, peer);
+        if (peer.type === 'chat') void fetchPeerReactionConfig(s, peer);
+        void fetchAccountWallpapers(s);
+        void fetchSelfWallpaper(s);
+        const cached = noCache ? null : s.messagesCache.current.get(threadKey);
+        const rawMsgs = Array.isArray(cached) ? cached : [];
+        prefetchPhotoCaches(s, rawMsgs).catch(() => {});
+        injectCachedDocumentSources(s, rawMsgs);
+        const { messages: cachedMsgs, cachedIds } = injectCachedPhotoUrls(rawMsgs);
+        const cachedSources: Record<number, string> = {};
+        for (const msgId of cachedIds) cachedSources[msgId] = 'memory';
+        s.tgui.current!.dispatch({ type: 'SET_MESSAGES', messages: cachedMsgs, photoSources: cachedSources });
+        if (!s.historyEndRef.current.has(threadKey)) {
+          s.tgui.current!.setLoadingMessages(true);
+          getCallbacks().loadHistory();
+        } else {
+          s.tgui.current!.setLoadingMessages(false);
+        }
+        requestAnimationFrame(() => attachScrollRead(s));
+        return;
+      }
       const savedRestore = s.scrollRestoreRef.current.get(topicCacheKey(peerKey, 0));
       s.tgui.current?.setScrollRestore(savedRestore != null ? String(savedRestore) : null);
       if (peer.forum) {
@@ -1419,6 +1467,7 @@ export function createCallbacks(
       }
       getCallbacks().loadHistory();
     },
+    openComments: (peer: PeerInfo, messageId: number) => { void openPostComments(s, peer, messageId); },
     sendTyping: () => {
       const p = s.selectedPeerRef.current;
       if (!p) return;

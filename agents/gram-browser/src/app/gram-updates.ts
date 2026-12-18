@@ -7,6 +7,7 @@ import {
   scheduleMessagesFlush, applyReadReceipt, addOrphanedDialog,
   fetchPeerInfo, dispatchAvatarDownload, resolveFwdHeader, applyUpdateMessagePoll,
   topicCacheKey, activeTopicId, topicIdOfRaw, repliedMsgIdOfRaw, messageInTopic, fetchStories,
+  parseMessageReplies, hydrateMessageReplies, commentsTopicIdForMessage,
   findDialogEntry, adjustArchiveUnread, applyFolderPeersUpdate, applyDialogFilterUpdate, ARCHIVE_FOLDER_ID,
 } from './gram-utils';
 import { isTypingUpdate, handleTypingUpdate } from './gram-typing';
@@ -369,17 +370,24 @@ export function createHandleUpdate(s: GramState) {
             } catch {}
           }
           const parsedReactions = parseServerReactions(msg.reactions);
+          const parsedRepliesRaw = parseMessageReplies(msg.replies);
+          const parsedReplies = parsedRepliesRaw
+            ? hydrateMessageReplies(parsedRepliesRaw, u.users, u.chats)
+            : undefined;
+          const rawTopic = topicIdOfRaw(msg);
+          const msgTopic = rawTopic || commentsTopicIdForMessage(s, cacheKey, msg);
           const m: Message = {
             id: msg.id || 0, fromId: msg.from_id,
             sender,
             date: msg.date || 0, edit_date: (msg as any).edit_date || 0, message: msg.message || '',
             out: !!msg.out, peerId: msg.peer_id, media: msg.media, action: msg.action, entities: msg.entities,
             replyToMsgId: repliedMsgIdOfRaw(msg) || undefined,
-            topicId: topicIdOfRaw(msg) || undefined,
+            topicId: msgTopic || undefined,
             replyMarkup: (msg as any).reply_markup,
             richMessage: (msg as any).rich_message,
             groupedId: msg.grouped_id, fwdFrom: msg.fwd_from,
             ...(parsedReactions !== undefined ? { reactions: parsedReactions } : {}),
+            ...(parsedReplies ? { replies: parsedReplies } : {}),
             views: typeof msg.views === 'number' ? msg.views : undefined,
             ...resolveFwdHeader(s, msg.fwd_from, u.users, u.chats),
           };
@@ -406,7 +414,6 @@ export function createHandleUpdate(s: GramState) {
           } catch {}
           let isNew = false;
           let updated: Message[] = [];
-          const msgTopic = Number(m.topicId) || 0;
           const targetKey = topicCacheKey(cacheKey, msgTopic);
           if (cacheKey) {
             const prevList = s.messagesCache.current.get(targetKey);

@@ -1,7 +1,7 @@
 import { getLogger, isNoDialogsCache } from '@ton-ai/gram-debug';
 import { tpl, S } from '@ton-ai/gram-lang';
 import { buildPeerBlurThumb, requestPhoto, storiesFromAllStories } from '@ton-ai/gram-ui';
-import type { Dialog, DialogFilterInfo, Message, PeerInfo, PeerStories, SelectedTopic, ArchiveFolder } from '@ton-ai/gram-ui';
+import type { Dialog, DialogFilterInfo, Message, MessageReplies, PeerInfo, PeerStories, SelectedTopic, ArchiveFolder } from '@ton-ai/gram-ui';
 import { dbGet, dbSet, dbDel, dbGetMany, dbKeys } from '@/utils/db';
 import { MESSAGE_CACHE_PREFIX, DIALOG_CACHE_KEY, STORIES_CACHE_KEY, EMOJI_PACK_MAP_KEY, ORPHANED_KEY, ORPHAN_MAX, ORPHAN_TTL_MS } from './gram-constants';
 import { maxPositiveHistoryId, trimHistoryMessages, HISTORY_MAX_CACHED_PEERS } from './gram-history';
@@ -44,6 +44,85 @@ export function messageInTopic(msgId: number, replyToMsgId: number, topicId: num
   const mid = Number(msgId) || 0;
   if (mid === tid) return true;
   return (Number(replyToMsgId) || 0) === tid;
+}
+
+export function parseMessageReplies(raw: any): MessageReplies | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  if (raw._ && raw._ !== 'messageReplies' && raw.replies === undefined) return undefined;
+  const channelId = raw.channel_id != null ? String(raw.channel_id) : undefined;
+  const comments = raw.comments === true || raw.comments === 1 || channelId != null;
+  const out: MessageReplies = {
+    comments,
+    count: Math.max(0, Number(raw.replies) || 0),
+  };
+  if (raw.replies_pts != null && Number.isFinite(Number(raw.replies_pts))) out.pts = Number(raw.replies_pts);
+  if (channelId) out.channelId = channelId;
+  if (raw.max_id != null && Number.isFinite(Number(raw.max_id))) out.maxId = Number(raw.max_id);
+  if (raw.read_max_id != null && Number.isFinite(Number(raw.read_max_id))) out.readMaxId = Number(raw.read_max_id);
+  const recent = Array.isArray(raw.recent_repliers) ? raw.recent_repliers : [];
+  const recentRepliers: NonNullable<MessageReplies['recentRepliers']> = [];
+  for (const peer of recent) {
+    if (!peer || typeof peer !== 'object') continue;
+    if (peer._ === 'peerUser' && peer.user_id != null) {
+      recentRepliers.push({ type: 'user', id: String(peer.user_id) });
+    } else if (peer._ === 'peerChannel' && peer.channel_id != null) {
+      recentRepliers.push({ type: 'channel', id: String(peer.channel_id) });
+    } else if (peer._ === 'peerChat' && peer.chat_id != null) {
+      recentRepliers.push({ type: 'chat', id: String(peer.chat_id) });
+    }
+  }
+  if (recentRepliers.length > 0) out.recentRepliers = recentRepliers;
+  return out;
+}
+
+export function hydrateMessageReplies(
+  replies: MessageReplies | undefined,
+  users?: any[],
+  chats?: any[],
+): MessageReplies | undefined {
+  if (!replies?.recentRepliers?.length) return replies;
+  let changed = false;
+  const requested = new Set<string>();
+  const recentRepliers = replies.recentRepliers.map((replier) => {
+    const source = replier.type === 'user'
+      ? (users || []).find((u: any) => u && String(u.id) === replier.id)
+      : (chats || []).find((c: any) => c && String(c.id) === replier.id);
+    if (!source) return replier;
+    const name = replier.type === 'user'
+      ? ([source.first_name, source.last_name].filter(Boolean).join(' ') || source.username || '')
+      : (source.title || source.username || '');
+    const photo = source.photo;
+    const blurUrl = photo ? buildPeerBlurThumb(photo) || undefined : undefined;
+    if (photo?.photo_id) {
+      const key = `${replier.type}_${replier.id}`;
+      if (!requested.has(key)) {
+        requested.add(key);
+        dispatchAvatarDownload(replier.type, replier.id, photo);
+      }
+    }
+    if ((name || '') === (replier.name || '') && (blurUrl || '') === (replier.blurUrl || '')) return replier;
+    changed = true;
+    return {
+      ...replier,
+      ...(name ? { name } : {}),
+      ...(blurUrl ? { blurUrl } : {}),
+    };
+  });
+  if (!changed) return replies;
+  return { ...replies, recentRepliers };
+}
+
+export function commentsTopicIdForMessage(s: GramState, peerKey: string, raw: any): number {
+  const topic = s.selectedTopicRef?.current;
+  if (!topic || topic.kind !== 'comments' || topic.peerKey !== peerKey) return 0;
+  const topId = Number(topic.topicId) || 0;
+  if (topId <= 0) return 0;
+  if (Number(raw?.id) === topId) return topId;
+  const rt = raw?.reply_to;
+  if (!rt) return 0;
+  if (Number(rt.reply_to_top_id) === topId) return topId;
+  if (Number(rt.reply_to_msg_id) === topId) return topId;
+  return 0;
 }
 
 export function getFirstVisibleMsgId(): number {
