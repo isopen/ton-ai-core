@@ -4,6 +4,7 @@
   "description": "Telegram MTProto connection test agent",
   "main": "index.ts",
   "scripts": {
+    "prestart": "node ../../scripts/auto-version.mjs",
     "start": "npx tsx index.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },

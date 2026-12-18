@@ -15,6 +15,7 @@
     "private": true,
     "scripts": {
         "build": "tsc && node scripts/copy-config.mjs",
+        "postbuild": "node ../../scripts/auto-version.mjs",
         "clean": "rm -rf dist"
     },
     "devDependencies": {

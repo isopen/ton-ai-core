@@ -4,6 +4,7 @@
   "description": "Bridge transport agent for cross-transport relay between TCP and WebSocket",
   "main": "index.js",
   "scripts": {
+    "prestart": "node ../../scripts/auto-version.mjs",
     "start": "npx ts-node index.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },

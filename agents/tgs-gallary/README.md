@@ -362,7 +362,7 @@ npx http-server app -p 8080     # or: python3 -m http.server 8080 -d app
 ```text
 cd agents/tgs-gallary
 npx tgcloud login        # once, token prompt
-npm run deploy           # predeploy: sync + check, then tgcloud push app/ (emoji packs included)
+npm run deploy           # predeploy: auto-version + sync + check, then tgcloud push app/ (emoji packs included)
 ```
 
 `npm run deploy` is the supported path: plain `npx tgcloud push` skips the npm

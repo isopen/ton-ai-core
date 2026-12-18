@@ -11,12 +11,6 @@ export function parseVersion(text) {
     return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
-export function nextVersion(text) {
-    const v = parseVersion(text);
-    if (!v) throw new Error('invalid version: ' + JSON.stringify(text));
-    return v[0] + '.' + v[1] + '.' + (v[2] + 1);
-}
-
 export function writeVersionFile(agentDir, version) {
     const clean = parseVersion(version);
     if (!clean) throw new Error('invalid version: ' + JSON.stringify(version));
@@ -31,14 +25,14 @@ export function writeVersionFile(agentDir, version) {
     return { version, builtAt };
 }
 
+export function stampAgentVersion(agentDir) {
+    const pkg = JSON.parse(readFileSync(join(agentDir, 'package.json'), 'utf8'));
+    return writeVersionFile(agentDir, pkg.version || '0.0.0');
+}
+
 function main() {
-    const pkgPath = join(agent, 'package.json');
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-    const version = nextVersion(pkg.version || '0.0.0');
-    pkg.version = version;
-    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
-    writeVersionFile(agent, version);
-    console.log('app version bumped to ' + version);
+    const stamped = stampAgentVersion(agent);
+    console.log('app version stamped (' + stamped.version + ')');
 }
 
 const entry = process.argv[1] ? pathToFileURL(process.argv[1]).href : '';

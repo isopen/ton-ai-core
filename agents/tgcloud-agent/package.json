@@ -7,7 +7,7 @@
   "scripts": {
     "sync": "node scripts/sync.mjs",
     "check": "node scripts/check-clean.mjs",
-    "predeploy": "npm run sync && npm run check"
+    "predeploy": "node ../../scripts/auto-version.mjs && npm run sync && npm run check"
   },
   "devDependencies": {
     "@tgcloud/cli": "^0.2.0",

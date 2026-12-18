@@ -7,6 +7,7 @@
   "license": "Boost Software License 1.0",
   "scripts": {
     "build": "rm -rf dist && tsc && mkdir -p dist/rust && cp -r src/rust/wasm dist/rust/wasm && mkdir -p dist/c && cp -r src/c/wasm dist/c/wasm",
+    "postbuild": "node ../../scripts/auto-version.mjs",
     "clean": "rm -rf dist"
   },
   "dependencies": {

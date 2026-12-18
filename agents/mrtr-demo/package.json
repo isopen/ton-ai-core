@@ -4,6 +4,7 @@
   "description": "Demo agent showing MCP multi round-trip requests: a server asks for confirmation via elicitation and the agent answers it",
   "main": "index.js",
   "scripts": {
+    "prestart": "node ../../scripts/auto-version.mjs",
     "start": "npx ts-node index.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },

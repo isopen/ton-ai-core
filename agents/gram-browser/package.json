@@ -7,7 +7,8 @@
     "predev": "node scripts/ensure-deps.mjs",
     "prebuild": "node scripts/ensure-deps.mjs",
     "dev": "webpack serve --mode development",
-    "build": "webpack --mode production"
+    "build": "webpack --mode production",
+    "postbuild": "node ../../scripts/auto-version.mjs"
   },
   "dependencies": {
     "@ton-ai/atom": "*",

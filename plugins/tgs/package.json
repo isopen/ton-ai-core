@@ -9,6 +9,7 @@
     ],
     "scripts": {
         "build": "rm -rf dist && tsc && mkdir -p dist/rust && cp -r src/rust/wasm dist/rust/wasm",
+        "postbuild": "node ../../scripts/auto-version.mjs",
         "clean": "rm -rf dist",
         "bench": "node tools/bench.mjs",
         "bench:corpus": "node tools/bench-corpus.mjs",

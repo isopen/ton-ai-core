@@ -14,6 +14,7 @@
   ],
   "scripts": {
     "build": "tsc",
+    "postbuild": "node ../../scripts/auto-version.mjs",
     "build:all": "npm run build:ts && npm run build:rust && npm run build:wasm && npm run check:artifacts",
     "build:ts": "tsc",
     "build:rust": "bash ./rust/build.sh",

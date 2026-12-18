@@ -4,6 +4,7 @@
   "description": "Stripper demo agent: strips comments from any programming language after every edit (CLI + watch mode)",
   "main": "index.ts",
   "scripts": {
+    "prestart": "node ../../scripts/auto-version.mjs",
     "start": "npx ts-node index.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },

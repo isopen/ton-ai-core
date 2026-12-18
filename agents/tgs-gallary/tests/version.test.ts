@@ -43,34 +43,37 @@ describe('tgs-gallary app versioning', () => {
         assert.ok(css.includes('.ver'), 'the badge must be styled');
     });
 
-    test('predeploy bumps the version before every deploy', () => {
+    test('predeploy uses the global auto-version before syncing', () => {
         const pkg = JSON.parse(readFileSync(PKG, 'utf8'));
-        assert.equal(pkg.scripts.predeploy, 'npm run sync && node scripts/version.mjs && npm run check');
+        assert.equal(pkg.scripts.predeploy, 'node ../../scripts/auto-version.mjs && npm run sync && npm run check');
         assert.equal(pkg.scripts.version, 'node scripts/version.mjs');
         const sync = readFileSync(join(AGENT_DIR, 'scripts', 'sync.mjs'), 'utf8');
         assert.ok(sync.includes('writeVersionFile'), 'sync must stamp the current version too');
+        const localVersion = readFileSync(VERSION_MJS, 'utf8');
+        assert.ok(!localVersion.includes('nextVersion'), 'local version.mjs must not keep its own patch bump');
+        assert.ok(!localVersion.includes('pkg.version = '), 'local version.mjs must not mutate package.json version');
     });
 
-    test('nextVersion bumps the patch component and rejects garbage', () => {
+    test('version.mjs stamps the current package version without bumping it', () => {
         const stdout = runModule([
-            `import { nextVersion, parseVersion } from ${JSON.stringify(url(VERSION_MJS))};`,
-            'console.log(JSON.stringify([',
-            "  nextVersion('0.1.0'),",
-            "  nextVersion('10.20.30'),",
-            "  parseVersion('1.2.3'),",
-            "  parseVersion('1.2'),",
-            "  parseVersion('1.2.3-rc1'),",
-            '  (() => { try { nextVersion("x"); return "no-throw"; } catch { return "throws"; } })(),',
-            ']));',
+            `import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';`,
+            `import { tmpdir } from 'node:os';`,
+            `import { join } from 'node:path';`,
+            `import { stampAgentVersion } from ${JSON.stringify(url(VERSION_MJS))};`,
+            'const dir = mkdtempSync(join(tmpdir(), "tgs-stamp-"));',
+            'mkdirSync(join(dir, "app"), { recursive: true });',
+            'writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@ton-ai/tgs-gallary", version: "3.4.5" }) + "\\n");',
+            'const stamp = stampAgentVersion(dir);',
+            'const versionJs = readFileSync(join(dir, "app", "version.js"), "utf8");',
+            'const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));',
+            'console.log(JSON.stringify({ stamp, pkgVersion: pkg.version, hasVersion: /APP_VERSION = \'3\\.4\\.5\'/.test(versionJs), hasBuildAt: /BUILD_AT = \'\\d{4}-/.test(versionJs) }));',
         ]);
-        assert.deepEqual(JSON.parse(stdout), [
-            '0.1.1',
-            '10.20.31',
-            [1, 2, 3],
-            null,
-            null,
-            'throws',
-        ]);
+        const parsed = JSON.parse(stdout);
+        assert.equal(parsed.pkgVersion, '3.4.5');
+        assert.equal(parsed.stamp.version, '3.4.5');
+        assert.ok(/^\d{4}-\d{2}-\d{2}T/.test(parsed.stamp.builtAt));
+        assert.equal(parsed.hasVersion, true);
+        assert.equal(parsed.hasBuildAt, true);
     });
 
     test('writeVersionFile writes a browser-safe stamp into a target dir', () => {

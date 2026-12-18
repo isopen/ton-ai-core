@@ -35,6 +35,7 @@
   "private": true,
   "scripts": {
     "build": "node scripts/inline-css.mjs && tsc && cp src/styles.css dist/styles.css",
+    "postbuild": "node ../../scripts/auto-version.mjs",
     "watch": "tsc --watch",
     "clean": "rm -rf dist"
   },

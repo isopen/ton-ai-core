@@ -1,8 +1,11 @@
 const { execSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const manifestName = process.env.CONFIG || 'gram-browser.json';
-const manifest = require(path.join(ROOT, 'configs', manifestName));
+const manifestPath = path.join(ROOT, 'configs', manifestName);
+const loadManifest = () => JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+let manifest = loadManifest();
 function topSplit(body) {
   const parts = [];
   let depth = 0, cur = '';
@@ -36,7 +39,12 @@ let list = leaves(target, []);
 if (from) list = list.slice(list.findIndex((l) => l.name === from));
 if (process.argv.includes('--print')) { for (const l of list) console.log('### ' + l.name + '\n' + l.body + '\n'); process.exit(0); }
 for (const l of list) {
+  manifest = loadManifest();
+  let body = l.body;
+  if (!l.name.endsWith('#tail') && manifest.scripts && typeof manifest.scripts[l.name] === 'string') {
+    body = manifest.scripts[l.name];
+  }
   console.log('>>> RUN ' + l.name);
-  execSync(l.body, { cwd: ROOT, stdio: 'inherit', shell: '/bin/bash', maxBuffer: 64 * 1024 * 1024 });
+  execSync(body, { cwd: ROOT, stdio: 'inherit', shell: '/bin/bash', maxBuffer: 64 * 1024 * 1024 });
 }
 console.log('DONE ' + target);

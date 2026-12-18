@@ -4,6 +4,7 @@
   "description": "Durevcode agent: streams opencode session progress to Telegram via @ton-ai/telegram-bot-api",
   "main": "index.js",
   "scripts": {
+    "prestart": "node ../../scripts/auto-version.mjs",
     "start": "npx ts-node index.ts",
     "install:bridge": "node scripts/install-bridge.cjs",
     "test": "cd ../.. && npx jest agents/durevcode",

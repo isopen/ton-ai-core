@@ -63,6 +63,7 @@
   "private": true,
   "scripts": {
     "build": "tsc",
+    "postbuild": "node ../../scripts/auto-version.mjs",
     "clean": "rm -rf dist"
   },
   "dependencies": {

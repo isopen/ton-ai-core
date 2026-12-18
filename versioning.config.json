@@ -1,0 +1,16 @@
+{
+  "workspaces": [
+    "packages/*",
+    "plugins/*",
+    "agents/*",
+    "mcp/*"
+  ],
+  "thresholds": {
+    "minorLines": 50,
+    "majorLines": 500
+  },
+  "exclude": [
+    "agents/tgs-gallary/app/version.js",
+    "agents/tgs-gallary/app/wasm-identity.js"
+  ]
+}

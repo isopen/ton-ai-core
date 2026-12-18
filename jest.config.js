@@ -80,7 +80,8 @@ module.exports = {
     '<rootDir>/plugins/huggingface/tests',
     '<rootDir>/plugins/tgcloud-hello/tests',
     '<rootDir>/agents/tgcloud-agent/tests',
-    '<rootDir>/agents/tgs-gallary/tests'
+    '<rootDir>/agents/tgs-gallary/tests',
+    '<rootDir>/scripts/tests'
   ],
   testMatch: ['**/*.test.ts'],
   testPathIgnorePatterns: ['/node_modules/', '_test_intercept'],
