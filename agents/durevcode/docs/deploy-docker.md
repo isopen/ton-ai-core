@@ -6,8 +6,8 @@ Use this instead of KVM when the host does not have enough resources for nested 
 
 ## Host prerequisites
 
-- Docker Engine with the Compose v2 plugin (`docker compose version`). A legacy `docker-compose` binary is also accepted.
-- `rsync` on the host, and `git` when `--project` is a GitHub/git URL.
+- Docker Engine with the Compose v2 plugin (`docker compose version`) and the buildx plugin (`docker buildx version`). On Ubuntu/Debian: `sudo apt-get update && sudo apt-get install -y docker-compose-v2 docker-buildx` (Docker Desktop bundles both). A legacy `docker-compose` binary is also accepted.
+- `rsync` on the host, and `git` when `--project` is a GitHub/git URL. With `--copy-auth`, the host `opencode` CLI (`~/.opencode/bin/opencode`, on `PATH`, or `OPENCODE_BIN`) exports the host OpenCode credentials for the deployment.
 - `TELEGRAM_BOT_API_TOKEN` and `DUREVCODE_CHAT_ID` either exported or in a `--secrets` file. When neither is provided and `$REPO_ROOT/agents/durevcode/.env` exists, that file is used automatically; values only go to the deployment runtime env file, never to the workspace.
 - Network access during the first image build to pull `node:24-bookworm`, install apt packages, Rust and wasm-pack, and during provisioning to install engine CLIs and npm dependencies.
 - The invoking host user is mapped to the container user (`DUREVCODE_UID`/`DUREVCODE_GID` build args), so bind-mounted workspace, home and helper files stay writable by that user without root containers.
@@ -46,7 +46,7 @@ Useful flags:
 - `--update` reuses an existing deployment, re-syncs DurevCode and the project, rebuilds the image, re-runs provisioning, and recreates changed services.
 - `--destroy` stops and removes the compose deployment, its image and its state directory.
 - `--dry-run` prints the plan without creating anything or requiring Docker.
-- `--copy-auth` copies the host user's existing OpenCode Console and engine auth/config files (`~/.local/share/opencode-console`, `~/.codex/config.toml`/`auth.json`, `~/.claude.json`, `~/.dsh` credentials and patch, `~/.config/opencode`, `~/.local/share/opencode/auth.json`) to the deployment home mounted as `/home/durevcode`.
+- `--copy-auth` copies the host user's existing engine auth/config files to the deployment home mounted as `/home/durevcode`: `~/.local/share/opencode-console` (CLI and Console credential), `~/.claude/settings.json`, `~/.claude.json`, `~/.claude/.credentials.json`, `~/.codex/config.toml`/`auth.json`/`hooks.json`/`rules`, `~/.dsh` credentials and patch, `~/.config/opencode/service.json`, legacy `~/.local/share/opencode/auth.json`, and exports host OpenCode credentials with `opencode auth export` (found via `OPENCODE_BIN`, `~/.opencode/bin/opencode`, `~/.local/bin/opencode` or `PATH`). Provisioning imports that export into the deployment's `opencode.db`, and absolute host home paths in the copied engine configs are rewritten to `/home/durevcode`. Re-run with `--copy-auth` after logging in to OpenCode or an engine on the host.
 
 ## State layout and container services
 
@@ -55,8 +55,9 @@ State lives in `${XDG_STATE_HOME:-$HOME/.local/share}/durevcode/docker/<name>/`:
 - `workspace/` is mounted as `/srv/projects/<name>` and contains the synced project without `.env` files. It gets a fresh clean git repository if the source has none.
 - `durevcode/` is mounted as `/opt/durevcode`; rsync excludes `.env`, `.env.*` except `.env.example`, `.git`, `node_modules`, `tmp`, `dist`, build targets and logs.
 - `home/` is mounted as `/home/durevcode` and persists engine auth, caches, OpenCode/Codex/DSH config and DurevCode state across container restarts.
+- `baseline/` stores filtered snapshots of `durevcode/` and `workspace/` taken after provisioning; the edit-pull helper compares the live deployment copies against these snapshots.
 - `deploy/` contains read-only helper scripts (`provision-docker.sh`, `setup-rag.cjs`, `project-env-exec.sh`, `project-env-lib.sh`) mounted at `/opt/durevcode-deploy`.
-- `docker/Dockerfile` builds the shared runtime image from `node:24-bookworm` with apt build tools, Rust and wasm-pack; the container user matches the invoking host UID/GID.
+- `docker/Dockerfile` builds the shared runtime image from `node:24-bookworm` with apt build tools, Rust (including the `wasm32-unknown-unknown` target) and wasm-pack; the container user matches the invoking host UID/GID.
 - `secrets/runtime.env` (mode `0600`) is mounted read-only into the `durevcode` container as `/run/secrets/durevcode/env` and loaded by `project-env-exec.sh`; it never enters the workspace or `compose.yml`.
 - `secrets/project-envs/<slug>.env` files are mounted only into their matching project containers.
 - `project-homes/<slug>/` persists home state for `project-<slug>` services.
@@ -86,7 +87,34 @@ Inside DurevCode use `/doctor`, switch engines with `/engine <opencode|durevengi
 
 ```bash
 ./agents/durevcode/scripts/deploy-docker.sh --name durevcode-dev --project /path/to/project --update
+./agents/durevcode/scripts/deploy-docker.sh --name durevcode-dev --project /path/to/project --update --pull-edits
+./agents/durevcode/scripts/deploy-docker.sh --name durevcode-dev --project /path/to/project --update --pull-edits --commit-edits --edits-branch docker-edits/my-change
 ./agents/durevcode/scripts/deploy-docker.sh --name durevcode-dev --destroy
 ```
 
+Before an update re-syncs sources, the deploy script checks the deployment baseline for unpulled edits in `durevcode/` and local `workspace/` copies. If edits exist it stops instead of overwriting them. Pass `--pull-edits` to apply safe edits to the host repositories first (conflicts stop the update), add `--commit-edits` to commit them to `--edits-branch` (default `docker-edits/<timestamp>`), or pass `--force` to discard the edits.
+
 The update sync keeps workspace `.git` and `.opencode/rag-memory.md`; the project still never receives `.env` files. Secrets remain outside the workspace; the main agent container can read its own runtime env file while project containers only see their own env file. No Docker socket is mounted into containers.
+
+## Pulling edits made inside the container
+
+Source edits made in `/opt/durevcode` or `/srv/projects/<name>` live in the deployment's `durevcode/` or `workspace/` copy and would be overwritten by a later `--update`. Bring them back to the host repository with `pull-docker-edits.sh`:
+
+```bash
+./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev
+./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev --apply
+./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev --apply --commit --branch docker-edits/my-change
+```
+
+Equivalent Make targets default to `DOCKER_EDITS_NAME=durevcode-dev` and `DOCKER_EDITS_SOURCE=all`:
+
+```bash
+make docker-edits-check
+make docker-edits-apply
+make docker-edits-commit DOCKER_EDITS_BRANCH=docker-edits/my-change
+```
+
+- Without `--apply` it shows a dry-run diff against the deployment baseline. Generated and secret paths (`.env`, `.git`, `node_modules`, `dist`, `target`, `tmp`, logs, tarballs and RAG runtime files) are excluded.
+- `--source workspace` compares the project workspace copy instead of `/opt/durevcode`; `--source all` handles both.
+- `--apply` copies only safe changes. If a file changed on both sides since the last deploy, the helper reports a conflict and leaves the host file untouched.
+- `--apply --commit` creates a branch (default `docker-edits/<timestamp>`) and commits only the applied paths. It does not push; review and run `git push` yourself.

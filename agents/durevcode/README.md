@@ -38,6 +38,34 @@ precedence); or export the variables inline:
 TELEGRAM_BOT_API_TOKEN=<token> DUREVCODE_CHAT_ID=<chat_id> npm start --prefix agents/durevcode
 ```
 
+## Docker Compose deployment
+
+From the repository root, build or update the container deployment with host auth and all engines:
+
+```sh
+./agents/durevcode/scripts/deploy-docker.sh --name durevcode-dev --project /home/user/proj/ton-ai-core --secrets agents/durevcode/.env --copy-auth --update --engines all
+```
+
+See [docs/deploy-docker.md](docs/deploy-docker.md) for host requirements and all deployment flags.
+
+To bring source edits made inside the container back to the host repository:
+
+```sh
+./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev
+./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev --apply
+./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev --apply --commit --branch docker-edits/my-change
+```
+
+Or through Make:
+
+```sh
+make docker-edits-check
+make docker-edits-apply
+make docker-edits-commit DOCKER_EDITS_BRANCH=docker-edits/my-change
+```
+
+`deploy-docker.sh --update` refuses to overwrite unpulled deployment edits unless `--pull-edits` is passed (optionally with `--commit-edits` / `--edits-branch`) or `--force` discards them.
+
 ## How it works
 
 1. The `@ton-ai/opencode` plugin lists sessions via `GET /api/session` and reads content via `GET /api/session/{id}/message`, falling back to read-only `opencode.db` (`session` / `part` / `todo` tables) for sessions owned by another process.
