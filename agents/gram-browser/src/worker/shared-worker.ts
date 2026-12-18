@@ -308,6 +308,7 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
         case 'callRpc': {
             await ensureConnected();
             const result = await TW.callRpc(msg.methodName, msg.params || {});
+            TW.registerStoriesPeerPhotos(result);
             return { type: 'rpcResult', result };
         }
         case 'getCustomEmojiDocs': {
@@ -371,6 +372,7 @@ async function _handleMessage(msg: Record<string, any>): Promise<any> {
                     peer: gPeer, offset_id: offsetId, offset_date: 0,
                     add_offset: offsetId ? -1 : 0, limit: msg.limit || 50, max_id: 0, min_id: 0, hash: BigInt(0),
                 });
+            TW.registerStoriesPeerPhotos(historyResult);
             return { type: 'historyResult', result: historyResult };
         }
         case 'downloadFile': {
