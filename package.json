@@ -27,6 +27,11 @@
     "version:agent": "node scripts/set-version.mjs agent",
     "version:all": "node scripts/set-version.mjs all"
   },
+  "allowScripts": {
+    "@parcel/watcher": true,
+    "onnxruntime-node": true,
+    "protobufjs": true
+  },
   "keywords": [
     "ton",
     "ai",

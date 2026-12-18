@@ -14,7 +14,8 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:${PATH}
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
-    && curl -fsSL https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -y
+    && rustup target add wasm32-unknown-unknown \
+    && curl -fsSL https://wasm-bindgen.github.io/wasm-pack/installer/init.sh | sh -s -- -y
 
 RUN existing_uid="$(id -u node)" \
     && existing_gid="$(id -g node)" \
@@ -22,6 +23,8 @@ RUN existing_uid="$(id -u node)" \
     && if [ "$existing_uid" != "${DUREVCODE_UID}" ] || [ "$existing_gid" != "${DUREVCODE_GID}" ]; then usermod -o -u "${DUREVCODE_UID}" -g "${DUREVCODE_GID}" node; fi \
     && mkdir -p /home/durevcode \
     && chown "${DUREVCODE_UID}:${DUREVCODE_GID}" /home/durevcode
+
+RUN npm install -g npm@12.2.3
 
 ENV HOME=/home/durevcode
 USER ${DUREVCODE_UID}:${DUREVCODE_GID}
