@@ -38,6 +38,10 @@ If `--name` is omitted for a URL, the repository name is used. Secrets default t
 
 Useful flags:
 
+- `--mode <live|snapshot>` selects how source is mounted into the container; default is `live`.
+  - `live` mounts host git clones in `live/durevcode` and `live/workspace`, so edits made inside the container appear immediately in those host working copies. Generated `.opencode` RAG files live in `runtime-workspace/` and are overlaid read-only (memory file read-write) inside the container, keeping the live git clones clean. Live mode requires a git repository for `--durevcode-source` and local `--project`; URL projects are cloned into `live/workspace`.
+  - `snapshot` uses the filtered copies in `durevcode/` and `workspace/` with the baseline and `pull-docker-edits.sh` workflow below.
+  - Switching from `snapshot` to `live` keeps unpulled snapshot edits guarded by `--pull-edits`/`--force`. Switching from `live` to `snapshot` requires clean live clones at the source/upstream HEAD unless `--force` is passed.
 - `--project <path|git-url>` / `--project-ref <ref>` copies a local project or clones a git URL first.
 - `--project-env <subpath>=<file>` maps a monorepo subproject env file from the host to `secrets/project-envs/<slug>.env` (mode `0600`, outside the workspace). It is mounted only into the matching project container at `/run/secrets/env`.
 - `--project-command <subpath>=<command>` creates a `project-<slug>` compose service for a `--project-env` subproject. The service runs from `/srv/projects/<name>/<subpath>`, loads only its own env file through `project-env-exec.sh`, and keeps its home state in `project-homes/<slug>`.
@@ -52,8 +56,11 @@ Useful flags:
 
 State lives in `${XDG_STATE_HOME:-$HOME/.local/share}/durevcode/docker/<name>/`:
 
-- `workspace/` is mounted as `/srv/projects/<name>` and contains the synced project without `.env` files. It gets a fresh clean git repository if the source has none.
-- `durevcode/` is mounted as `/opt/durevcode`; rsync excludes `.env`, `.env.*` except `.env.example`, `.git`, `node_modules`, `tmp`, `dist`, build targets and logs.
+- `workspace/` is the filtered snapshot project mounted as `/srv/projects/<name>` in `snapshot` mode and contains no `.env` files. It gets a fresh clean git repository if the source has none.
+- `durevcode/` is the filtered snapshot DurevCode source mounted as `/opt/durevcode` in `snapshot` mode; rsync excludes `.env`, `.env.*` except `.env.example`, `.git`, `node_modules`, `tmp`, `dist`, build targets and logs.
+- `live/durevcode/` and `live/workspace/` are host git clones used as bind mounts in `live` mode (the default). Editing files in the container writes directly to these host working copies; commit/push from them with regular git commands.
+- `runtime-workspace/` stores generated OpenCode/RAG files for `live` mode (`.opencode/opencode.json`, `.opencode/mcp/rag-memory/`, `.opencode/rag-memory.md`); it keeps the live project git clone free of container-specific config and is preserved across updates.
+- `mode` records the active mode (`live` or `snapshot`).
 - `home/` is mounted as `/home/durevcode` and persists engine auth, caches, OpenCode/Codex/DSH config and DurevCode state across container restarts.
 - `baseline/` stores filtered snapshots of `durevcode/` and `workspace/` taken after provisioning; the edit-pull helper compares the live deployment copies against these snapshots.
 - `deploy/` contains read-only helper scripts (`provision-docker.sh`, `setup-rag.cjs`, `project-env-exec.sh`, `project-env-lib.sh`) mounted at `/opt/durevcode-deploy`.
@@ -98,7 +105,9 @@ The update sync keeps workspace `.git` and `.opencode/rag-memory.md`; the projec
 
 ## Pulling edits made inside the container
 
-Source edits made in `/opt/durevcode` or `/srv/projects/<name>` live in the deployment's `durevcode/` or `workspace/` copy and would be overwritten by a later `--update`. Bring them back to the host repository with `pull-docker-edits.sh`:
+In `live` mode, edits are already written directly to `~/.local/share/durevcode/docker/<name>/live/durevcode` and `live/workspace`. Commit and push from those host git clones when ready; no pull step is needed.
+
+In `snapshot` mode, source edits made in `/opt/durevcode` or `/srv/projects/<name>` live in the deployment's `durevcode/` or `workspace/` copy and would be overwritten by a later `--update`. Bring them back to the host repository with `pull-docker-edits.sh`:
 
 ```bash
 ./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev

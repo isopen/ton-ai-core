@@ -46,9 +46,16 @@ From the repository root, build or update the container deployment with host aut
 ./agents/durevcode/scripts/deploy-docker.sh --name durevcode-dev --project /home/user/proj/ton-ai-core --secrets agents/durevcode/.env --copy-auth --update --engines all
 ```
 
-See [docs/deploy-docker.md](docs/deploy-docker.md) for host requirements and all deployment flags.
+The default deployment mode is `live`: the container mounts host git clones in `~/.local/share/durevcode/docker/durevcode-dev/live/`, so agent edits appear there immediately. Use `--mode snapshot` to switch to filtered snapshot copies with baseline/pull-edits workflow. See [docs/deploy-docker.md](docs/deploy-docker.md) for host requirements and all deployment flags.
 
-To bring source edits made inside the container back to the host repository:
+In `live` mode, edits made in the container can be committed and pushed directly from the host clones:
+
+```sh
+git -C ~/.local/share/durevcode/docker/durevcode-dev/live/workspace status
+git -C ~/.local/share/durevcode/docker/durevcode-dev/live/workspace diff
+```
+
+In `snapshot` mode, bring source edits made inside the container back to the host repository:
 
 ```sh
 ./agents/durevcode/scripts/pull-docker-edits.sh --name durevcode-dev
