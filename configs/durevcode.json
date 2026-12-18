@@ -31,7 +31,7 @@
     "rebuild:quick": "npm run build:core && npm run build:crypton && npm run build:opencode && npm run build:claudecode && npm run build:dseek && npm run build:codex && npm run build:modelsdev && npm run build:telegram && npm run build:whisper && npm run build:tmd && npm run build:durevengine && npm run build:cloudru && npm run build:gigachat && npm run build:huggingface && npm run copy-packages && cd agents/durevcode && npm install && node scripts/install-bridge.cjs",
     "start:agent": "cd agents/durevcode && npm start",
     "dev": "npm run rebuild && npm run start:agent",
-    "build:crypton": "cd plugins/crypton && npm run build",
+    "build:crypton": "cd plugins/crypton && npm install && npm run build",
     "clean:dseek": "cd plugins/dseek && npm run clean",
     "build:dseek": "cd plugins/dseek && npm install && npm run build && npm pack",
     "build:codex": "cd plugins/codex && npm install && npm run build && npm pack",

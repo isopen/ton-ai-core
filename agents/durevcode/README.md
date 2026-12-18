@@ -54,6 +54,8 @@ TELEGRAM_BOT_API_TOKEN=<token> DUREVCODE_CHAT_ID=<chat_id> npm start --prefix ag
 - Plain chat and second bot chat lane: [docs/plain-chat.md](docs/plain-chat.md)
 - Parallel subagents and their lanes: [docs/subagents.md](docs/subagents.md)
 - Full environment variable reference: [docs/configuration.md](docs/configuration.md)
+- One-command KVM deployment with all engines and shared RAG memory: [docs/deploy-kvm.md](docs/deploy-kvm.md)
+- One-command Docker Compose deployment with all engines and shared RAG memory: [docs/deploy-docker.md](docs/deploy-docker.md)
 
 ## Quick environment reference
 
