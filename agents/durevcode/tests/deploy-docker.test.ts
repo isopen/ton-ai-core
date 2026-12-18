@@ -59,6 +59,7 @@ describe('Docker Compose deployment', () => {
             ], { encoding: 'utf8', env });
             expect(result.status).toBe(0);
             expect(result.stdout).toContain('durevcode docker compose deployment plan');
+            expect(result.stdout).toContain('mode: live');
             expect(result.stdout).toContain('compose project: durevcode-my-docker');
             expect(result.stdout).toContain('workspace (host):');
             expect(result.stdout).toContain('packages/foo -> /srv/projects/my-docker/packages/foo');
@@ -212,6 +213,7 @@ describe('Docker Compose deployment', () => {
                 '--cpus', '2',
                 '--memory', '4096',
                 '--copy-auth',
+                '--mode', 'snapshot',
             ];
             const result = spawnSync('bash', baseArgs, { encoding: 'utf8', env });
             expect(result.status).toBe(0);
@@ -380,6 +382,122 @@ describe('Docker Compose deployment', () => {
         }
     });
 
+    test('live mode uses host git worktrees and switches to snapshot and back', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'deploy-docker-live-'));
+        try {
+            const source = join(dir, 'source');
+            mkdirSync(join(source, 'agents', 'durevcode'), { recursive: true });
+            writeFileSync(join(source, 'Makefile'), 'all:\n');
+            writeFileSync(join(source, 'agents', 'durevcode', 'index.ts'), 'export const live = true;\n');
+            const project = join(dir, 'project');
+            mkdirSync(join(project, 'packages', 'app'), { recursive: true });
+            writeFileSync(join(project, 'app.js'), 'const app = true;\n');
+            writeFileSync(join(project, 'packages', 'app', 'index.js'), 'export default 1;\n');
+            writeFileSync(join(project, '.env.vercel.template'), 'DEPLOY_TEMPLATE=1\n');
+            const git = (cwd: string, args: string[]) => spawnSync('git', args, { cwd, encoding: 'utf8' });
+            for (const repo of [source, project]) {
+                expect(git(repo, ['init', '-q']).status).toBe(0);
+                expect(git(repo, ['config', 'user.email', 'test@example.com']).status).toBe(0);
+                expect(git(repo, ['config', 'user.name', 'Test User']).status).toBe(0);
+                expect(git(repo, ['add', '-A']).status).toBe(0);
+                expect(git(repo, ['commit', '-qm', 'baseline']).status).toBe(0);
+            }
+            const secrets = join(dir, 'runtime.env');
+            writeFileSync(secrets, 'TELEGRAM_BOT_API_TOKEN=bot-token\nDUREVCODE_CHAT_ID=-1001\n');
+            const stateRoot = join(dir, 'state');
+            const bin = join(dir, 'bin');
+            mkdirSync(bin);
+            const dockerStub = join(bin, 'docker');
+            writeFileSync(dockerStub, [
+                '#!/usr/bin/env bash',
+                'if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then exit 0; fi',
+                'if [[ "${1:-}" == "compose" && "$*" == *" ps -q durevcode"* ]]; then printf \'fakecontainer\\n\'; exit 0; fi',
+                'if [[ "${1:-}" == "inspect" ]]; then printf \'true\\n\'; exit 0; fi',
+                'exit 0',
+            ].join('\n'));
+            chmodSync(dockerStub, 0o755);
+            const env = {
+                ...process.env,
+                HOME: join(dir, 'home'),
+                XDG_STATE_HOME: stateRoot,
+                PATH: `${bin}:${process.env.PATH ?? ''}`,
+            };
+            const baseArgs = [
+                deployScript,
+                '--name', 'my-live',
+                '--project', project,
+                '--durevcode-source', source,
+                '--secrets', secrets,
+                '--engines', 'opencode,codex',
+            ];
+            const first = spawnSync('bash', baseArgs, { encoding: 'utf8', env });
+            expect(first.status).toBe(0);
+            const stateDir = join(stateRoot, 'durevcode', 'docker', 'my-live');
+            const liveSource = join(stateDir, 'live', 'durevcode');
+            const liveWorkspace = join(stateDir, 'live', 'workspace');
+            expect(readFileSync(join(stateDir, 'mode'), 'utf8').trim()).toBe('live');
+            expect(existsSync(join(liveSource, '.git'))).toBe(true);
+            expect(existsSync(join(liveWorkspace, '.git'))).toBe(true);
+            expect(readFileSync(join(liveSource, 'agents', 'durevcode', 'index.ts'), 'utf8')).toContain('live = true');
+            expect(readFileSync(join(liveWorkspace, 'app.js'), 'utf8')).toBe('const app = true;\n');
+            expect(existsSync(join(liveWorkspace, '.env.vercel.template'))).toBe(false);
+            expect(git(liveWorkspace, ['status', '--porcelain']).stdout.trim()).toBe('');
+            expect(existsSync(join(stateDir, 'baseline'))).toBe(false);
+
+            const liveCompose = yaml.load(readFileSync(join(stateDir, 'compose.yml'), 'utf8').replace(/\$\$/g, '$'));
+            expect(liveCompose.services.durevcode.volumes).toEqual(expect.arrayContaining([
+                './live/durevcode:/opt/durevcode',
+                './live/workspace:/srv/projects/my-live',
+                './runtime-workspace/.opencode/opencode.json:/srv/projects/my-live/.opencode/opencode.json:ro',
+                './runtime-workspace/.opencode/rag-memory.md:/srv/projects/my-live/.opencode/rag-memory.md',
+                './runtime-workspace/.opencode/mcp/rag-memory:/srv/projects/my-live/.opencode/mcp/rag-memory:ro',
+            ]));
+            expect(liveCompose.services.provision.environment?.WORKSPACE_RUNTIME_DIR).toBe('/opt/durevcode-runtime');
+            expect(liveCompose.services.provision.environment?.DUREVCODE_DEPLOY_MODE).toBe('live');
+            expect(liveCompose.services.provision.volumes).toEqual(expect.arrayContaining([
+                './live/durevcode:/opt/durevcode',
+                './live/workspace:/srv/projects/my-live',
+                './runtime-workspace:/opt/durevcode-runtime',
+            ]));
+
+            writeFileSync(join(liveWorkspace, 'app.js'), "const app = 'agent edit';\n");
+            expect(readFileSync(join(liveWorkspace, 'app.js'), 'utf8')).toContain('agent edit');
+            const blocked = spawnSync('bash', [...baseArgs, '--update', '--mode', 'snapshot'], { encoding: 'utf8', env });
+            expect(blocked.status).not.toBe(0);
+            expect(blocked.stderr).toContain('live worktrees contain unpulled changes');
+            expect(readFileSync(join(liveWorkspace, 'app.js'), 'utf8')).toContain('agent edit');
+
+            expect(git(liveWorkspace, ['checkout', '--', 'app.js']).status).toBe(0);
+            const switched = spawnSync('bash', [...baseArgs, '--update', '--mode', 'snapshot'], { encoding: 'utf8', env });
+            expect(switched.status).toBe(0);
+            expect(readFileSync(join(stateDir, 'mode'), 'utf8').trim()).toBe('snapshot');
+            expect(readFileSync(join(stateDir, 'workspace', 'app.js'), 'utf8')).toBe('const app = true;\n');
+            expect(existsSync(join(stateDir, 'baseline', 'workspace', 'app.js'))).toBe(true);
+            const snapshotCompose = yaml.load(readFileSync(join(stateDir, 'compose.yml'), 'utf8').replace(/\$\$/g, '$'));
+            expect(snapshotCompose.services.durevcode.volumes).toEqual(expect.arrayContaining([
+                './durevcode:/opt/durevcode',
+                './workspace:/srv/projects/my-live',
+            ]));
+            expect(snapshotCompose.services.provision.environment?.WORKSPACE_RUNTIME_DIR).toBeUndefined();
+            expect(snapshotCompose.services.provision.environment?.DUREVCODE_DEPLOY_MODE).toBe('snapshot');
+
+            writeFileSync(join(source, 'new-file.txt'), 'from host commit\n');
+            expect(git(source, ['add', '-A']).status).toBe(0);
+            expect(git(source, ['commit', '-qm', 'add new file']).status).toBe(0);
+            const backToLive = spawnSync('bash', [...baseArgs, '--update'], { encoding: 'utf8', env });
+            expect(backToLive.status).toBe(0);
+            expect(readFileSync(join(stateDir, 'mode'), 'utf8').trim()).toBe('live');
+            expect(readFileSync(join(liveSource, 'new-file.txt'), 'utf8')).toBe('from host commit\n');
+            const liveComposeAgain = yaml.load(readFileSync(join(stateDir, 'compose.yml'), 'utf8').replace(/\$\$/g, '$'));
+            expect(liveComposeAgain.services.durevcode.volumes).toEqual(expect.arrayContaining([
+                './live/durevcode:/opt/durevcode',
+                './live/workspace:/srv/projects/my-live',
+            ]));
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('provisioning script builds Node 24 toolchains and RAG without systemd', () => {
         const provision = readFileSync(provisionDocker, 'utf8');
         const provisionSh = readFileSync(provisionKvm, 'utf8');
@@ -423,6 +541,9 @@ describe('Docker Compose deployment', () => {
         expect(docs).toContain('.claude/settings.json');
         expect(docs).toContain('opencode auth export');
         expect(docs).toContain('pull-docker-edits.sh');
+        expect(docs).toContain('--mode <live|snapshot>');
+        expect(docs).toContain('live/durevcode');
+        expect(docs).toContain('runtime-workspace');
         expect(docs).toContain('--pull-edits');
         expect(docs).toContain('--commit-edits');
         expect(docs).toContain('--force');
@@ -447,6 +568,11 @@ describe('Docker Compose deployment', () => {
         expect(deployFlags).toContain('--edits-branch');
         expect(deployFlags).toContain('--force');
         expect(deployFlags).toContain('preflight_docker_edits');
+        expect(deployFlags).toContain('--mode <live|snapshot>');
+        expect(deployFlags).toContain('prepare_live_mode');
+        expect(provision).toContain('DUREVCODE_DEPLOY_MODE');
+        expect(provision).toContain('WORKSPACE_RUNTIME_DIR');
+        expect(provision).toContain('GIT_DIR=/nonexistent');
         const readme = readFileSync(join(repoRoot, 'agents', 'durevcode', 'README.md'), 'utf8');
         expect(readme).toContain('docs/deploy-docker.md');
         const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));

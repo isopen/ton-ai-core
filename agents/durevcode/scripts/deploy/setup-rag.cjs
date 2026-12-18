@@ -35,11 +35,11 @@ function buildRagServerEntry(options) {
 
 function mergeOpenCodeConfig(filePath, options) {
     let config = {};
-    const existing = readText(filePath, '');
+    const existing = readText(options.sourceConfigPath || filePath, '');
     if (existing.trim()) {
         const parsed = JSON.parse(existing);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error(`opencode config is not a JSON object: ${filePath}`);
+            throw new Error(`opencode config is not a JSON object: ${options.sourceConfigPath || filePath}`);
         }
         config = parsed;
     } else {
@@ -150,19 +150,26 @@ function parseEngines(value) {
 
 function setupRag(options) {
     const projectDir = path.resolve(options.projectDir || process.cwd());
+    const writeDir = options.runtimeDir ? path.resolve(options.runtimeDir) : projectDir;
     const durevcodeDir = path.resolve(options.durevcodeDir || path.resolve(__dirname, '..', '..'));
     const nodePath = options.nodePath || process.execPath;
     const engines = Array.isArray(options.engines) ? options.engines : parseEngines(options.engines);
     const sourceRagDir = options.sourceRagDir || path.join(durevcodeDir, '.opencode', 'mcp', 'rag-memory');
     const serverPath = path.join(projectDir, '.opencode', 'mcp', 'rag-memory', 'server.mjs');
     const memoryFile = options.memoryFile || path.join(projectDir, '.opencode', 'rag-memory.md');
-    copyRagFiles(projectDir, sourceRagDir);
-    fs.mkdirSync(path.dirname(memoryFile), { recursive: true });
-    if (!fs.existsSync(memoryFile)) fs.writeFileSync(memoryFile, '# RAG Memory\n', 'utf-8');
+    const writeMemoryFile = options.runtimeDir ? path.join(writeDir, '.opencode', 'rag-memory.md') : memoryFile;
+    copyRagFiles(writeDir, sourceRagDir);
+    fs.mkdirSync(path.dirname(writeMemoryFile), { recursive: true });
+    if (!fs.existsSync(writeMemoryFile)) fs.writeFileSync(writeMemoryFile, '# RAG Memory\n', 'utf-8');
     const written = [];
     if (engines.includes('opencode')) {
-        const opencodeConfig = path.join(projectDir, '.opencode', 'opencode.json');
-        mergeOpenCodeConfig(opencodeConfig, { nodePath, serverPath, memoryFile });
+        const opencodeConfig = path.join(writeDir, '.opencode', 'opencode.json');
+        mergeOpenCodeConfig(opencodeConfig, {
+            nodePath,
+            serverPath,
+            memoryFile,
+            sourceConfigPath: path.join(projectDir, '.opencode', 'opencode.json'),
+        });
         written.push(opencodeConfig);
     }
     if (engines.includes('codex')) {
@@ -209,6 +216,7 @@ function main(argv) {
         engines: parseEngines(args.engines || process.env.DUREVCODE_RAG_ENGINES || 'all'),
         envOut: args['env-out'] || undefined,
         sourceRagDir: args['source-rag-dir'] || undefined,
+        runtimeDir: args['runtime-dir'] || undefined,
     };
     const result = setupRag(options);
     if (args.json) {

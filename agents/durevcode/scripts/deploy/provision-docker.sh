@@ -91,7 +91,11 @@ import_opencode_auth() {
 
 build_durevcode() {
     log "Building DurevCode from source"
-    run_user "cd '$DURECODE_DIR' && make rebuild-durevcode"
+    local prefix=""
+    if [[ "${DUREVCODE_DEPLOY_MODE:-snapshot}" == "live" ]]; then
+        prefix="GIT_DIR=/nonexistent npm_config_save=false "
+    fi
+    run_user "cd '$DURECODE_DIR' && ${prefix}make rebuild-durevcode"
 }
 
 init_workspace_git() {
@@ -105,6 +109,10 @@ setup_rag() {
     log "Configuring RAG memory for engines: $ENGINES"
     local node_bin
     node_bin="$(command -v node)"
+    local -a runtime_args=()
+    if [[ -n "${WORKSPACE_RUNTIME_DIR:-}" ]]; then
+        runtime_args=(--runtime-dir "$WORKSPACE_RUNTIME_DIR")
+    fi
     "$node_bin" "$DEPLOY_DIR/setup-rag.cjs" \
         --project "$WORKSPACE_DIR" \
         --durevcode-dir "$DURECODE_DIR" \
@@ -112,7 +120,8 @@ setup_rag() {
         --home "$SERVICE_HOME" \
         --codex-home "$SERVICE_HOME/.codex" \
         --engines "$ENGINES" \
-        --env-out "$RUNTIME_ENV_FILE"
+        --env-out "$RUNTIME_ENV_FILE" \
+        "${runtime_args[@]}"
 }
 
 main() {

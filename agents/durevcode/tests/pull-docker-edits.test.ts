@@ -206,6 +206,25 @@ describe('pull-docker-edits.sh', () => {
         }
     });
 
+    test('reports live mode without requiring a snapshot baseline', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'pull-docker-edits-live-'));
+        try {
+            const repo = join(dir, 'repo');
+            mkdirSync(repo);
+            const state = join(dir, 'state');
+            mkdirSync(state, { recursive: true });
+            writeFileSync(join(state, 'mode'), 'live\n');
+            const result = spawnSync('bash', [script, '--state-dir', state, '--repo', repo], { encoding: 'utf8' });
+            expect(result.status).toBe(0);
+            expect(result.stdout).toContain('is in live mode');
+            const check = spawnSync('bash', [script, '--state-dir', state, '--repo', repo, '--check'], { encoding: 'utf8' });
+            expect(check.status).toBe(0);
+            expect(check.stdout).toBe('');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('fails clearly when the deployment baseline is missing', () => {
         const dir = mkdtempSync(join(tmpdir(), 'pull-docker-edits-nobase-'));
         try {

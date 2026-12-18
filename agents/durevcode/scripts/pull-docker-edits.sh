@@ -65,6 +65,15 @@ fi
 if [[ -z "$STATE_DIR" ]]; then
     STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/share}/durevcode/docker/$NAME"
 fi
+if [[ -d "$STATE_DIR" ]]; then
+    if [[ -f "$STATE_DIR/mode" && "$(tr -d '[:space:]' < "$STATE_DIR/mode")" == "live" ]]; then
+        if [[ "$CHECK" -eq 1 ]]; then
+            exit 0
+        fi
+        printf 'Deployment %s is in live mode; edits are already in %s/live/{durevcode,workspace}.\n' "$NAME" "$STATE_DIR"
+        exit 0
+    fi
+fi
 if [[ ! -d "$STATE_DIR" ]]; then
     printf 'deployment state directory does not exist: %s\n' "$STATE_DIR" >&2
     exit 1

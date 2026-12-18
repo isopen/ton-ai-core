@@ -101,6 +101,56 @@ describe('KVM deploy RAG setup', () => {
         }
     });
 
+    test('writes generated config and RAG files to a runtime directory without touching the project workspace', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'deploy-rag-runtime-'));
+        try {
+            const sourceRag = join(dir, 'source', '.opencode', 'mcp', 'rag-memory');
+            mkdirSync(sourceRag, { recursive: true });
+            writeFileSync(join(sourceRag, 'server.mjs'), 'export {};\n', 'utf-8');
+            writeFileSync(join(sourceRag, 'rag-core.mjs'), 'export {};\n', 'utf-8');
+            const project = join(dir, 'project');
+            mkdirSync(join(project, '.opencode'), { recursive: true });
+            const originalConfig = JSON.stringify({
+                $schema: 'https://opencode.ai/config.json',
+                instructions: ['.opencode/skills/SKILLS_INDEX.md'],
+                mcp: { other: { type: 'local', command: ['node', 'other.js'], enabled: true } },
+            }, null, 2);
+            writeFileSync(join(project, '.opencode', 'opencode.json'), originalConfig);
+            const runtime = join(dir, 'runtime');
+            const home = join(dir, 'home');
+            const envOut = join(dir, 'runtime.env');
+            const result = setup.setupRag({
+                projectDir: project,
+                runtimeDir: runtime,
+                durevcodeDir: join(dir, 'source'),
+                nodePath: '/usr/bin/node',
+                homeDir: home,
+                codexHome: join(home, '.codex'),
+                envOut,
+                engines: 'opencode,codex',
+            });
+            expect(readFileSync(join(project, '.opencode', 'opencode.json'), 'utf-8')).toBe(originalConfig);
+            expect(existsSync(join(project, '.opencode', 'rag-memory.md'))).toBe(false);
+            expect(existsSync(join(project, '.opencode', 'mcp', 'rag-memory'))).toBe(false);
+            expect(result.written[0]).toBe(join(runtime, '.opencode', 'opencode.json'));
+            expect(existsSync(join(runtime, '.opencode', 'mcp', 'rag-memory', 'server.mjs'))).toBe(true);
+            expect(existsSync(join(runtime, '.opencode', 'rag-memory.md'))).toBe(true);
+            const opencode = JSON.parse(readFileSync(join(runtime, '.opencode', 'opencode.json'), 'utf-8'));
+            expect(opencode.instructions).toEqual(['.opencode/skills/SKILLS_INDEX.md']);
+            expect(opencode.mcp.other).toEqual({ type: 'local', command: ['node', 'other.js'], enabled: true });
+            expect(result.serverPath).toBe(join(project, '.opencode', 'mcp', 'rag-memory', 'server.mjs'));
+            expect(result.memoryFile).toBe(join(project, '.opencode', 'rag-memory.md'));
+            expect(opencode.mcp['rag-memory'].command).toEqual(['/usr/bin/node', result.serverPath]);
+            expect(opencode.mcp['rag-memory'].environment.RAG_MEMORY_FILE).toBe(result.memoryFile);
+            const env = readFileSync(envOut, 'utf-8');
+            expect(env).toContain(`DUREVCODE_DIR=${project}`);
+            expect(env).toContain(`DUREVCODE_RAG_SERVER=${result.serverPath}`);
+            expect(env).toContain(`DUREVCODE_RAG_MEMORY_FILE=${result.memoryFile}`);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('validates engines and skips unselected engine configs', () => {
         const dir = mkdtempSync(join(tmpdir(), 'deploy-rag-filter-'));
         try {
