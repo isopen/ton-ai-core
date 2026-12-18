@@ -406,6 +406,26 @@ export function dseekSecretGuardPatchRow(pluginPath: string): Record<string, unk
     };
 }
 
+export function dseekRagPatchRow(
+    serverPath: string,
+    nodePath = 'node',
+    memoryFile?: string,
+): Record<string, unknown> {
+    return {
+        insert: [{
+            id: 'durevcode-rag-memory',
+            name: '@deepseek-ai/dsh-mcp-client',
+            config: {
+                serverName: 'rag-memory',
+                transport: 'stdio',
+                command: nodePath,
+                args: [serverPath],
+                ...(memoryFile ? { env: { RAG_MEMORY_FILE: memoryFile } } : {}),
+            },
+        }],
+    };
+}
+
 function newDshSessionId(): string {
     return `session-${randomUUID()}`;
 }
@@ -462,6 +482,9 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             eventDir: process.env.DUREVCODE_DSEEK_EVENT_DIR || join(root, 'dseek-events'),
             dshHome: process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME || undefined,
             secretGuard: process.env.DUREVCODE_DSEEK_SECRET_GUARD !== '0',
+            ...(process.env.DUREVCODE_RAG_SERVER ? { ragServer: process.env.DUREVCODE_RAG_SERVER } : {}),
+            ...(process.env.DUREVCODE_RAG_MEMORY_FILE ? { ragMemoryFile: process.env.DUREVCODE_RAG_MEMORY_FILE } : {}),
+            ...(process.env.DUREVCODE_RAG_NODE ? { ragNode: process.env.DUREVCODE_RAG_NODE } : {}),
             watchExternal: process.env.DUREVCODE_DSEEK_WATCH !== '0',
             watchRoot: process.env.DUREVCODE_DIR || process.cwd(),
             sessionsDir: process.env.DUREVCODE_DSEEK_SESSIONS_DIR || undefined,
@@ -492,6 +515,15 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
                 ? { dshHome: expandHome(merged.dshHome.trim()) }
                 : {}),
             secretGuard: merged.secretGuard !== false,
+            ...(typeof merged.ragServer === 'string' && merged.ragServer.trim()
+                ? { ragServer: expandHome(merged.ragServer.trim()) }
+                : {}),
+            ...(typeof merged.ragMemoryFile === 'string' && merged.ragMemoryFile.trim()
+                ? { ragMemoryFile: expandHome(merged.ragMemoryFile.trim()) }
+                : {}),
+            ...(typeof merged.ragNode === 'string' && merged.ragNode.trim()
+                ? { ragNode: merged.ragNode.trim() }
+                : {}),
             watchExternal: merged.watchExternal !== false,
             watchRoot: expandHome(String(merged.watchRoot || process.env.DUREVCODE_DIR || process.cwd())),
             ...(typeof merged.sessionsDir === 'string' && merged.sessionsDir.trim()
@@ -1061,6 +1093,13 @@ export class DseekPlugin extends BasePlugin<DseekConfig> {
             } catch (error) {
                 this.logger?.warn?.('dseek secret guard patch skipped:', errorMessage(error));
             }
+        }
+        if (this.config.ragServer) {
+            rows.push(dseekRagPatchRow(
+                this.config.ragServer,
+                this.config.ragNode || 'node',
+                this.config.ragMemoryFile,
+            ));
         }
         if (rows.length === 0) return null;
         const patchPath = join(dirname(this.config.statePath), 'dsh-runtime-patch.yml');

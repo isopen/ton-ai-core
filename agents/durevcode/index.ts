@@ -13,6 +13,7 @@ import type { HuggingFaceConfig, HuggingFaceDtype } from '@ton-ai/huggingface';
 import { OPENCODE_SERVER_DEFAULT_URL } from '@ton-ai/opencode';
 import { acquireDurevcodeLock, lockPathFor, releaseDurevcodeLock, sharedChatLockPath, DurevcodeLock } from './lock';
 import { AGENT_EVENTS, PLUGIN_EVENTS } from '@ton-ai/core';
+import type { McpServerConfig } from '@ton-ai/core';
 
 function loadDotEnv(): void {
     const file = join(__dirname, '.env');
@@ -149,11 +150,27 @@ function sessionIdList(): string[] {
     return multiple;
 }
 
+function ragMcpServers(): Record<string, McpServerConfig> | undefined {
+    const server = process.env.DUREVCODE_RAG_SERVER?.trim();
+    if (!server) return undefined;
+    const command = process.env.DUREVCODE_RAG_NODE?.trim() || process.execPath;
+    const memoryFile = process.env.DUREVCODE_RAG_MEMORY_FILE?.trim();
+    return {
+        'rag-memory': {
+            transport: 'stdio',
+            command,
+            args: [server],
+            ...(memoryFile ? { env: { RAG_MEMORY_FILE: memoryFile } } : {}),
+        },
+    };
+}
+
 const maxSessionsDefault = optionalInt('DUREVCODE_MAX_SESSIONS', 5, 0, 128);
 
 const config: DurevcodeConfig = {
     name: 'durevcode',
     plugins: {},
+    ...(ragMcpServers() ? { mcpServers: ragMcpServers() } : {}),
     telegram: {
         token: process.env.TELEGRAM_BOT_API_TOKEN || '',
         pollingTimeout: 30,

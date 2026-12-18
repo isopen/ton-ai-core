@@ -1231,6 +1231,15 @@ export class DurevcodeAgent extends BaseAgent {
                 || undefined,
             secretGuard: configured.secretGuard ?? (process.env.DUREVCODE_CLAUDECODE_SECRET_GUARD !== '0'),
             permissionBridge: configured.permissionBridge ?? (process.env.DUREVCODE_CLAUDECODE_PERMISSION_BRIDGE !== '0'),
+            ...(configured.ragServer || process.env.DUREVCODE_RAG_SERVER
+                ? { ragServer: configured.ragServer || process.env.DUREVCODE_RAG_SERVER }
+                : {}),
+            ...(configured.ragMemoryFile || process.env.DUREVCODE_RAG_MEMORY_FILE
+                ? { ragMemoryFile: configured.ragMemoryFile || process.env.DUREVCODE_RAG_MEMORY_FILE }
+                : {}),
+            ...(configured.ragNode || process.env.DUREVCODE_RAG_NODE
+                ? { ragNode: configured.ragNode || process.env.DUREVCODE_RAG_NODE }
+                : {}),
             permissionTimeoutMs: configured.permissionTimeoutMs
                 ?? this.numericEnv('DUREVCODE_CLAUDECODE_PERMISSION_TIMEOUT_MS', 300000, 1000, 1800000),
             timeoutMs: configured.timeoutMs
@@ -1293,6 +1302,15 @@ export class DurevcodeAgent extends BaseAgent {
                 ? { dshHome: configured.dshHome || process.env.DUREVCODE_DSEEK_HOME || process.env.DSH_HOME }
                 : {}),
             secretGuard: configured.secretGuard ?? (process.env.DUREVCODE_DSEEK_SECRET_GUARD !== '0'),
+            ...(configured.ragServer || process.env.DUREVCODE_RAG_SERVER
+                ? { ragServer: configured.ragServer || process.env.DUREVCODE_RAG_SERVER }
+                : {}),
+            ...(configured.ragMemoryFile || process.env.DUREVCODE_RAG_MEMORY_FILE
+                ? { ragMemoryFile: configured.ragMemoryFile || process.env.DUREVCODE_RAG_MEMORY_FILE }
+                : {}),
+            ...(configured.ragNode || process.env.DUREVCODE_RAG_NODE
+                ? { ragNode: configured.ragNode || process.env.DUREVCODE_RAG_NODE }
+                : {}),
             watchExternal: configured.watchExternal ?? (process.env.DUREVCODE_DSEEK_WATCH !== '0'),
             watchRoot: configured.watchRoot || process.env.DUREVCODE_DIR || process.cwd(),
             ...(configured.sessionsDir || process.env.DUREVCODE_DSEEK_SESSIONS_DIR

@@ -16,6 +16,9 @@ export interface DseekConfig extends BasePluginConfig {
     eventDir: string;
     dshHome?: string;
     secretGuard?: boolean;
+    ragServer?: string;
+    ragMemoryFile?: string;
+    ragNode?: string;
     watchExternal?: boolean;
     watchRoot?: string;
     sessionsDir?: string;

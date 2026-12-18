@@ -123,5 +123,8 @@
 | `DUREVCODE_DUREVENGINE_QUESTION_TIMEOUT_MS` | no | `300000` | Question answer timeout passed to DurevEngine (milliseconds) |
 | `DUREVCODE_DAILY_BUDGET_USD` | no | off | Show a budget percentage in `/usage` and post a once-per-day warning when estimated spend across watched sessions reaches this amount; `/usage` summarizes tokens and estimated cost per engine/session |
 | `DUREVCODE_PERMISSION_REMINDER_MS` | no | `180000` | Re-post an unanswered permission card after this many milliseconds (`0` disables reminders) |
+| `DUREVCODE_RAG_SERVER` | no | — | Absolute path to the `rag-memory` MCP `server.mjs`; enabling it attaches `rag-memory` tools to DurevEngine (via core `McpHub`), ClaudeCode and DeepSeek Harness, and configures the shared agent MCP hub |
+| `DUREVCODE_RAG_NODE` | no | `process.execPath` | Node executable used by the `rag-memory` MCP server |
+| `DUREVCODE_RAG_MEMORY_FILE` | no | `.opencode/rag-memory.md` | Shared memory file passed to the MCP server as `RAG_MEMORY_FILE` |
 
 Numeric env vars are clamped to sane ranges (`DUREVCODE_MAX_SESSIONS` 0–128, poll 100–3600000 ms, fanout 1–64, idle/auto-continue 0–86400 s, auto-continue nudges 0–64, API timeouts 1000–300000 ms, opencode retries 0–10), so a typo cannot freeze the agent with a year-long timer.

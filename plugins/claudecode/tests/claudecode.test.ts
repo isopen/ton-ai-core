@@ -394,4 +394,47 @@ describe('ClaudeCode environment sanitization and permission bridge', () => {
             rmSync(dir, { recursive: true, force: true });
         }
     });
+
+describe('ClaudeCode RAG MCP config', () => {
+    test('passes rag-memory alongside the permission bridge config', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'claudecode-rag-'));
+        const { bin, argsFile } = fakeClaude(dir);
+        const plugin = new ClaudeCodePlugin(fakeControl().control);
+        await plugin.initialize(fakeContext({
+            binPath: bin,
+            model: 'opencode-go/claude-haiku-5-5',
+            permissionMode: 'acceptEdits',
+            allowedTools: 'Read,Write,Edit,Bash',
+            timeoutMs: 10000,
+            maxTurns: 5,
+            statePath: join(dir, 'state.json'),
+            eventDir: join(dir, 'events'),
+            watchExternal: false,
+            ragServer: '/srv/project/.opencode/mcp/rag-memory/server.mjs',
+            ragNode: '/usr/bin/node',
+            ragMemoryFile: '/srv/project/.opencode/rag-memory.md',
+        }));
+        await plugin.onActivate();
+        try {
+            const session = await plugin.createSession(dir);
+            await plugin.sendPrompt(session.id, 'hello');
+            await waitFor(() => existsSync(argsFile));
+            const lines = readFileSync(argsFile, 'utf-8').trim().split('\n');
+            const configIndex = lines.indexOf('--mcp-config');
+            expect(configIndex).toBeGreaterThan(0);
+            const config = JSON.parse(lines[configIndex + 1]) as { mcpServers: Record<string, any> };
+            expect(config.mcpServers['rag-memory']).toEqual({
+                command: '/usr/bin/node',
+                args: ['/srv/project/.opencode/mcp/rag-memory/server.mjs'],
+                env: { RAG_MEMORY_FILE: '/srv/project/.opencode/rag-memory.md' },
+            });
+            expect(config.mcpServers.durevcode).toBeTruthy();
+            expect(lines).toContain('mcp__durevcode__approve');
+        } finally {
+            await plugin.shutdown();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});
+
 });

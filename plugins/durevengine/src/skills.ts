@@ -207,6 +207,57 @@ export function extractResponsesText(data: any): string {
     return texts.join('\n');
 }
 
+function mcpToolPublicName(server: string, tool: string): string {
+    const clean = (value: string): string => String(value || '').replace(/[^A-Za-z0-9_-]/g, '_');
+    return `mcp__${clean(server)}__${clean(tool)}`;
+}
+
+function parseMcpArguments(schema: Record<string, unknown>, raw: Record<string, string>): Record<string, unknown> {
+    const properties = schema && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
+        ? schema.properties as Record<string, unknown>
+        : {};
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(raw || {})) {
+        const prop = properties[key] && typeof properties[key] === 'object' && !Array.isArray(properties[key])
+            ? properties[key] as Record<string, unknown>
+            : {};
+        const type = typeof prop.type === 'string' ? prop.type : '';
+        if (type === 'number' || type === 'integer') {
+            const parsed = Number(value);
+            out[key] = Number.isFinite(parsed) ? parsed : value;
+            continue;
+        }
+        if (type === 'boolean') {
+            out[key] = /^(true|1|yes)$/i.test(String(value));
+            continue;
+        }
+        if (type === 'array' || type === 'object') {
+            try {
+                const parsed: unknown = JSON.parse(String(value));
+                if (parsed !== null && typeof parsed === 'object') {
+                    out[key] = parsed;
+                    continue;
+                }
+            } catch {
+            }
+        }
+        out[key] = value;
+    }
+    return out;
+}
+
+function mcpResultText(result: { content?: Array<{ type?: string; text?: string }>; isError?: boolean }): string {
+    const blocks = Array.isArray(result?.content) ? result.content : [];
+    return blocks.map((block) => {
+        if (block && block.type === 'text' && typeof block.text === 'string') return block.text;
+        try {
+            return JSON.stringify(block);
+        } catch {
+            return String(block);
+        }
+    }).filter((text) => typeof text === 'string' && text.length > 0).join('\n');
+}
+
 export class DurevcodeSkills {
     private context: PluginContext;
     private components: DurevcodeComponents;
@@ -1160,8 +1211,9 @@ export class DurevcodeSkills {
 
     private async runTurns(session: string, prompt: string, opts: AgentRunOpts, signal: AbortSignal): Promise<AgentResult> {
         const model = opts.model || this.resolveModel().id;
-        const allowed = opts.tools || ['read', 'write', 'bash'];
-        const tools = AGENT_TOOLS.filter((t) => allowed.includes(t.name));
+        const mcpTools = await this.mcpToolCatalog();
+        const allowed = new Set<string>([...(opts.tools || ['read', 'write', 'bash']), ...mcpTools.map((tool) => tool.name)]);
+        const tools: AgentToolSpec[] = [...AGENT_TOOLS, ...mcpTools].filter((t) => allowed.has(t.name));
         const maxTurns = opts.maxTurns || 8;
         const contextLimit = opts.contextLimit && opts.contextLimit > 0
             ? opts.contextLimit
@@ -1475,6 +1527,45 @@ export class DurevcodeSkills {
         }
     }
 
+    private async mcpToolCatalog(): Promise<Array<AgentToolSpec & { server: string; rawName: string }>> {
+        const hub = this.context.mcpHub;
+        if (!hub || typeof hub.listTools !== 'function') return [];
+        try {
+            const tools = await hub.listTools();
+            return tools.map((tool) => {
+                const schema = tool.inputSchema && typeof tool.inputSchema === 'object' && !Array.isArray(tool.inputSchema)
+                    ? JSON.parse(JSON.stringify(tool.inputSchema)) as Record<string, unknown>
+                    : { type: 'object', properties: {}, additionalProperties: false };
+                return {
+                    name: mcpToolPublicName(tool.server, tool.name),
+                    description: `${tool.description || tool.name} (MCP server ${tool.server})`,
+                    parameters: schema,
+                    server: tool.server,
+                    rawName: tool.name,
+                };
+            });
+        } catch {
+            return [];
+        }
+    }
+
+    private async executeMcpTool(
+        tool: AgentToolSpec & { server: string; rawName: string },
+        call: ChatToolCall,
+    ): Promise<string> {
+        const hub = this.context.mcpHub;
+        if (!hub || typeof hub.callTool !== 'function') return 'error: MCP hub is unavailable';
+        try {
+            const args = parseMcpArguments(tool.parameters, call.args || {});
+            const result = await hub.callTool(tool.server, tool.rawName, args);
+            const text = mcpResultText(result);
+            if (result && result.isError) return `error: ${text || 'MCP tool failed'}`;
+            return text || '(empty MCP result)';
+        } catch (error) {
+            return `error: ${error instanceof Error ? error.message : String(error)}`;
+        }
+    }
+
     private async runApprovedTool(
         session: string,
         opts: AgentRunOpts,
@@ -1482,6 +1573,10 @@ export class DurevcodeSkills {
         signal: AbortSignal,
         launchOptions: { skipPermission?: boolean; resolvedApp?: DesktopAppResolution } = {},
     ): Promise<string> {
+        if (call.name.startsWith('mcp__')) {
+            const mcpTool = (await this.mcpToolCatalog()).find((tool) => tool.name === call.name);
+            if (mcpTool) return await this.executeMcpTool(mcpTool, call);
+        }
         const rule = toolRuleFor(call.name);
         if (!rule && call.name !== 'question' && call.name !== 'task') {
             return `unknown tool: ${call.name}`;

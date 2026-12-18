@@ -8,6 +8,9 @@ export interface ClaudeCodeConfig extends BasePluginConfig {
     allowedTools: string;
     disallowedTools?: string;
     secretGuard?: boolean;
+    ragServer?: string;
+    ragMemoryFile?: string;
+    ragNode?: string;
     permissionBridge?: boolean;
     permissionTimeoutMs?: number;
     timeoutMs: number;

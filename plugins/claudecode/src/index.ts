@@ -210,6 +210,9 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
             disallowedTools: process.env.DUREVCODE_CLAUDECODE_DISALLOWED_TOOLS || undefined,
             secretGuard: process.env.DUREVCODE_CLAUDECODE_SECRET_GUARD !== '0',
             permissionBridge: process.env.DUREVCODE_CLAUDECODE_PERMISSION_BRIDGE !== '0',
+            ...(process.env.DUREVCODE_RAG_SERVER ? { ragServer: process.env.DUREVCODE_RAG_SERVER } : {}),
+            ...(process.env.DUREVCODE_RAG_MEMORY_FILE ? { ragMemoryFile: process.env.DUREVCODE_RAG_MEMORY_FILE } : {}),
+            ...(process.env.DUREVCODE_RAG_NODE ? { ragNode: process.env.DUREVCODE_RAG_NODE } : {}),
             permissionTimeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_PERMISSION_TIMEOUT_MS) || 300000,
             timeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_TIMEOUT_MS) || 300000,
             maxTimeoutMs: Number(process.env.DUREVCODE_CLAUDECODE_MAX_TIMEOUT_MS) || undefined,
@@ -242,6 +245,15 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
                 : undefined,
             secretGuard: this.config.secretGuard !== false,
             permissionBridge: this.config.permissionBridge !== false,
+            ...(typeof this.config.ragServer === 'string' && this.config.ragServer.trim()
+                ? { ragServer: expandHome(this.config.ragServer.trim()) }
+                : {}),
+            ...(typeof this.config.ragMemoryFile === 'string' && this.config.ragMemoryFile.trim()
+                ? { ragMemoryFile: expandHome(this.config.ragMemoryFile.trim()) }
+                : {}),
+            ...(typeof this.config.ragNode === 'string' && this.config.ragNode.trim()
+                ? { ragNode: this.config.ragNode.trim() }
+                : {}),
             permissionTimeoutMs: Math.max(1000, Number(this.config.permissionTimeoutMs) || 300000),
             ...(Number(this.config.maxTimeoutMs) > 0 ? { maxTimeoutMs: Math.max(100, Number(this.config.maxTimeoutMs)) } : {}),
             watchExternal: this.config.watchExternal !== false,
@@ -799,21 +811,30 @@ export class ClaudeCodePlugin extends BasePlugin<ClaudeCodeConfig> {
         ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
         if (disallowed.length > 0) args.push('--disallowed-tools', disallowed.join(','));
         if (this.config.settings) args.push('--settings', this.config.settings);
-        if (await this.ensurePermissionBridge()) {
-            const mcpConfig = {
-                mcpServers: {
-                    durevcode: {
-                        command: process.execPath,
-                        args: ['-e', CLAUDE_PERMISSION_BRIDGE_SCRIPT],
-                        env: {
-                            DUREVCODE_PERMISSION_BRIDGE_URL: this.permissionBridgeUrl,
-                            DUREVCODE_PERMISSION_BRIDGE_TOKEN: this.permissionBridgeToken,
-                            DUREVCODE_PERMISSION_BRIDGE_SESSION: sessionId,
-                        },
-                    },
+        const mcpServers: Record<string, unknown> = {};
+        const permissionBridgeActive = await this.ensurePermissionBridge();
+        if (permissionBridgeActive) {
+            mcpServers.durevcode = {
+                command: process.execPath,
+                args: ['-e', CLAUDE_PERMISSION_BRIDGE_SCRIPT],
+                env: {
+                    DUREVCODE_PERMISSION_BRIDGE_URL: this.permissionBridgeUrl,
+                    DUREVCODE_PERMISSION_BRIDGE_TOKEN: this.permissionBridgeToken,
+                    DUREVCODE_PERMISSION_BRIDGE_SESSION: sessionId,
                 },
             };
-            args.push('--mcp-config', JSON.stringify(mcpConfig));
+        }
+        if (this.config.ragServer) {
+            mcpServers['rag-memory'] = {
+                command: this.config.ragNode || process.execPath,
+                args: [this.config.ragServer],
+                ...(this.config.ragMemoryFile ? { env: { RAG_MEMORY_FILE: this.config.ragMemoryFile } } : {}),
+            };
+        }
+        if (Object.keys(mcpServers).length > 0) {
+            args.push('--mcp-config', JSON.stringify({ mcpServers }));
+        }
+        if (permissionBridgeActive) {
             args.push('--permission-prompt-tool', 'mcp__durevcode__approve');
         }
         if (state.started) args.push('--resume', state.claudeSessionId);

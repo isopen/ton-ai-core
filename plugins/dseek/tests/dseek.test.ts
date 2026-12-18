@@ -12,6 +12,7 @@ import {
     dseekReasoningPatchRow,
     dseekSecretGuardPatchRow,
     dseekSecretGuardPluginSource,
+    dseekRagPatchRow,
 } from '../src/index.js';
 import { decodeDseekSessionFile } from '../src/watcher.js';
 
@@ -1026,4 +1027,26 @@ describe('DeepSeek Harness plugin', () => {
             rmSync(dir, { recursive: true, force: true });
         }
     });
+
+describe('DeepSeek Harness RAG MCP patch', () => {
+    test('inserts the dsh-mcp-client row for rag-memory', () => {
+        expect(dseekRagPatchRow('/srv/project/.opencode/mcp/rag-memory/server.mjs', '/usr/bin/node', '/srv/project/.opencode/rag-memory.md')).toEqual({
+            insert: [{
+                id: 'durevcode-rag-memory',
+                name: '@deepseek-ai/dsh-mcp-client',
+                config: {
+                    serverName: 'rag-memory',
+                    transport: 'stdio',
+                    command: '/usr/bin/node',
+                    args: ['/srv/project/.opencode/mcp/rag-memory/server.mjs'],
+                    env: { RAG_MEMORY_FILE: '/srv/project/.opencode/rag-memory.md' },
+                },
+            }],
+        });
+        const bare = dseekRagPatchRow('/x/server.mjs');
+        expect(bare.insert[0].config).toMatchObject({ command: 'node', args: ['/x/server.mjs'] });
+        expect(bare.insert[0].config.env).toBeUndefined();
+    });
+});
+
 });
