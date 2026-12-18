@@ -53,7 +53,7 @@ export function hasFormattingEntities(entities?: any[]): boolean {
   return entities.some((e) => e && FORMATTING_ENTITY_TYPES.has(e._));
 }
 
-export function TmdView({ text, foreignEntities, documentUrls, documentSources, inactiveButtons, className = '', time, status, out, messageId, onOpenPhoto, views, footer }: {
+export function TmdView({ text, foreignEntities, documentUrls, documentSources, inactiveButtons, className = '', time, status, out, messageId, onOpenPhoto, views, footer, flat = false, entitiesOnly = false, linkify = false }: {
   text: string;
   foreignEntities?: any[];
   documentUrls?: Record<number, string>;
@@ -67,15 +67,19 @@ export function TmdView({ text, foreignEntities, documentUrls, documentSources, 
   onOpenPhoto?: (image: ImageSpec, index: number) => void;
   views?: number;
   footer?: any;
+  flat?: boolean;
+  entitiesOnly?: boolean;
+  linkify?: boolean;
 }) {
   const { dispatch } = useApp();
   const foreignList = Array.isArray(foreignEntities) ? foreignEntities : [];
   const serverFormatted = foreignList.some((e: any) => SERVER_FORMATTED_ENTITIES.has(e?._));
+  const rootClass = 'tmd-body md-body' + (flat ? ' tmd-body_flat' : '') + (className ? ' ' + className : '');
 
   const ast = useMemo(() => {
     if (!text) return null;
     try {
-      if (serverFormatted) {
+      if (entitiesOnly || serverFormatted) {
         const outAst = entitiesToAst(text, foreignList);
         tmdLog.info('[TmdView] server entities len=', text.length, 'ents=', foreignList.length);
         return outAst;
@@ -92,15 +96,15 @@ export function TmdView({ text, foreignEntities, documentUrls, documentSources, 
       tmdLog.error('[TmdView] parse failed, falling back to plain:', e);
       return null;
     }
-  }, [text, foreignEntities, serverFormatted]);
+  }, [text, foreignEntities, serverFormatted, entitiesOnly]);
 
   const hasTime = typeof time === 'string' && time.length > 0;
 
   if (!text) return null;
 
   if (!ast) {
-    if (hasTime || footer) {
-      return h('div', { class: 'tmd-body md-body' + (className ? ' ' + className : '') },
+    if (hasTime || footer || flat) {
+      return h('div', { class: rootClass },
         h(EmojiText as any, { text, entities: foreignEntities, documentUrls: documentUrls || {}, documentSources } as any),
         footer || null,
         hasTime ? h('div', { class: 'tmd-body__footer' },
@@ -150,13 +154,14 @@ export function TmdView({ text, foreignEntities, documentUrls, documentSources, 
     emojiVariant: 'document' as const,
     emojiWrapperClass: 'tmd-emoji-std',
     customEmojiClass: 'md-emoji-custom',
-    paths: true,
+    paths: !flat,
+    linkify,
     onPathClick: handlePathClick,
     onOpenPhoto,
     onTableLinkClick: handleTableLinkClick,
   };
 
-  return h('div', { class: 'tmd-body md-body' + (className ? ' ' + className : '') },
+  return h('div', { class: rootClass },
     renderAstNodes(ast, ctx),
     footer || null,
     hasTime ? h('div', { class: 'tmd-body__footer' },

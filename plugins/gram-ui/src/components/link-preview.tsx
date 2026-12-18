@@ -1,31 +1,51 @@
 import { h } from '@ton-ai/atom/jsx-runtime';
 import { useEffect, useRef } from '@ton-ai/atom/hooks';
 import { t, S } from '@ton-ai/gram-lang';
+import { hasTmd } from '@ton-ai/tmd';
 import { requestPhoto } from './media-source.js';
 import { useNearViewport } from './use-near-viewport.js';
 import { MessageViews } from './message-shell.js';
-function siteColor(site: string): string {
-  let hash = 0;
-  for (let i = 0; i < site.length; i++) hash = site.charCodeAt(i) + ((hash << 5) - hash);
-  const hue = ((hash % 360) + 360) % 360;
-  return `hsl(${hue}, 40%, 55%)`;
+import { TmdView, hasFormattingEntities } from './tmd-view.js';
+import { RichMessageView } from './rich-message.js';
+import { sizeDim } from './photo-spec.js';
+
+function firstUrl(text: string): string {
+  const match = /https?:\/\/[^\s<>"']+/i.exec(text || '');
+  return match ? match[0].replace(/[),.;!?]+$/, '') : '';
 }
 
-function pickPhotoUrl(photo: any): string {
-  if (!photo) return '';
-  const sizes = photo.sizes || [];
-  for (const t of ['m', 'x', 'y']) {
-    const s = sizes.find((sz: any) => sz.type === t);
-    if (s && (s.url || s.src)) return s.url || s.src;
+function pickPreviewPhoto(photo: any): { url: string; width: number; height: number; count: number } {
+  if (!photo) return { url: '', width: 0, height: 0, count: 0 };
+  const sizes = Array.isArray(photo.sizes) ? photo.sizes : [];
+  let url = '';
+  for (const type of ['m', 'x', 'y', 'w', 'v', 'u', 's']) {
+    const found = sizes.find((s: any) => s && s.type === type && (s.url || s.src));
+    if (found) {
+      url = found.url || found.src;
+      break;
+    }
   }
-  if (sizes.length > 0) {
-    const s = sizes[0];
-    if (s.url || s.src) return s.url || s.src;
+  if (!url) {
+    const found = sizes.find((s: any) => s && (s.url || s.src));
+    if (found) url = found.url || found.src;
   }
-  return '';
+  let width = Number(photo.w || photo.width) || 0;
+  let height = Number(photo.h || photo.height) || 0;
+  if (!width || !height) {
+    let area = 0;
+    for (const size of sizes) {
+      const dim = sizeDim(size);
+      if (dim.w > 0 && dim.h > 0 && dim.w * dim.h > area) {
+        area = dim.w * dim.h;
+        width = dim.w;
+        height = dim.h;
+      }
+    }
+  }
+  return { url, width, height, count: sizes.length };
 }
 
-export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSenderNext, views, footer }: {
+export function WebPageBubble({ m, timeStr, out, status, views, footer, senderColor, documentUrls, documentSources, documentProgress, inactiveButtons, onRichButton, onOpenPhoto }: {
   m: any;
   timeStr: string;
   out: boolean;
@@ -34,29 +54,41 @@ export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSen
   sameSenderNext?: boolean;
   views?: number;
   footer?: any;
+  senderColor?: string;
+  documentUrls?: Record<number | string, string>;
+  documentSources?: Record<number | string, string>;
+  documentProgress?: Record<number | string, number>;
+  inactiveButtons?: Record<string, true>;
+  onRichButton?: (data: string, messageId: number | string, e?: any) => void;
+  onOpenPhoto?: (image: any, index: number) => void;
 }) {
   const wp = m.media?.webpage;
   const wpState = wp?._;
-  const url = wp?.url || m.message || '';
-  const siteName = (wp?.site_name || (() => { try { return new URL(url).hostname; } catch { return ''; } })() || '');
+  const text = typeof m.message === 'string' ? m.message : '';
+  const trimmed = text.trim();
+  const explicitUrl = typeof wp?.url === 'string' ? wp.url.trim() : '';
+  const url = explicitUrl || firstUrl(text) || trimmed;
+  const siteName = (wp?.site_name || wp?.display_url || (() => { try { return new URL(url).hostname; } catch { return ''; } })() || '');
   const title = wp?.title || '';
   const description = wp?.description || '';
-  const accent = siteColor(siteName);
-  const imageUrl = pickPhotoUrl(wp?.photo);
+  const accent = senderColor || 'var(--accent)';
+  const wpPhoto = wp?.photo;
+  const photo = pickPreviewPhoto(wpPhoto);
+  const imageUrl = photo.url;
   const hasImage = !!imageUrl;
+  const showMediaPending = !hasImage && photo.count > 0 && wpPhoto?.failed !== true;
+  const aspectStyle = photo.width > 0 && photo.height > 0 ? `aspect-ratio:${photo.width} / ${photo.height}` : '';
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const wpPhoto = wp?.photo;
   const { visible } = useNearViewport(() => rootRef.current, m.id);
   useEffect(() => {
-    if (!visible || hasImage || !wpPhoto?.sizes?.length) return;
-    // Single photo-download machinery: media-source picks the first missing size itself.
+    if (!visible || hasImage || !wpPhoto?.sizes?.length || wpPhoto.failed === true) return;
     requestPhoto(wpPhoto, m.id, { prio: ['m', 'x', 'y'], tag: 'LinkPreview' });
   }, [visible, m.id, hasImage, wpPhoto]);
 
   const wpType = wp?.type || '';
   const isVideo = wpType === 'video' || wp?.embed_type === 'video' || wp?.embed_type === 'iframe';
-  const duration = wp?.duration ? (() => { const m = Math.floor(wp.duration / 60); const s = wp.duration % 60; return m + ':' + (s < 10 ? '0' : '') + s; })() : '';
+  const duration = wp?.duration ? (() => { const mins = Math.floor(wp.duration / 60); const secs = wp.duration % 60; return mins + ':' + (secs < 10 ? '0' : '') + secs; })() : '';
   const author = wp?.author || '';
 
   const noPreview = !wp || !wpState || wpState === 'webPageEmpty';
@@ -66,10 +98,16 @@ export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSen
     : wpState === 'webPageEmpty' ? 'error'
     : 'loaded';
 
-  function onOpenUrl() { window.open(url, '_blank', 'noopener,noreferrer'); }
+  const urlOnlyText = /^https?:\/\/\S+$/i.test(trimmed) || (!!explicitUrl && trimmed === explicitUrl);
+  const showText = !!trimmed && !urlOnlyText;
+  const showCard = previewState !== 'no-preview';
+  const showUrlFallback = !!url && !showText && (!showCard || previewState === 'error');
+  const hasCardText = !!(siteName || title || description || author);
+
+  function onOpenUrl() { if (url) window.open(url, '_blank', 'noopener,noreferrer'); }
   function onCopyUrl(e: Event) {
     e.stopPropagation();
-    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).catch(() => {});
+    if (url && navigator.clipboard?.writeText) navigator.clipboard.writeText(url).catch(() => {});
   }
   function onRetry() {
     const el = document.querySelector(`[data-msg-id="${m.id}"] .link-preview`) as HTMLElement;
@@ -81,27 +119,64 @@ export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSen
   if (out) bubbleCls += ' link-msg__bubble--mine';
   else bubbleCls += ' link-msg__bubble--theirs';
 
-  const loading = previewState === 'loading';
-  const showCard = previewState !== 'no-preview';
+  const entities = Array.isArray(m.entities) ? m.entities : [];
+  const useEntitiesOnly = !hasTmd(text) || hasFormattingEntities(entities);
 
   return (
     <div ref={rootRef} class="link-msg" data-msg-id={m.id}>
       <div class={bubbleCls}>
-        <a class="link-msg__url" href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+        {showText ? (
+          <div class="link-msg__text">
+            {m.richMessage ? (
+              <RichMessageView
+                richMessage={m.richMessage}
+                messageId={m.id}
+                documentUrls={documentUrls || {}}
+                documentSources={documentSources}
+                documentProgress={documentProgress}
+                inactiveButtons={inactiveButtons}
+                onButton={(data: string, e?: any) => onRichButton?.(data, m.id, e)}
+                onOpenPhoto={onOpenPhoto}
+              />
+            ) : (
+              <TmdView
+                text={text}
+                foreignEntities={entities}
+                documentUrls={documentUrls || {}}
+                documentSources={documentSources}
+                inactiveButtons={inactiveButtons}
+                messageId={m.id}
+                onOpenPhoto={onOpenPhoto}
+                flat
+                entitiesOnly={useEntitiesOnly}
+                linkify
+              />
+            )}
+          </div>
+        ) : null}
+
+        {showUrlFallback ? (
+          <a class="link-msg__url" href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+        ) : null}
 
         {showCard ? (
           <div class="link-preview" style={`--lp-accent:${accent}`} data-state={previewState}>
             <span class="link-preview__accent" />
 
             <div class="link-preview__inner" onClick={onOpenUrl}>
-              <div class="link-preview__text">
-                <span class="link-preview__site">{siteName}</span>
-                {title ? <span class="link-preview__title">{title}</span> : null}
-                {description ? <span class="link-preview__desc">{description}</span> : null}
-              {author ? <span class="link-preview__author">{author}</span> : null}
-              </div>
+              {hasCardText ? (
+                <div class="link-preview__text">
+                  {siteName ? <span class="link-preview__site">{siteName}</span> : null}
+                  {title ? <span class="link-preview__title">{title}</span> : null}
+                  {description ? <span class="link-preview__desc">{description}</span> : null}
+                  {author ? <span class="link-preview__author">{author}</span> : null}
+                </div>
+              ) : null}
               {hasImage ? (
-                <div class={`link-preview__media link-preview__media--sm${isVideo ? ' lp-media--video' : ''}`}>
+                <div
+                  class={`link-preview__media${aspectStyle ? ' link-preview__media--fixed' : ''}${isVideo ? ' lp-media--video' : ''}`}
+                  style={aspectStyle || undefined}
+                >
                   <img src={imageUrl} alt="" loading="lazy" />
                   {isVideo ? (
                     <span class="lp-play-btn">
@@ -112,13 +187,13 @@ export function WebPageBubble({ m, timeStr, out, status, sameSenderPrev, sameSen
                   ) : null}
                   {duration ? <span class="lp-duration">{duration}</span> : null}
                 </div>
-              ) : (
-                <div class="link-preview__media link-preview__media--icon" style={`background:${accent}18`}>
-                  <span class="link-preview__favicon" style={`color:${accent}`}>
-                    {(siteName[0] || '?').toUpperCase()}
-                  </span>
-                </div>
-              )}
+              ) : showMediaPending ? (
+                <div
+                  class={`link-preview__media link-preview__media--pending${aspectStyle ? ' link-preview__media--fixed' : ''}`}
+                  style={aspectStyle || undefined}
+                  aria-hidden="true"
+                />
+              ) : null}
             </div>
 
             <div class="link-preview__skeleton">

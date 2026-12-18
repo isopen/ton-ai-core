@@ -7,6 +7,7 @@ export interface PeerInfo {
     id: string;
     accessHash?: string;
     forum?: boolean;
+    group?: boolean;
     title?: string;
     firstName?: string;
     lastName?: string;
@@ -120,7 +121,25 @@ export interface Message {
     localMedia?: LocalMediaState;
 
     reactions?: MessageReaction[];
+    replies?: MessageReplies;
     views?: number;
+}
+
+export interface MessageReplyPeer {
+    type: 'user' | 'channel' | 'chat';
+    id: string;
+    name?: string;
+    blurUrl?: string;
+}
+
+export interface MessageReplies {
+    comments: boolean;
+    count: number;
+    pts?: number;
+    channelId?: string;
+    maxId?: number;
+    readMaxId?: number;
+    recentRepliers?: MessageReplyPeer[];
 }
 
 export interface LocalMediaItem {
@@ -154,6 +173,9 @@ export interface SelectedTopic {
     peerKey: string;
     topicId: number;
     title: string;
+    kind?: 'topic' | 'comments';
+    originPeer?: PeerInfo;
+    originMessageId?: number;
 }
 
 export interface Country {
@@ -227,6 +249,7 @@ export interface AppState {
   photoSources: Record<string, string>;
   documentSources: Record<number | string, string>;
   avatarSources: Record<string, string>;
+  avatarUrls: Record<string, string>;
   inactiveButtons: Record<string, true>;
   buttonNotice: { messageId: number | string; text: string; version: number; rel?: { x: number; y: number; w: number; h: number } | null } | null;
   reactions: Record<number | string, MessageReaction[]>;
@@ -309,8 +332,9 @@ export type UIAction =
     | { type: 'SET_STORY_REACTION'; peerKey: string; storyId: number; emoticon: string | null }
     | { type: 'UPDATE_STORY_ITEM'; peerKey: string; storyId: number; item: StoryItemView | null; peer?: PeerInfo; mine?: boolean; hidden?: boolean }
     | { type: 'SET_MESSAGES'; messages: Message[]; photoSources?: Record<number, string> }
-    | { type: 'SET_SELECTED_PEER'; peer: PeerInfo | null }
+    | { type: 'SET_SELECTED_PEER'; peer: PeerInfo | null; topic?: SelectedTopic | null }
     | { type: 'SET_SELECTED_TOPIC'; topic: SelectedTopic | null }
+    | { type: 'OPEN_COMMENTS'; peer: PeerInfo; messageId: number }
     | { type: 'SET_TOPICS'; topics: ForumTopic[] }
     | { type: 'SET_TOPICS_LOADING'; v: boolean }
     | { type: 'SET_SCROLL_RESTORE'; key: string | null }

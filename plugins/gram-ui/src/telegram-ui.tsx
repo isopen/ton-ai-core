@@ -57,8 +57,9 @@ export interface TelegramUICallbacks {
   sendGif?: (document: any) => Promise<void>;
   loadHistory: () => Promise<void>;
   logout: () => Promise<void>;
-  selectPeer: (peer: PeerInfo) => void;
+  selectPeer: (peer: PeerInfo, topic?: SelectedTopic | null) => void;
   selectTopic: (topic: SelectedTopic | null) => void;
+  openComments?: (peer: PeerInfo, messageId: number) => Promise<void> | void;
   fetchWallpapers?: () => void;
   requestQrCode: () => Promise<void>;
   requestQrPreview?: () => Promise<void>;
@@ -222,7 +223,10 @@ export class TelegramUI {
           return next;
         });
         if (action.type === 'SET_SELECTED_PEER' && action.peer) {
-          self.callbacks.selectPeer(action.peer);
+          self.callbacks.selectPeer(action.peer, action.topic ?? null);
+        }
+        if (action.type === 'OPEN_COMMENTS') {
+          Promise.resolve(self.callbacks.openComments?.(action.peer, action.messageId)).catch(() => {});
         }
         if (action.type === 'SET_ARCHIVE_OPEN' && action.open) {
           Promise.resolve(self.callbacks.loadArchive?.()).catch(() => {});

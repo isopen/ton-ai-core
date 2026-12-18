@@ -124,6 +124,8 @@ export interface MessageViewProps {
   reactionUrls?: Record<string, string>;
   reactionConfig?: MessageReactionConfig;
   comments?: MessageCommentsConfig;
+  onOpenComments?: (messageId: number | string) => void;
+  avatarUrls?: Record<string, string>;
   footerExtra?: any;
 }
 
@@ -415,6 +417,13 @@ function WebPageRenderer({ m, ctx }: MessageContentRendererProps) {
         sameSenderNext={ctx.layout.sameSenderNext}
         views={ctx.layout.views}
         footer={ctx.footer}
+        senderColor={ctx.layout.senderColor}
+        documentUrls={ctx.data.emojiUrls}
+        documentSources={ctx.data.documentSources}
+        documentProgress={ctx.data.richProgress}
+        inactiveButtons={ctx.data.inactiveButtons}
+        onRichButton={ctx.handlers.onRichButton}
+        onOpenPhoto={ctx.handlers.onOpenPhoto}
       />
     </MessageShell>
   );
@@ -574,6 +583,8 @@ export function MessageView(props: MessageViewProps) {
     onOpenAlbum,
     reactionConfig,
     comments,
+    onOpenComments,
+    avatarUrls,
     footerExtra,
     emojiUrls = {},
   } = props;
@@ -596,6 +607,15 @@ export function MessageView(props: MessageViewProps) {
     : resolveMessageContent(m);
 
   const last = content.kind === 'album' && album ? album[album.length - 1] : m;
+  const replyInfo = last?.replies || m?.replies;
+  const effectiveComments = comments ?? (replyInfo?.comments && onOpenComments
+    ? {
+        count: replyInfo.count,
+        recentRepliers: replyInfo.recentRepliers,
+        avatarUrls,
+        onOpen: () => onOpenComments(last?.id ?? m.id),
+      }
+    : undefined);
   const timeStr = formatMessageTime(content.kind === 'album' ? (last?.date || m.date) : m.date);
   const out = effectiveOut(m, selfPeer);
   const status: MessageDeliveryStatus = msgStatus(last, readOutboxMaxId, out);
@@ -627,7 +647,7 @@ export function MessageView(props: MessageViewProps) {
     documentSources: props.documentSources,
     onReact,
     reactionConfig,
-    comments,
+    comments: effectiveComments,
     extra: footerExtra,
   };
   const data: MessageViewData = {

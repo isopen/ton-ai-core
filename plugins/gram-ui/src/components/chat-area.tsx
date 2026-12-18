@@ -159,7 +159,32 @@ function estimateRowHeight(row: AlbumRow): number {
     return h;
   }
   if (t === 'document') return 80;
-  if (m.media?.webpage) return 130;
+  if (m.media?.webpage) {
+    const wp = m.media.webpage;
+    let h = 30;
+    const txt = (m.message || '').trim();
+    if (txt && !/^https?:\/\/\S+$/i.test(txt)) {
+      h += Math.min(8, Math.max(1, Math.ceil(txt.length / 38))) * 19 + 5;
+    }
+    if (wp && wp._ !== 'webPageEmpty') {
+      h += 12;
+      if (wp.site_name || wp.display_url) h += 18;
+      if (wp.title) h += Math.min(2, Math.max(1, Math.ceil(String(wp.title).length / 42))) * 18;
+      if (wp.description) h += Math.min(3, Math.max(1, Math.ceil(String(wp.description).length / 42))) * 18;
+      const sizes = wp.photo?.sizes || [];
+      let bw = 0;
+      let bh = 0;
+      for (const s of sizes) {
+        const w = s.w || s.width || 0;
+        const hh = s.h || s.height || 0;
+        if (w > bw) { bw = w; bh = hh; }
+      }
+      h += 5 + (bw > 0 && bh > 0 ? Math.min(240, Math.round(270 * bh / bw)) : 135);
+    } else {
+      h += 40;
+    }
+    return Math.min(460, h);
+  }
   const len = (m.message || '').length;
   if (!len) return 52;
   return Math.min(300, 52 + Math.ceil(len / 60) * 22);
@@ -231,6 +256,13 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
   const openAlbum = useCallback((items: MediaViewerItem[], index: number) => setViewer({ items, index }), []);
   const latestStateRef = useRef(state);
   latestStateRef.current = state;
+  const openComments = useCallback((messageId: number | string) => {
+    const live = latestStateRef.current;
+    const selected = live.selectedPeer;
+    const id = Number(messageId);
+    if (!selected || !Number.isFinite(id) || id <= 0) return;
+    dispatch({ type: 'OPEN_COMMENTS', peer: selected, messageId: id });
+  }, [dispatch]);
   const sabPrev = useRef<boolean | null>(null);
   const wallReqRef = useRef<Record<string, string>>({});
   const wallThumbReqRef = useRef<Record<string, string>>({});
@@ -550,9 +582,12 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
   }
 
   const p = peer as any;
+  const isCommentsThread = state.selectedTopic?.kind === 'comments';
+  const commentsOrigin = isCommentsThread ? state.selectedTopic?.originPeer : undefined;
+  const headerPeer = commentsOrigin || peer;
   const allDialogs = [...(state.dialogs || []), ...(state.archivedDialogs || [])];
   const currentDialog = allDialogs.find(d => d.peer.id === peer.id && d.peer.type === peer.type);
-  const hp = resolveDisplayPeer(allDialogs, peer) as any;
+  const hp = resolveDisplayPeer(allDialogs, headerPeer) as any;
   const headerAvatar = resolveAvatar(hp);
   const avatarBg = headerAvatar.url || headerAvatar.blurUrl ? 'transparent' : (hp.type === 'user' ? '#1a4d8c' : '#2d5a27');
   const initial = getInitials(hp);
@@ -561,7 +596,7 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
   const readOutboxMaxId = currentDialog?.readOutboxMaxId;
 
   const msgListChildren: any[] = [];
-  const isGroup = (state.selectedPeer as any)?.type === 'chat';
+  const isGroup = (state.selectedPeer as any)?.type === 'chat' || isCommentsThread;
 
   const readInboxMaxId = currentDialog?.readInboxMaxId;
   const firstUnreadRowIdx = readInboxMaxId != null
@@ -613,7 +648,14 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
       {wallRender.showPattern ? <div class="tgui-chat-wallpattern" style={wallRender.pattern} /> : null}
       <div class="tgui-chat-header">
         {state.selectedTopic ? (
-          <button class="tgui-topic-back" onClick={() => dispatch({ type: 'SET_SELECTED_TOPIC', topic: null })} aria-label="Back">←</button>
+          <button
+            class="tgui-topic-back"
+            onClick={() => {
+              if (isCommentsThread && commentsOrigin) dispatch({ type: 'SET_SELECTED_PEER', peer: commentsOrigin });
+              else dispatch({ type: 'SET_SELECTED_TOPIC', topic: null });
+            }}
+            aria-label={t(S.ARCHIVE_BACK)}
+          >←</button>
         ) : null}
         <Avatar
           url={headerAvatar.url}
@@ -621,11 +663,15 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
           initial={initial}
           color={avatarBg}
           size="small"
-          source={state.avatarSources?.[`${p.type}_${p.id}`]}
+          source={state.avatarSources?.[`${headerPeer.type}_${headerPeer.id}`]}
         />
         <div class="tgui-chat-info">
-          <span class="tgui-chat-name">{state.selectedTopic ? state.selectedTopic.title : (p.type === 'user' && state.selfUserId && p.id === state.selfUserId ? t(S.SAVED_MESSAGES_PEER) : getPeerName(hp))}</span>
-          {state.typingText ? <span class="chat-subtitle"><TypingIndicator text={state.typingText} /></span> : null}
+          <span class="tgui-chat-name">{isCommentsThread ? t(S.MESSAGE_COMMENTS) : state.selectedTopic ? state.selectedTopic.title : (p.type === 'user' && state.selfUserId && p.id === state.selfUserId ? t(S.SAVED_MESSAGES_PEER) : getPeerName(hp))}</span>
+          {state.typingText ? (
+            <span class="chat-subtitle"><TypingIndicator text={state.typingText} /></span>
+          ) : isCommentsThread ? (
+            <span class="chat-subtitle">{getPeerName(hp, state.selfUserId)}</span>
+          ) : null}
         </div>
       </div>
       {hasMessages ? (
@@ -663,7 +709,7 @@ function ChatAreaView({ state, dispatch, skills = [] }: { state: AppState; dispa
             return (
               <div>
                 {daySep}
-                <MessageItemMemo m={m} album={isAlbum ? row.msgs : undefined} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} isGroup={isGroup} readOutboxMaxId={readOutboxMaxId} documentUrl={state.documentUrls?.[m.id] || ''} progress={state.documentProgress?.[m.id]} documentSource={state.documentSources?.[m.id]} photoSource={state.photoSources?.[m.id]} photoSources={state.photoSources} emojiUrls={emojiUrls} documentSources={state.documentSources} richProgress={state.documentProgress} inactiveButtons={state.inactiveButtons} buttonNotice={state.buttonNotice && String(state.buttonNotice.messageId) === String(m.id) ? state.buttonNotice : null} selfPeer={selfPeer} reactions={albumReactions} onReact={albumHandlers.onReact} reactionConfig={reactionConfig} onOpenPhoto={albumHandlers.onOpenPhoto} onOpenViewer={albumHandlers.onOpenViewer} onOpenPeer={albumHandlers.onOpenPeer} onOpenAlbum={openAlbum} />
+                <MessageItemMemo m={m} album={isAlbum ? row.msgs : undefined} sameSenderPrev={sameSenderPrev} sameSenderNext={sameSenderNext} isGroup={isGroup} readOutboxMaxId={readOutboxMaxId} documentUrl={state.documentUrls?.[m.id] || ''} progress={state.documentProgress?.[m.id]} documentSource={state.documentSources?.[m.id]} photoSource={state.photoSources?.[m.id]} photoSources={state.photoSources} emojiUrls={emojiUrls} documentSources={state.documentSources} richProgress={state.documentProgress} inactiveButtons={state.inactiveButtons} buttonNotice={state.buttonNotice && String(state.buttonNotice.messageId) === String(m.id) ? state.buttonNotice : null} selfPeer={selfPeer} reactions={albumReactions} onReact={albumHandlers.onReact} reactionConfig={reactionConfig} onOpenPhoto={albumHandlers.onOpenPhoto} onOpenViewer={albumHandlers.onOpenViewer} onOpenPeer={albumHandlers.onOpenPeer} onOpenAlbum={openAlbum} onOpenComments={openComments} avatarUrls={state.avatarUrls} />
               </div>
             );
           }}
@@ -717,6 +763,7 @@ export const areChatAreaPropsEqual = (a: any, b: any): boolean =>
   a.state.dialogs === b.state.dialogs &&
   a.state.archivedDialogs === b.state.archivedDialogs &&
   a.state.avatarSources === b.state.avatarSources &&
+  a.state.avatarUrls === b.state.avatarUrls &&
   a.state.langCode === b.state.langCode &&
   a.state.log === b.state.log &&
   a.state.sessionId === b.state.sessionId &&

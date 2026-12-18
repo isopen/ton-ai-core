@@ -66,4 +66,47 @@ describe('image loading blur preview', () => {
     expect(image!.querySelector('.TguiImage__placeholder')).toBeNull();
     container.remove();
   });
+
+  test('Image keeps the declared layout size when a smaller cached rendition loads', async () => {
+    const originalImage = window.Image;
+    class FakeImage {
+      naturalWidth = 0;
+      naturalHeight = 0;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      private _src = '';
+      decode = () => Promise.resolve();
+      set src(value: string) {
+        this._src = value;
+        setTimeout(() => {
+          this.naturalWidth = 164;
+          this.naturalHeight = 320;
+          this.onload?.();
+        }, 0);
+      }
+      get src() { return this._src; }
+    }
+    (window as any).Image = FakeImage;
+    try {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const spec = {
+        id: 'portrait-1',
+        width: 320,
+        height: 625,
+        thumbnail: { url: 'data:image/jpeg;base64,thumb', width: 164, height: 320 },
+        medium: { url: 'blob:medium', width: 164, height: 320 },
+        original: { url: 'blob:original', width: 320, height: 625 },
+      };
+      render(() => h(Image as any, { image: spec, maxWidth: 320, lazy: false }), container);
+      await new Promise((r) => setTimeout(r, 30));
+      const image = container.querySelector('.TguiImage') as HTMLElement | null;
+      expect(image).not.toBeNull();
+      expect(image!.style.width).toBe('320px');
+      expect(image!.style.height).toBe('625px');
+      container.remove();
+    } finally {
+      (window as any).Image = originalImage;
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import { h, Fragment } from '@ton-ai/atom/jsx-runtime';
 import { tpl, S } from '@ton-ai/gram-lang';
 import { Checkmark } from './checkmark.js';
-import type { MessageReaction } from '../types.js';
+import type { MessageReaction, MessageReplyPeer } from '../types.js';
 
 export type MessageDeliveryStatus = 'pending' | 'sent' | 'delivered' | 'read';
 
@@ -185,6 +185,8 @@ export interface MessageReactionConfig {
 export interface MessageCommentsConfig {
   count?: number;
   onOpen?: () => void;
+  recentRepliers?: MessageReplyPeer[];
+  avatarUrls?: Record<string, string>;
 }
 
 export interface MessageInteractions {

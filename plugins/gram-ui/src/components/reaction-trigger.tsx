@@ -284,7 +284,7 @@ export function MessageReactionTrigger({
             docId={first.documentId}
             url={triggerDocUrl}
             alt={first.emoji || ''}
-            size={18}
+            size={22}
             fontScaled={true}
             documentSources={documentSources}
           />

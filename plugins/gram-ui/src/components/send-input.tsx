@@ -185,7 +185,7 @@ type PickedMedia = { id: number; file: File; url: string; kind: 'photo' | 'video
 
 const MAX_PICKED = 10;
 
-export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch: Dispatch; onEmojiToggle: () => void; documentUrls?: Record<string, string> }) {
+export function SendInput({ dispatch, onEmojiToggle, documentUrls, placeholder }: { dispatch: Dispatch; onEmojiToggle: () => void; documentUrls?: Record<string, string>; placeholder?: string }) {
   const [mode, setMode] = useState<Mode>('idle');
   const [hasText, setHasText] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -620,7 +620,7 @@ export function SendInput({ dispatch, onEmojiToggle, documentUrls }: { dispatch:
             id="tg-msg-input"
             class="ci-field__text"
             contentEditable="true"
-            data-placeholder={t(S.CHAT_PLACEHOLDER)}
+            data-placeholder={placeholder || t(S.CHAT_PLACEHOLDER)}
             ref={(el: HTMLDivElement | null) => { editRef.current = el; }}
             onInput={onEditInput}
             onKeyDown={(e: any) => {

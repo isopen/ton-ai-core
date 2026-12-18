@@ -80,6 +80,7 @@ export function defaultState(): AppState {
     photoSources: {},
     documentSources: {},
     avatarSources: {},
+    avatarUrls: {},
     inactiveButtons: {},
     buttonNotice: null,
     reactions: {},
@@ -216,7 +217,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
       return { ...state, stories };
     }
     case 'SET_MESSAGES': return { ...state, messages: action.messages, photoSources: { ...state.photoSources, ...(action.photoSources || {}) } };
-    case 'SET_SELECTED_PEER': return { ...state, selectedPeer: action.peer, selectedTopic: null, topics: [], photoSources: {} };
+    case 'SET_SELECTED_PEER': return { ...state, selectedPeer: action.peer, selectedTopic: action.topic ?? null, topics: [], photoSources: {} };
     case 'SET_SELECTED_TOPIC': return { ...state, selectedTopic: action.topic };
     case 'SET_TOPICS': return { ...state, topics: action.topics };
     case 'SET_TOPICS_LOADING': return { ...state, topicsLoading: action.v };
@@ -242,6 +243,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
         ? { ...state.selectedPeer, avatarUrl: action.url }
         : state.selectedPeer,
       avatarSources: action.cacheSource ? { ...state.avatarSources, [`${action.peerType}_${action.peerId}`]: action.cacheSource } : state.avatarSources,
+      avatarUrls: action.url ? { ...state.avatarUrls, [`${action.peerType}_${action.peerId}`]: action.url } : state.avatarUrls,
     };
     case 'SET_LOADING_MESSAGES': return { ...state, loadingMessages: action.v };
     case 'SET_CONNECTION_STATUS': return { ...state, connectionStatus: action.status };
@@ -334,6 +336,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
             ? { ...state.selectedPeer, avatarUrl: action.url }
             : state.selectedPeer,
           avatarSources: action.cacheSource ? { ...state.avatarSources, [key]: action.cacheSource } : state.avatarSources,
+          avatarUrls: { ...state.avatarUrls, [key]: action.url },
         };
       }
       if (typeof action.messageId === 'string' && action.messageId.startsWith('story:') && action.url) {
@@ -470,6 +473,14 @@ export function reducer(state: AppState, action: UIAction): AppState {
           mutated = true;
           return { ...m, media: { ...media, photo: { ...media.photo, failed: true } } };
         }
+        if (media?.webpage?.photo && !media.webpage.photo.failed) {
+          mutated = true;
+          return { ...m, media: { ...media, webpage: { ...media.webpage, photo: { ...media.webpage.photo, failed: true } } } };
+        }
+        if (media?.attached_media?.photo && !media.attached_media.photo.failed) {
+          mutated = true;
+          return { ...m, media: { ...media, attached_media: { ...media.attached_media, photo: { ...media.attached_media.photo, failed: true } } } };
+        }
         // Rich page photos: mark the failed photo inside m.richMessage.photos
         const rm: any = (m as any).richMessage;
         if (rm && Array.isArray(rm.photos) && rm.photos.length > 0) {
@@ -496,11 +507,23 @@ export function reducer(state: AppState, action: UIAction): AppState {
     }
     case 'REFRESH_MESSAGE_PHOTO': {
       let changed = false;
-      const messages = state.messages.map(m =>
-        m.id === action.messageId && m.media?.photo && m.media.photo !== action.photo
-          ? (changed = true, { ...m, media: { ...m.media, photo: action.photo } })
-          : m
-      );
+      const messages = state.messages.map(m => {
+        if (m.id !== action.messageId) return m;
+        const media = m.media;
+        if (media?.photo && media.photo !== action.photo) {
+          changed = true;
+          return { ...m, media: { ...media, photo: action.photo } };
+        }
+        if (media?.webpage?.photo && media.webpage.photo !== action.photo) {
+          changed = true;
+          return { ...m, media: { ...media, webpage: { ...media.webpage, photo: action.photo } } };
+        }
+        if (media?.attached_media?.photo && media.attached_media.photo !== action.photo) {
+          changed = true;
+          return { ...m, media: { ...media, attached_media: { ...media.attached_media, photo: action.photo } } };
+        }
+        return m;
+      });
       if (!changed) return state;
       return { ...state, renderTick: state.renderTick + 1, messages };
     }
@@ -767,7 +790,7 @@ export function reducer(state: AppState, action: UIAction): AppState {
 
     documentProgress: {},
 
-    documentSources: {}, photoSources: {}, avatarSources: {}, inactiveButtons: {}, buttonNotice: null, reactions: {}, peerReactionConfigs: {}, peerWallpapers: {}, accountWallpapers: null, defaultWallpaper: null };
+    documentSources: {}, photoSources: {}, avatarSources: {}, avatarUrls: {}, inactiveButtons: {}, buttonNotice: null, reactions: {}, peerReactionConfigs: {}, peerWallpapers: {}, accountWallpapers: null, defaultWallpaper: null };
     case 'TICK': return { ...state, renderTick: state.renderTick + 1 };
     default: return state;
   }

@@ -1,6 +1,6 @@
 export { TelegramUI } from './telegram-ui.js';
 export type { TelegramUICallbacks, CustomEmojiEntity } from './telegram-ui.js';
-export type { PeerInfo, Dialog, DialogFilterInfo, ArchiveFolder, Message, AppState, ImageSpec, ImageSource, ImageProps, ForumTopic, SelectedTopic, LocalMediaItem, LocalMediaState, MessageReaction, PeerReactionConfig } from './types.js';
+export type { PeerInfo, Dialog, DialogFilterInfo, ArchiveFolder, Message, MessageReplies, MessageReplyPeer, AppState, ImageSpec, ImageSource, ImageProps, ForumTopic, SelectedTopic, LocalMediaItem, LocalMediaState, MessageReaction, PeerReactionConfig } from './types.js';
 export type { ContentFeatures, EmojiMode } from './content-config.js';
 export { DEFAULT_CONTENT_FEATURES, normalizeContentFeatures, resolveEmojiMode, ContentFeaturesContext, ContentFeaturesProvider, useContentFeatures, useEmojiMode } from './content-config.js';
 export type { ReactionHoverEffect, ReactionHoverEffectSetting } from './reaction-effects.js';

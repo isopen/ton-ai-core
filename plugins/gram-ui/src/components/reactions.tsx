@@ -74,7 +74,7 @@ export function Reactions({ reactions, documentUrls, documentSources, onToggle, 
                   docId={r.documentId}
                   url={url}
                   alt={alt}
-                  size={18}
+                  size={22}
                   fontScaled={true}
                   documentSources={documentSources}
                 />

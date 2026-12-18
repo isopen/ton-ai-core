@@ -150,8 +150,12 @@ export function Image(props: {
     }
   }, [error, image.thumbnail?.url, image.medium?.url, image.original?.url]);
 
-  const srcW = (!naturalIsThumb && natural?.w) || image.width || 0;
-  const srcH = (!naturalIsThumb && natural?.h) || image.height || 0;
+  const specW = image.width || 0;
+  const specH = image.height || 0;
+  const naturalW = !naturalIsThumb && natural ? natural.w || 0 : 0;
+  const naturalH = !naturalIsThumb && natural ? natural.h || 0 : 0;
+  const srcW = specW > 0 && specH > 0 ? specW : (naturalW || specW);
+  const srcH = specW > 0 && specH > 0 ? specH : (naturalH || specH);
   const hasAspect = srcW > 0 && srcH > 0;
   const previewSrc = image.thumbnail?.url || image.medium?.url || '';
   const lazyPreviewSrc = image.thumbnail?.url || '';
