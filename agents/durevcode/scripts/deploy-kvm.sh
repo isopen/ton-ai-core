@@ -817,20 +817,14 @@ scp -q -i "$SSH_KEY" -P "$SSH_EFFECTIVE_PORT" -o BatchMode=yes -o StrictHostKeyC
 
 if [[ "$COPY_AUTH" -eq 1 ]]; then
     log "Copying already configured engine auth files from host"
-    for rel in \
-        .local/share/opencode-console \
-        .codex/config.toml \
-        .codex/auth.json \
-        .claude.json \
-        .claude/.credentials.json \
-        .dsh/.credentials.yaml \
-        .dsh/cordis.patch.yml \
-        .config/opencode/service.json \
-        .local/share/opencode/auth.json; do
-        if [[ -e "$HOME/$rel" ]]; then
-            rsync -az -e "$RSYNC_SSH" -R "$HOME/./$rel" "$SERVICE_REMOTE:$SERVICE_HOME/"
-        fi
-    done
+    AUTH_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/durevcode-auth.XXXXXX")"
+    if ! bash "$SCRIPT_DIR/deploy/stage-auth.sh" "$HOME" "$AUTH_STAGE" "$SERVICE_HOME" \
+        || ! rsync -az -e "$RSYNC_SSH" "$AUTH_STAGE/" "$SERVICE_REMOTE:$SERVICE_HOME/"; then
+        rm -rf "$AUTH_STAGE"
+        printf 'failed to copy engine auth files to VM\n' >&2
+        exit 1
+    fi
+    rm -rf "$AUTH_STAGE"
 fi
 
 log "Running provisioning inside VM"

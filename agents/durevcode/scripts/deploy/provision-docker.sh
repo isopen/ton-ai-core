@@ -55,15 +55,38 @@ install_engine_toolchains() {
     if ! run_user 'command -v cargo >/dev/null 2>&1 || test -x "$HOME/.cargo/bin/cargo"'; then
         soft_run "rustup" 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
     fi
-    if ! run_user 'command -v wasm-pack >/dev/null 2>&1 || test -x "$HOME/.cargo/bin/wasm-pack"'; then
-        soft_run "wasm-pack" 'curl -fsSL https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -y || cargo install wasm-pack --locked'
+    if ! run_user 'wasm-pack --version 2>/dev/null | grep -qF 0.15.2'; then
+        soft_run "wasm-pack" 'curl -fsSL https://wasm-bindgen.github.io/wasm-pack/installer/init.sh | sh -s -- -y -f || cargo install wasm-pack --version 0.15.2 --locked'
     fi
     if ! run_user 'command -v opencode >/dev/null 2>&1 || test -x "$HOME/.opencode/bin/opencode"'; then
         soft_run "opencode" 'curl -fsSL https://opencode.ai/v2/install | bash'
     fi
     for package in @opencode/console @openai/codex @anthropic-ai/claude-code @deepseek-ai/dsh@0.2.2-rc.5; do
-        soft_run "npm install -g $package" "npm install -g '$package'"
+        case "$package" in
+            @anthropic-ai/claude-code)
+                soft_run "npm install -g $package" "npm install -g --allow-scripts=@anthropic-ai/claude-code '$package'"
+                ;;
+            @deepseek-ai/dsh@*)
+                soft_run "npm install -g $package" "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs '$package'"
+                ;;
+            *)
+                soft_run "npm install -g $package" "npm install -g '$package'"
+                ;;
+        esac
     done
+}
+
+import_opencode_auth() {
+    local export_file="$SERVICE_HOME/.local/share/opencode/auth-export.json"
+    if [[ ! -s "$export_file" ]]; then
+        return
+    fi
+    log "Importing OpenCode credentials from host auth export"
+    if ! run_user 'umask 077; opencode --standalone auth import "$HOME/.local/share/opencode/auth-export.json" >/dev/null'; then
+        log "warning: OpenCode auth import failed; authenticated models may be unavailable"
+        return
+    fi
+    rm -f "$export_file"
 }
 
 build_durevcode() {
@@ -101,6 +124,7 @@ main() {
     ensure_home
     check_workspace_clean
     install_engine_toolchains
+    import_opencode_auth
     build_durevcode
     init_workspace_git
     setup_rag

@@ -1,4 +1,9 @@
-.PHONY: build build-core build-plugins build-agents clean build-% rebuild-% rebuild-quick-% rebuild-all-% rebuild-gram-browser-wasm test-crypton-asan test-tgs-miri bench-tgs install
+.PHONY: build build-core build-plugins build-agents clean build-% rebuild-% rebuild-quick-% rebuild-all-% rebuild-gram-browser-wasm test-crypton-asan test-tgs-miri bench-tgs install docker-edits-check docker-edits-apply docker-edits-commit
+
+DOCKER_EDITS_NAME ?= durevcode-dev
+DOCKER_EDITS_SOURCE ?= all
+DOCKER_EDITS_BRANCH ?=
+DOCKER_EDITS_MESSAGE ?=
 
 install:
 	npm install --no-audit --no-fund --prefer-offline
@@ -51,3 +56,12 @@ clean:
 
 list-workspaces:
 	npm ls --depth=0
+
+docker-edits-check:
+	./agents/durevcode/scripts/pull-docker-edits.sh --name '$(DOCKER_EDITS_NAME)' --source '$(DOCKER_EDITS_SOURCE)'
+
+docker-edits-apply:
+	./agents/durevcode/scripts/pull-docker-edits.sh --name '$(DOCKER_EDITS_NAME)' --source '$(DOCKER_EDITS_SOURCE)' --apply
+
+docker-edits-commit:
+	./agents/durevcode/scripts/pull-docker-edits.sh --name '$(DOCKER_EDITS_NAME)' --source '$(DOCKER_EDITS_SOURCE)' --apply --commit $(if $(DOCKER_EDITS_BRANCH),--branch '$(DOCKER_EDITS_BRANCH)') $(if $(DOCKER_EDITS_MESSAGE),--message '$(DOCKER_EDITS_MESSAGE)')

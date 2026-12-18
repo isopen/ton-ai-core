@@ -76,8 +76,8 @@ install_engine_toolchains() {
     if ! service_run 'test -x "$HOME/.cargo/bin/cargo"'; then
         soft_run "rustup" 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
     fi
-    if ! service_run 'test -x "$HOME/.cargo/bin/wasm-pack"'; then
-        soft_run "wasm-pack" 'curl -fsSL https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -y || cargo install wasm-pack --locked'
+    if ! service_run 'wasm-pack --version 2>/dev/null | grep -qF 0.15.2'; then
+        soft_run "wasm-pack" 'curl -fsSL https://wasm-bindgen.github.io/wasm-pack/installer/init.sh | sh -s -- -y -f || cargo install wasm-pack --version 0.15.2 --locked'
     fi
     if ! service_run 'test -x "$HOME/.opencode/bin/opencode" || command -v opencode >/dev/null 2>&1'; then
         soft_run "opencode" 'curl -fsSL https://opencode.ai/v2/install | bash'
@@ -268,6 +268,19 @@ init_workspace_git() {
     fi
 }
 
+import_opencode_auth() {
+    local export_file="$SERVICE_HOME/.local/share/opencode/auth-export.json"
+    if [[ ! -s "$export_file" ]]; then
+        return
+    fi
+    log "Importing OpenCode credentials from host auth export"
+    if ! service_run 'umask 077; opencode --standalone auth import "$HOME/.local/share/opencode/auth-export.json" >/dev/null'; then
+        log "warning: OpenCode auth import failed; authenticated models may be unavailable"
+        return
+    fi
+    rm -f "$export_file"
+}
+
 build_durevcode() {
     log "Building DurevCode from source"
     service_run "cd '$DURECODE_DIR' && make rebuild-durevcode"
@@ -321,6 +334,7 @@ main() {
     install_runtime_env
     check_workspace_clean
     install_engine_toolchains
+    import_opencode_auth
     build_durevcode
     init_workspace_git
     install_project_envs

@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 source "$SCRIPT_DIR/deploy/project-env-lib.sh"
+source "$SCRIPT_DIR/deploy/edit-baseline-lib.sh"
 
 NAME="durevcode"
 NAME_EXPLICIT=0
@@ -17,6 +18,10 @@ ENGINES="all"
 CPUS="2"
 MEMORY_MB="4096"
 COPY_AUTH=0
+PULL_EDITS=0
+COMMIT_EDITS=0
+EDITS_BRANCH=""
+FORCE=0
 DRY_RUN=0
 DESTROY=0
 UPDATE=0
@@ -46,6 +51,10 @@ Options:
   --memory <MB>            Memory limit for deployment containers in MiB (default: 4096)
   --copy-auth              Copy already configured engine auth/config files from host user
   --update                 Reuse an existing deployment, resync code and re-provision
+  --pull-edits             Pull unpulled edits from the deployment state into host repositories before update
+  --commit-edits           With --pull-edits, commit pulled edits to a branch before update
+  --edits-branch <name>    Branch name for --commit-edits (default: docker-edits/<timestamp>)
+  --force                  Discard unpulled deployment edits instead of refusing update
   --destroy                Stop and remove deployment containers and state
   --dry-run                Print the deployment plan without creating anything
   -h, --help               Show this help
@@ -65,6 +74,10 @@ while [[ $# -gt 0 ]]; do
         --cpus) CPUS="${2:?}"; shift 2 ;;
         --memory) MEMORY_MB="${2:?}"; shift 2 ;;
         --copy-auth) COPY_AUTH=1; shift ;;
+        --pull-edits) PULL_EDITS=1; shift ;;
+        --commit-edits) COMMIT_EDITS=1; shift ;;
+        --edits-branch) EDITS_BRANCH="${2:?}"; shift 2 ;;
+        --force) FORCE=1; shift ;;
         --update) UPDATE=1; shift ;;
         --destroy) DESTROY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
@@ -86,6 +99,15 @@ fi
 
 if [[ ! "$MEMORY_MB" =~ ^[1-9][0-9]*$ ]]; then
     printf 'invalid --memory value: %s\n' "$MEMORY_MB" >&2
+    exit 2
+fi
+
+if [[ "$COMMIT_EDITS" -eq 1 && "$PULL_EDITS" -ne 1 ]]; then
+    printf '%s\n' '--commit-edits requires --pull-edits' >&2
+    exit 2
+fi
+if [[ -n "$EDITS_BRANCH" && "$COMMIT_EDITS" -ne 1 ]]; then
+    printf '%s\n' '--edits-branch requires --commit-edits' >&2
     exit 2
 fi
 
@@ -156,6 +178,7 @@ PROJECT_CLONE_DIR="$STATE_DIR/project-clone"
 RUNTIME_ENV_LOCAL="$SECRETS_DIR/runtime.env"
 COMPOSE_FILE="$STATE_DIR/compose.yml"
 CONTAINER_WORKSPACE="/srv/projects/$NAME"
+SERVICE_HOME="/home/durevcode"
 SERVICE_PATH="/home/durevcode/.opencode/bin:/home/durevcode/.local/bin:/home/durevcode/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 declare -a PROJECT_ENV_SUBPATHS=()
@@ -246,6 +269,9 @@ durevcode docker compose deployment plan
   engines: $ENGINES
   copy auth: $COPY_AUTH
   update: $UPDATE
+  pull edits: $PULL_EDITS
+  commit edits: $COMMIT_EDITS
+  force: $FORCE
   destroy: $DESTROY
 EOF
     if ((${#PROJECT_ENV_SUBPATHS[@]} > 0)); then
@@ -280,6 +306,10 @@ require_docker() {
         DOCKER_COMPOSE=(docker-compose)
     else
         printf 'docker compose plugin (docker compose) or docker-compose is required\n' >&2
+        exit 1
+    fi
+    if ! docker buildx version >/dev/null 2>&1; then
+        printf 'docker buildx plugin is required for Docker Compose builds; install it (Ubuntu/Debian: sudo apt-get install -y docker-buildx)\n' >&2
         exit 1
     fi
 }
@@ -390,19 +420,85 @@ copy_auth_files() {
         return
     fi
     log "Copying already configured engine auth files from host"
-    local rel
-    for rel in \
-        .local/share/opencode-console \
-        .codex/config.toml \
-        .codex/auth.json \
-        .claude.json \
-        .claude/.credentials.json \
-        .dsh/.credentials.yaml \
-        .dsh/cordis.patch.yml \
-        .config/opencode/service.json \
-        .local/share/opencode/auth.json; do
-        if [[ -e "$HOME/$rel" ]]; then
-            rsync -aR "$HOME/./$rel" "$HOME_DIR/"
+    local stage
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/durevcode-auth.XXXXXX")"
+    if ! bash "$SCRIPT_DIR/deploy/stage-auth.sh" "$HOME" "$stage" "$SERVICE_HOME" \
+        || ! rsync -a "$stage/" "$HOME_DIR/"; then
+        rm -rf "$stage"
+        printf 'failed to copy engine auth files\n' >&2
+        exit 1
+    fi
+    rm -rf "$stage"
+}
+
+preflight_docker_edits() {
+    if [[ "$UPDATE" -ne 1 || ! -d "$STATE_DIR" ]]; then
+        return
+    fi
+    local -a edit_parts=()
+    if [[ -d "$STATE_DIR/baseline/durevcode" ]]; then
+        edit_parts+=("durevcode")
+    fi
+    if [[ -d "$STATE_DIR/baseline/workspace" ]]; then
+        if [[ "$PROJECT_IS_URL" -eq 1 ]]; then
+            log "warning: skipping Docker workspace edit check for URL project"
+        else
+            edit_parts+=("workspace")
+        fi
+    fi
+    if ((${#edit_parts[@]} == 0)); then
+        return
+    fi
+    local -a changed_parts=()
+    local part repo_for_part check_rc
+    for part in "${edit_parts[@]}"; do
+        if [[ "$part" == "durevcode" ]]; then
+            repo_for_part="$DURECODE_SOURCE"
+        else
+            repo_for_part="$PROJECT_DIR"
+        fi
+        check_rc=0
+        bash "$SCRIPT_DIR/pull-docker-edits.sh" \
+            --name "$NAME" \
+            --state-dir "$STATE_DIR" \
+            --repo "$repo_for_part" \
+            --source "$part" \
+            --check >/dev/null 2>&1 || check_rc=$?
+        if [[ "$check_rc" -eq 10 ]]; then
+            changed_parts+=("$part")
+        elif [[ "$check_rc" -ne 0 ]]; then
+            printf 'failed to inspect Docker edits for %s (exit %s)\n' "$part" "$check_rc" >&2
+            exit 1
+        fi
+    done
+    if ((${#changed_parts[@]} == 0)); then
+        return
+    fi
+    if [[ "$FORCE" -eq 1 && "$PULL_EDITS" -ne 1 ]]; then
+        log "warning: discarding unpulled Docker edits in $STATE_DIR (--force)"
+        return
+    fi
+    if [[ "$PULL_EDITS" -ne 1 ]]; then
+        printf 'unpulled Docker edits detected in %s; rerun with --pull-edits, --pull-edits --commit-edits, or --force to discard them\n' "$STATE_DIR" >&2
+        exit 1
+    fi
+    if [[ "$COMMIT_EDITS" -eq 1 && -z "$EDITS_BRANCH" ]]; then
+        EDITS_BRANCH="docker-edits/$(date +%Y%m%d-%H%M%S)"
+    fi
+    for part in "${changed_parts[@]}"; do
+        if [[ "$part" == "durevcode" ]]; then
+            repo_for_part="$DURECODE_SOURCE"
+        else
+            repo_for_part="$PROJECT_DIR"
+        fi
+        local -a pull_args=(--name "$NAME" --state-dir "$STATE_DIR" --repo "$repo_for_part" --source "$part" --apply)
+        if [[ "$COMMIT_EDITS" -eq 1 ]]; then
+            pull_args+=(--commit --branch "$EDITS_BRANCH")
+        fi
+        log "Pulling $part edits into $repo_for_part"
+        if ! bash "$SCRIPT_DIR/pull-docker-edits.sh" "${pull_args[@]}"; then
+            printf 'failed to pull Docker edits for %s; resolve conflicts before updating\n' "$part" >&2
+            exit 1
         fi
     done
 }
@@ -542,6 +638,7 @@ generate_compose() {
     chmod 0600 "$COMPOSE_FILE"
 }
 
+preflight_docker_edits
 write_runtime_env
 prepare_project_envs
 copy_auth_files
@@ -605,6 +702,9 @@ compose build durevcode
 
 log "Provisioning deployment $NAME inside container"
 compose --profile deploy run --rm provision
+
+log "Saving edit baseline"
+edit_snapshot_state "$STATE_DIR"
 
 log "Starting Docker Compose deployment $NAME"
 compose up -d --remove-orphans
