@@ -260,7 +260,7 @@ export class CodexTranscriptWatcher {
         let model = stringValue(meta.model).trim();
         const title = stringValue(meta.title ?? meta.name).trim();
         const fresh = previous === undefined;
-        if (fresh && this.options.backfillMinutes <= 0 && stat.mtimeMs < this.startedAt) {
+        if (fresh && this.options.backfillMinutes <= 0 && stat.mtimeMs + 1000 < this.startedAt) {
             const maxOrdinal = lines.reduce((max, line) => {
                 try {
                     return Math.max(max, numberValue(asRecord(JSON.parse(line)).ordinal));
