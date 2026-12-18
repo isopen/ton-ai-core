@@ -1149,8 +1149,9 @@ export class GramMediaRouter {
                     } catch (e: any) {
                         log.error('[gram-media] photo message refresh failed for message', messageId, e?.message || e);
                     }
-                    if (freshMsg?.media?.photo) {
-                        currentPhoto = freshMsg.media.photo;
+                    const refreshedPhoto = freshMsg?.media?.photo || freshMsg?.media?.webpage?.photo;
+                    if (refreshedPhoto) {
+                        currentPhoto = refreshedPhoto;
                         this.host.dispatch({ type: 'REFRESH_MESSAGE_PHOTO', messageId, photo: currentPhoto });
                         continue;
                     } else {
@@ -1180,8 +1181,9 @@ export class GramMediaRouter {
                     } catch (e: any) {
                         log.error('[gram-media] photo message refresh failed for message', messageId, e?.message || e);
                     }
-                    if (freshMsg?.media?.photo) {
-                        currentPhoto = freshMsg.media.photo;
+                    const refreshedPhoto = freshMsg?.media?.photo || freshMsg?.media?.webpage?.photo;
+                    if (refreshedPhoto) {
+                        currentPhoto = refreshedPhoto;
                         this.host.dispatch({ type: 'REFRESH_MESSAGE_PHOTO', messageId, photo: currentPhoto });
                         continue;
                     } else {
